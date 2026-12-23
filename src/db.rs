@@ -504,7 +504,15 @@ pub struct Catalog {
     orders: [Vec<u32>; SORTS.len()],
     /// Games no list shows, other than the one of hidden games.
     out: Option<Bits>,
+    /// Games with reviews, those with the most first. Read by the first search.
+    fame: Vec<u32>,
 }
+
+/// Far more people review games on Steam than elsewhere, so each site's count is brought to a like scale. Steam's own
+/// is only known once a game has been looked up.
+const FAME: &str = "SELECT game.id FROM game LEFT JOIN review ON review.game=game.id AND system='STEAM' WHERE score IS NOT NULL
+    ORDER BY CASE WHEN system='STEAM' THEN COALESCE(json_extract(body,'$.count'),5000)
+        WHEN rates LIKE '%LaunchBox' THEN CAST(rates AS INTEGER)*100 ELSE CAST(rates AS INTEGER)*5 END DESC, rank DESC";
 
 impl Catalog {
     pub fn forget(&mut self) {
@@ -581,17 +589,29 @@ impl Catalog {
         if words.is_empty() || text.is_empty() {
             return Ok(out);
         }
-        // Titles that start with what was typed come first.
-        let first = ids(
-            db,
-            "SELECT id FROM game WHERE sort>=? AND sort<? ORDER BY sort",
-            params![text, format!("{text}\u{10ffff}")],
-        )?;
-        let first: Vec<u32> = first.into_iter().filter(keep).collect();
-        let mut lead = Bits(Vec::new());
-        first.iter().for_each(|id| lead.add(*id));
-        let rest = out.iter().copied().filter(|id| !lead.has(*id));
-        Ok(if base.is_some() { out } else { first.iter().copied().chain(rest).collect() })
+        if base.is_some() || q.tags.iter().any(|t| t.0 == Facet::Sort) {
+            return Ok(out);
+        }
+        // By how well the title fits: all of it, its start, some of its words, or only its series, makers or genre.
+        // Those that fit alike go by how many reviews they have.
+        let end = format!("{text}\u{10ffff}");
+        let fits = [
+            set(db, "SELECT id FROM game WHERE sort=?", params![text])?,
+            set(db, "SELECT id FROM game WHERE sort>=? AND sort<?", params![text, end])?,
+            set(db, "SELECT rowid FROM fts WHERE fts MATCH ?", params![format!("title : ({})", words.join(" "))])?,
+        ];
+        if self.fame.is_empty() {
+            self.fame = ids(db, FAME, params![])?;
+        }
+        let mut have = Bits(Vec::new());
+        let mut tiers: [Vec<u32>; 4] = Default::default();
+        for id in self.fame.iter().chain(&out).copied().filter(keep) {
+            if !have.has(id) {
+                have.add(id);
+                tiers[fits.iter().position(|f| f.has(id)).unwrap_or(3)].push(id);
+            }
+        }
+        Ok(tiers.concat())
     }
 }
 

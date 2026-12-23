@@ -51,6 +51,13 @@ const FACE: [(&str, Color32); 4] = [
     ("X", Color32::from_rgb(0x4a, 0xa3, 0xf0)),
     ("Y", Color32::from_rgb(0xf5, 0xc4, 0x51)),
 ];
+
+/// Where the on-screen keyboard goes: in the middle, along the bottom.
+fn keyboard(full: Rect) -> Rect {
+    let size = vec2((full.width() - GUTTER * 2.0).min(780.0), 5.0 * 50.0 + 26.0);
+    Rect::from_min_size(pos2(full.center().x - size.x / 2.0, full.bottom() - FOOT - 10.0 - size.y), size)
+}
+
 const KEYS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-.&"];
 
 enum Ask {
@@ -739,19 +746,16 @@ impl App {
 
     fn act_search(&mut self, a: Act, mut row: usize, mut col: usize) {
         match a {
-            Act::Up => row = row.saturating_sub(1),
+            // Up past the keys goes into the results.
+            Act::Up if row == 0 => return self.view = View::Grid,
+            Act::Up => row -= 1,
             Act::Down if row < KEYS.len() => row += 1,
             Act::Left => col = (col + 9) % 10,
             Act::Right => col = (col + 1) % 10,
             Act::Ok if self.input.pad || cfg!(feature = "script") => return self.key(row, col),
             Act::Down | Act::Ok | Act::Filter => return self.view = View::Grid,
-            Act::Back => {
-                if !self.query.text.is_empty() {
-                    let q = Query { text: String::new(), ..self.query.clone() };
-                    self.show(q);
-                }
-                return self.view = View::Grid;
-            }
+            // Only the keyboard goes: Back again, in the results, clears the search.
+            Act::Back => return self.view = View::Grid,
             _ => {}
         }
         self.view = View::Search { row, col };
@@ -1012,7 +1016,10 @@ impl App {
     }
 
     fn grid(&mut self, ui: &mut Ui, full: Rect) {
-        let area = Rect::from_min_max(full.min + vec2(0.0, HEAD), full.max - vec2(0.0, FOOT));
+        let typing = matches!(self.view, View::Search { .. });
+        // The keyboard sits under the results, not over them.
+        let low = if typing { keyboard(full).top() - 8.0 } else { full.bottom() - FOOT };
+        let area = Rect::from_min_max(full.min + vec2(0.0, HEAD), pos2(full.right(), low));
         let p = ui.painter().with_clip_rect(area);
         if self.ids.is_empty() {
             if self.listed {
@@ -1033,6 +1040,9 @@ impl App {
         if by != 0.0 {
             self.follow = false;
             self.top -= by;
+            if typing {
+                self.view = View::Grid;
+            }
         }
         if self.follow {
             let y = (self.at / self.cols) as f32 * h;
@@ -1070,6 +1080,9 @@ impl App {
             self.tile(&p, &g, min, w, i == self.at && matches!(self.view, View::Grid), true);
         }
         if let (true, Some(at)) = (drag.clicked(), drag.interact_pointer_pos()) {
+            if typing {
+                self.view = View::Grid;
+            }
             let c = ((at.x - area.left() - GUTTER) / (w + GAP)).floor();
             let i = ((at.y - area.top() - 12.0 + self.top) / h) as usize * self.cols + c.max(0.0) as usize;
             if c >= 0.0 && (c as usize) < self.cols && i < self.ids.len() {
@@ -1200,9 +1213,10 @@ impl App {
     fn search(&mut self, ui: &mut Ui, full: Rect) {
         let View::Search { row, col } = self.view else { return };
         let p = ui.painter().clone();
-        let (k, gap) = (vec2(54.0, 44.0), 6.0);
-        let size = vec2(10.0 * (k.x + gap) + 26.0, 5.0 * (k.y + gap) + 26.0);
-        let panel = Rect::from_min_size(pos2(full.right() - GUTTER - size.x, full.bottom() - FOOT - 14.0 - size.y), size);
+        let (panel, gap) = (keyboard(full), 6.0);
+        let k = vec2((panel.width() - 32.0 + gap) / 10.0 - gap, 44.0);
+        // Touches between the keys stop here instead of reaching a game behind them.
+        ui.interact(panel, Id::new("keyboard"), Sense::click_and_drag());
         p.rect(panel, 14.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
         let mut keys: Vec<(usize, usize, usize, String)> = Vec::new();
         for (r, row) in KEYS.iter().enumerate() {
@@ -1259,8 +1273,8 @@ impl App {
             },
             View::Game(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"], ["Menu", "F", "Favorite"]],
             View::Filter { .. } => &[["A", "Enter", "Show"], ["B", "Esc", "Close"], ["LB RB", "← →", "Tag"]],
-            View::Search { .. } if self.input.pad => &[["A", "", "Type"], ["B", "", "Clear"], ["Y", "", "Results"]],
-            View::Search { .. } => &[["", "Enter", "Results"], ["", "Esc", "Clear"]],
+            View::Search { .. } if self.input.pad => &[["A", "", "Type"], ["B", "", "Close"], ["Y", "", "Results"]],
+            View::Search { .. } => &[["", "Enter", "Results"], ["", "Esc", "Close"]],
         };
         self.foot(p, full, all);
         if matches!(self.view, View::Power(_)) {
