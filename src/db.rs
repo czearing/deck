@@ -143,7 +143,21 @@ pub fn open(dir: &Path) -> Result<Connection> {
             COMMIT;",
         )?;
     }
-    db.execute_batch("CREATE INDEX IF NOT EXISTS g_unseen ON game(rank) WHERE looked<=0")?;
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 8 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE game ADD guide INTEGER;
+            CREATE TABLE guide(id INTEGER PRIMARY KEY, name TEXT NOT NULL, year INTEGER, genre TEXT, developer TEXT,
+                publisher TEXT, players TEXT, score INTEGER, votes INTEGER NOT NULL, cover TEXT, more BLOB);
+            CREATE TABLE called(system TEXT, name TEXT, guide INTEGER, edition TEXT, PRIMARY KEY(system, name, guide))
+                WITHOUT ROWID;
+            CREATE TABLE kept(name TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+            DROP INDEX IF EXISTS g_unseen;
+            CREATE INDEX g_unseen ON game(rank) WHERE looked<=0 AND score IS NULL AND hidden=0;
+            PRAGMA user_version=8;
+            COMMIT;",
+        )?;
+    }
     borrow_known(&db, dir)?;
     Ok(db)
 }
@@ -357,6 +371,9 @@ pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
             None => known("system=? AND name=?", params![g.system, stem])?,
             k => k,
         };
+        let (told, shots) = crate::guide::more(db, g.id)?;
+        let pictured = k.is_some();
+        d.summary = told.or(d.summary);
         if let Some((system, name, summary)) = k {
             d.summary = d.summary.or(summary);
             if let Some(s) = crate::tag::system(&system) {
@@ -366,6 +383,9 @@ pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
         } else if let Some(a) = g.art.as_ref().filter(|a| crate::tag::system(&g.system).is_some_and(|s| a.starts_with(s.art))) {
             // A version nobody lists shows the pictures of the one its cover is from.
             d.shots.extend(["Named_Snaps", "Named_Titles"].map(|k| format!("{k}:{a}")));
+        }
+        if !pictured && !shots.is_empty() {
+            d.shots = shots;
         }
     }
     d.shots.extend(shots.unwrap_or_default().lines().map(str::to_string));

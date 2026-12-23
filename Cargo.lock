@@ -476,6 +476,7 @@ dependencies = [
  "cpal",
  "dirs",
  "eframe",
+ "flate2",
  "gilrs",
  "image",
  "libc",

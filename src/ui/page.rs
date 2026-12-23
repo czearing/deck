@@ -497,7 +497,10 @@ impl App {
             _ => format!("1–{n} players"),
         });
         let year = g.year.filter(|y| *y > 0).map(|y| y.to_string());
-        let facts = [Some(system(&g.system).to_string()), year, players, page.more.pad.clone(), g.edition.clone()];
+        // Where its score is from. Steam's own is on its reviews.
+        let rated = page.more.rates.clone().filter(|_| g.steam().is_none());
+        let facts =
+            [Some(system(&g.system).to_string()), year, players, page.more.pad.clone(), g.edition.clone(), rated];
         let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
         y = line(&p, pos2(x, y + 1.0), &facts, plain(14.0), TEXT_2, left + w - x).bottom() + 24.0;
 
@@ -569,7 +572,7 @@ impl App {
             let from = y;
             let note = match &page.more.verdict {
                 Some((_, n)) => format!("{} on Steam", commas(*n as usize)),
-                None => page.more.rates.clone().unwrap_or_else(|| "From Backloggd".into()),
+                None => "From Backloggd".into(),
             };
             y = titled(y, "Reviews", &note);
             let at = if let Some(Spot::Review(i)) = on { Some(i) } else { None };

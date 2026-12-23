@@ -50,7 +50,7 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 
 **Sounds** — soft ticks as you move around. **Power → Turn sounds off** silences them.
 
-**Retro** — Put unzipped games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac, and install the emulators you like.
+**Retro** — Put games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac, and install the emulators you like.
 Deck finds them, starts each game full screen in the right one, and pauses, resumes, and quits it like any other game.
 [RetroArch](https://www.retroarch.com/?page=platforms) alone covers most systems, and Deck adds the cores it needs.
 
@@ -59,7 +59,12 @@ Deck finds them, starts each game full screen in the right one, and pauses, resu
 
 | Systems | Emulators, in order of preference |
 | --- | --- |
-| Atari 2600, Game Gear, Genesis, Master System, Nintendo 64, NES, PC Engine (TurboGrafx-16), Saturn, SNES | RetroArch |
+| NES, Famicom Disk System, SNES, Nintendo 64, Virtual Boy, Pokémon Mini | RetroArch |
+| Master System, Game Gear, SG-1000, Genesis, Sega CD, 32X, Saturn | RetroArch |
+| Atari 2600, 5200, 7800, 8-bit, ST, Jaguar, Lynx | RetroArch |
+| TurboGrafx-16 and CD, SuperGrafx, PC-FX, PC-88, PC-98 | RetroArch |
+| Arcade, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Vectrex, Supervision | RetroArch |
+| Commodore 64, Amiga, ZX Spectrum, Amstrad CPC, MSX, X68000, DOS | RetroArch |
 | Game Boy, Game Boy Color, Game Boy Advance | RetroArch, mGBA |
 | PlayStation | DuckStation, RetroArch |
 | PlayStation 2 | PCSX2, RetroArch |
@@ -70,8 +75,11 @@ Deck finds them, starts each game full screen in the right one, and pauses, resu
 | Dreamcast | Flycast, RetroArch |
 | Wii U | Cemu |
 | Xbox | xemu |
+| Xbox 360 | Xenia |
+| PlayStation 3 | RPCS3 |
+| Switch | Ryujinx |
 
-Disc games go in a folder named after their system, such as `Games\PS2`. Some emulators need a BIOS from your own console.
+Disc games, zipped games, and arcade games go in a folder named after their system, such as `Games\PS2` or `Games\Arcade`. Some emulators need a BIOS from your own console.
 
 Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application Support/Deck` on Mac:
 
@@ -79,8 +87,9 @@ Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Appl
 - `games.txt` replaces the default `Games` folder with your own folders, one per line.
 - `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from, one per line.
 
-Choose **Power → Look for new games** to rescan. Deck fills in descriptions, ratings, and reviews from Steam and
-Backloggd as you browse, and works through the rest while plugged in. Run `deck fetch` to look up the whole library in one pass.
+Choose **Power → Look for new games** to rescan. Deck downloads the LaunchBox Games Database (about 110 MB, checked
+monthly) and describes every retro game from it at once, offline. Steam games are described from Steam, and reviews come from
+Steam and Backloggd as you open games. Run `deck fetch` to do it all in one pass.
 
 </details>
 
@@ -123,3 +132,5 @@ target/release/deck pack dist/known.db
 
 `known.db` identifies 29,333 retro releases offline. Adapted from
 [libretro-database](https://github.com/libretro/libretro-database) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+Retro descriptions, ratings, and missing covers come from the [LaunchBox Games Database](https://gamesdb.launchbox-app.com).

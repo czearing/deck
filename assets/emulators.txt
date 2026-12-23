@@ -5,7 +5,7 @@
 # run       what it's started with. {rom} is the game, {core} is RetroArch's core for its system.
 
 [RetroArch]
-systems = A26 GB GBA GBC GEN GG N64 NES PCE SAT SMS SNES
+systems = A26 A52 A78 A800 JAG LYNX ST GB GBA GBC GEN NES FDS PCE PCECD SGX PCFX SNES SMS GG SG 32X SCD N64 VB PKMN SAT ARC NGCD NGP NGPC WS WSC 3DO CDI COL INTV VEC SV C64 AMI ZX CPC MSX X68 PC98 PC88 DOS
 programs = retroarch.exe RetroArch.app retroarch
 run = -f -L {core} {rom}
 site = https://www.retroarch.com/?page=platforms
@@ -63,6 +63,24 @@ systems = XBOX
 programs = xemu.exe xemu.app xemu*.AppImage xemu
 run = -full-screen -dvd_path {rom}
 site = https://xemu.app
+
+[RPCS3]
+systems = PS3
+programs = rpcs3.exe RPCS3.app rpcs3*.AppImage rpcs3
+run = --no-gui --fullscreen {rom}
+site = https://rpcs3.net/download
+
+[Xenia]
+systems = X360
+programs = xenia_canary.exe xenia.exe
+run = {rom} --fullscreen=true
+site = https://xenia.jp/download
+
+[Ryujinx]
+systems = SWITCH
+programs = Ryujinx.exe Ryujinx.app Ryujinx*.AppImage Ryujinx
+run = --fullscreen {rom}
+site = https://ryujinx.app
 
 [mGBA]
 systems = GBA GB GBC

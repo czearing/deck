@@ -1,7 +1,7 @@
 //! Finds games on disk and tags them. A scan lists files at once under their file names; tagging then works through the
 //! untagged ones by content hash, so it can stop anywhere and carry on next time.
 use crate::db::sort_key;
-use crate::versions;
+use crate::{guide, versions};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
@@ -12,45 +12,120 @@ use std::sync::OnceLock;
 pub struct System {
     pub id: &'static str,
     pub name: &'static str,
-    exts: &'static [&'static str],
-    /// What its folder may be called, for files several systems share. Its id always counts.
-    folders: &'static [&'static str],
+    exts: Names,
+    /// What else its folder may be called, for files several systems share.
+    folders: Names,
     /// The libretro core it plays with.
     pub core: &'static str,
     /// Its folder at thumbnails.libretro.com.
     pub art: &'static str,
+    /// What LaunchBox calls it.
+    pub listed: Names,
+    /// What Backloggd calls it.
+    pub slug: &'static str,
 }
 
 type Names = &'static [&'static str];
 
-const fn sys(id: &'static str, name: &'static str, exts: Names, folders: Names, core: &'static str, art: &'static str) -> System {
-    System { id, name, exts, folders, core, art }
+#[allow(clippy::too_many_arguments)]
+const fn sys(
+    id: &'static str,
+    name: &'static str,
+    exts: Names,
+    folders: Names,
+    core: &'static str,
+    art: &'static str,
+    listed: Names,
+    slug: &'static str,
+) -> System {
+    System { id, name, exts, folders, core, art, listed, slug }
 }
 
 pub const SYSTEMS: &[System] = &[
-    sys("A26", "Atari 2600", &["a26"], &[], "stella2014", "Atari - 2600"),
-    sys("GB", "Game Boy", &["gb"], &[], "gambatte", "Nintendo - Game Boy"),
-    sys("GBA", "Game Boy Advance", &["gba"], &[], "mgba", "Nintendo - Game Boy Advance"),
-    sys("GBC", "Game Boy Color", &["gbc"], &[], "gambatte", "Nintendo - Game Boy Color"),
-    sys("GEN", "Genesis", &["md", "gen", "smd"], &[], "genesis_plus_gx", "Sega - Mega Drive - Genesis"),
-    sys("NES", "NES", &["nes", "unf", "unif"], &[], "fceumm", "Nintendo - Nintendo Entertainment System"),
-    sys("PCE", "TurboGrafx-16", &["pce"], &[], "mednafen_pce_fast", "NEC - PC Engine - TurboGrafx 16"),
-    sys("SNES", "Super Nintendo", &["sfc", "smc"], &[], "snes9x", "Nintendo - Super Nintendo Entertainment System"),
-    sys("SMS", "Master System", &["sms"], &[], "genesis_plus_gx", "Sega - Master System - Mark III"),
-    sys("GG", "Game Gear", &["gg"], &[], "genesis_plus_gx", "Sega - Game Gear"),
-    sys("N64", "Nintendo 64", &["n64", "z64", "v64"], &[], "mupen64plus_next", "Nintendo - Nintendo 64"),
-    sys("NDS", "Nintendo DS", &["nds"], &[], "melondsds", "Nintendo - Nintendo DS"),
-    sys("3DS", "Nintendo 3DS", &["3ds", "cci", "cxi"], &[], "azahar", "Nintendo - Nintendo 3DS"),
-    sys("GC", "GameCube", &["gcm", "rvz", "gcz", "ciso", "iso"], &["gamecube", "ngc"], "dolphin", "Nintendo - GameCube"),
-    sys("WII", "Wii", &["wbfs", "rvz", "gcz", "ciso", "iso"], &[], "dolphin", "Nintendo - Wii"),
-    sys("WIIU", "Wii U", &["wua", "wud", "wux"], &[], "", "Nintendo - Wii U"),
-    sys("PS1", "PlayStation", &["chd", "cue", "m3u", "pbp", "iso"], &["psx", "ps", "playstation", "playstation1"], "pcsx_rearmed", "Sony - PlayStation"),
-    sys("PS2", "PlayStation 2", &["chd", "cso", "iso", "cue"], &["playstation2"], "pcsx2", "Sony - PlayStation 2"),
-    sys("PSP", "PSP", &["iso", "cso", "pbp", "chd"], &["playstationportable"], "ppsspp", "Sony - PlayStation Portable"),
-    sys("DC", "Dreamcast", &["gdi", "cdi", "chd", "cue", "m3u"], &["dreamcast"], "flycast", "Sega - Dreamcast"),
-    sys("SAT", "Saturn", &["chd", "cue", "m3u", "iso"], &["saturn", "segasaturn"], "mednafen_saturn", "Sega - Saturn"),
-    sys("XBOX", "Xbox", &["iso", "xiso"], &["originalxbox"], "", "Microsoft - Xbox"),
+    sys("A26", "Atari 2600", &["a26", "zip", "7z"], &[], "stella2014", "Atari - 2600", &["Atari 2600"], "atari2600"),
+    sys("A52", "Atari 5200", &["a52", "zip", "7z"], &[], "a5200", "Atari - 5200", &["Atari 5200"], "atari5200"),
+    sys("A78", "Atari 7800", &["a78", "zip", "7z"], &[], "prosystem", "Atari - 7800", &["Atari 7800"], "atari7800"),
+    sys("A800", "Atari 8-bit", &["atr", "xex", "atx", "zip", "7z"], &["atari800", "atarixl"], "atari800", "Atari - 8-bit Family", &["Atari 800", "Atari XEGS"], "atari8bit"),
+    sys("JAG", "Atari Jaguar", &["j64", "jag", "zip", "7z"], &["jaguar"], "virtualjaguar", "Atari - Jaguar", &["Atari Jaguar"], "jaguar"),
+    sys("LYNX", "Atari Lynx", &["lnx", "zip", "7z"], &[], "mednafen_lynx", "Atari - Lynx", &["Atari Lynx"], "lynx"),
+    sys("ST", "Atari ST", &["st", "stx", "msa", "zip", "7z"], &[], "hatari", "Atari - ST", &["Atari ST"], "atari-st"),
+    sys("GB", "Game Boy", &["gb", "zip", "7z"], &[], "gambatte", "Nintendo - Game Boy", &["Nintendo Game Boy"], "gb"),
+    sys("GBA", "Game Boy Advance", &["gba", "zip", "7z"], &[], "mgba", "Nintendo - Game Boy Advance", &["Nintendo Game Boy Advance"], "gba"),
+    sys("GBC", "Game Boy Color", &["gbc", "zip", "7z"], &[], "gambatte", "Nintendo - Game Boy Color", &["Nintendo Game Boy Color"], "gbc"),
+    sys("GEN", "Genesis", &["md", "gen", "smd", "zip", "7z"], &["megadrive"], "genesis_plus_gx", "Sega - Mega Drive - Genesis", &["Sega Genesis"], "genesis-slash-megadrive"),
+    sys("NES", "NES", &["nes", "unf", "unif", "zip", "7z"], &["famicom"], "fceumm", "Nintendo - Nintendo Entertainment System", &["Nintendo Entertainment System"], "nes"),
+    sys("FDS", "Famicom Disk System", &["fds", "zip", "7z"], &[], "fceumm", "Nintendo - Family Computer Disk System", &["Nintendo Famicom Disk System"], "fds"),
+    sys("PCE", "TurboGrafx-16", &["pce", "zip", "7z"], &["pcengine"], "mednafen_pce_fast", "NEC - PC Engine - TurboGrafx 16", &["NEC TurboGrafx-16"], "turbografx16--1"),
+    sys("PCECD", "TurboGrafx-CD", &["chd", "cue", "m3u"], &["pcenginecd", "tgcd"], "mednafen_pce_fast", "NEC - PC Engine CD - TurboGrafx-CD", &["NEC TurboGrafx-CD"], "turbografx-16-slash-pc-engine-cd"),
+    sys("SGX", "SuperGrafx", &["sgx", "zip", "7z"], &[], "mednafen_supergrafx", "NEC - PC Engine SuperGrafx", &["PC Engine SuperGrafx"], "supergrafx"),
+    sys("PCFX", "PC-FX", &["chd", "cue", "m3u"], &[], "mednafen_pcfx", "NEC - PC-FX", &["NEC PC-FX"], "pc-fx"),
+    sys("SNES", "Super Nintendo", &["sfc", "smc", "zip", "7z"], &["superfamicom", "sfc"], "snes9x", "Nintendo - Super Nintendo Entertainment System", &["Super Nintendo Entertainment System"], "snes"),
+    sys("SMS", "Master System", &["sms", "zip", "7z"], &[], "genesis_plus_gx", "Sega - Master System - Mark III", &["Sega Master System"], "sms"),
+    sys("GG", "Game Gear", &["gg", "zip", "7z"], &[], "genesis_plus_gx", "Sega - Game Gear", &["Sega Game Gear"], "gamegear"),
+    sys("SG", "SG-1000", &["sg", "zip", "7z"], &[], "genesis_plus_gx", "Sega - SG-1000", &["Sega SG-1000", "Sega SC-3000"], "sg1000"),
+    sys("32X", "Sega 32X", &["32x", "zip", "7z"], &[], "picodrive", "Sega - 32X", &["Sega 32X"], "sega32"),
+    sys("SCD", "Sega CD", &["chd", "cue", "m3u"], &["megacd"], "genesis_plus_gx", "Sega - Mega-CD - Sega CD", &["Sega CD"], "segacd"),
+    sys("N64", "Nintendo 64", &["n64", "z64", "v64", "zip", "7z"], &[], "mupen64plus_next", "Nintendo - Nintendo 64", &["Nintendo 64"], "n64"),
+    sys("VB", "Virtual Boy", &["vb", "vboy", "zip", "7z"], &[], "mednafen_vb", "Nintendo - Virtual Boy", &["Nintendo Virtual Boy"], "virtualboy"),
+    sys("PKMN", "Pokémon Mini", &["min", "zip", "7z"], &["pokemonmini"], "pokemini", "Nintendo - Pokemon Mini", &["Nintendo Pokemon Mini"], "pokemon-mini"),
+    sys("NDS", "Nintendo DS", &["nds"], &[], "melondsds", "Nintendo - Nintendo DS", &["Nintendo DS"], "nds"),
+    sys("3DS", "Nintendo 3DS", &["3ds", "cci", "cxi"], &[], "azahar", "Nintendo - Nintendo 3DS", &["Nintendo 3DS"], "3ds"),
+    sys("GC", "GameCube", &["gcm", "rvz", "gcz", "ciso", "iso"], &["ngc"], "dolphin", "Nintendo - GameCube", &["Nintendo GameCube"], "ngc"),
+    sys("WII", "Wii", &["wbfs", "rvz", "gcz", "ciso", "iso"], &[], "dolphin", "Nintendo - Wii", &["Nintendo Wii"], "wii"),
+    sys("WIIU", "Wii U", &["wua", "wud", "wux"], &[], "", "Nintendo - Wii U", &["Nintendo Wii U"], "wiiu"),
+    sys("SWITCH", "Switch", &["nsp", "xci"], &[], "", "", &["Nintendo Switch"], "switch"),
+    sys("PS1", "PlayStation", &["chd", "cue", "m3u", "pbp", "iso"], &["psx", "ps", "playstation1"], "pcsx_rearmed", "Sony - PlayStation", &["Sony Playstation"], "ps"),
+    sys("PS2", "PlayStation 2", &["chd", "cso", "iso", "cue"], &[], "pcsx2", "Sony - PlayStation 2", &["Sony Playstation 2"], "ps2"),
+    sys("PS3", "PlayStation 3", &["iso"], &[], "", "Sony - PlayStation 3", &["Sony Playstation 3"], "ps3"),
+    sys("PSP", "PSP", &["iso", "cso", "pbp", "chd"], &["playstationportable"], "ppsspp", "Sony - PlayStation Portable", &["Sony PSP", "Sony PSP Minis"], "psp"),
+    sys("DC", "Dreamcast", &["gdi", "cdi", "chd", "cue", "m3u"], &[], "flycast", "Sega - Dreamcast", &["Sega Dreamcast"], "dc"),
+    sys("SAT", "Saturn", &["chd", "cue", "m3u", "iso"], &[], "mednafen_saturn", "Sega - Saturn", &["Sega Saturn"], "saturn"),
+    sys("XBOX", "Xbox", &["iso", "xiso"], &["originalxbox"], "", "Microsoft - Xbox", &["Microsoft Xbox"], "xbox"),
+    sys("X360", "Xbox 360", &["iso", "zar"], &[], "", "Microsoft - Xbox 360", &["Microsoft Xbox 360"], "xbox360"),
+    sys("ARC", "Arcade", &["zip", "7z"], &["mame", "fbneo", "fba", "neogeo", "cps1", "cps2", "cps3"], "fbneo", "FBNeo - Arcade Games", &["Arcade", "SNK Neo Geo MVS", "SNK Neo Geo AES"], "arcade"),
+    sys("NGCD", "Neo Geo CD", &["chd", "cue", "m3u"], &[], "neocd", "SNK - Neo Geo CD", &["SNK Neo Geo CD"], "neo-geo-cd"),
+    sys("NGP", "Neo Geo Pocket", &["ngp", "zip", "7z"], &[], "mednafen_ngp", "SNK - Neo Geo Pocket", &["SNK Neo Geo Pocket"], "neo-geo-pocket"),
+    sys("NGPC", "Neo Geo Pocket Color", &["ngc", "ngpc", "zip", "7z"], &[], "mednafen_ngp", "SNK - Neo Geo Pocket Color", &["SNK Neo Geo Pocket Color"], "neo-geo-pocket-color"),
+    sys("WS", "WonderSwan", &["ws", "zip", "7z"], &[], "mednafen_wswan", "Bandai - WonderSwan", &["WonderSwan"], "wonderswan"),
+    sys("WSC", "WonderSwan Color", &["wsc", "zip", "7z"], &[], "mednafen_wswan", "Bandai - WonderSwan Color", &["WonderSwan Color"], "wonderswan-color"),
+    sys("3DO", "3DO", &["chd", "cue", "iso"], &[], "opera", "The 3DO Company - 3DO", &["3DO Interactive Multiplayer"], "3do"),
+    sys("CDI", "CD-i", &["chd"], &[], "same_cdi", "Philips - CD-i", &["Philips CD-i"], "philips-cd-i"),
+    sys("COL", "ColecoVision", &["col", "zip", "7z"], &["coleco"], "gearcoleco", "Coleco - ColecoVision", &["ColecoVision"], "colecovision"),
+    sys("INTV", "Intellivision", &["int", "zip", "7z"], &[], "freeintv", "Mattel - Intellivision", &["Mattel Intellivision"], "intellivision"),
+    sys("VEC", "Vectrex", &["vec", "zip", "7z"], &[], "vecx", "GCE - Vectrex", &["GCE Vectrex"], "vectrex"),
+    sys("SV", "Supervision", &["sv", "zip", "7z"], &[], "potator", "Watara - Supervision", &["Watara Supervision"], "watara-slash-quickshot-supervision"),
+    sys("C64", "Commodore 64", &["d64", "t64", "crt", "prg", "g64", "zip", "7z"], &[], "vice_x64", "Commodore - 64", &["Commodore 64"], "c64"),
+    sys("AMI", "Amiga", &["adf", "ipf", "lha", "hdf", "zip", "7z"], &[], "puae", "Commodore - Amiga", &["Commodore Amiga"], "amiga"),
+    sys("ZX", "ZX Spectrum", &["tzx", "z80", "sna", "zip", "7z"], &["spectrum"], "fuse", "Sinclair - ZX Spectrum", &["Sinclair ZX Spectrum"], "zxs"),
+    sys("CPC", "Amstrad CPC", &["dsk", "cdt", "zip", "7z"], &[], "cap32", "Amstrad - CPC", &["Amstrad CPC", "Amstrad GX4000"], "acpc"),
+    sys("MSX", "MSX", &["mx1", "mx2", "dsk", "zip", "7z"], &["msx1", "msx2"], "bluemsx", "Microsoft - MSX", &["Microsoft MSX", "Microsoft MSX2", "Microsoft MSX2+"], "msx"),
+    sys("X68", "X68000", &["xdf", "hdm", "dim", "zip", "7z"], &[], "px68k", "Sharp - X68000", &["Sharp X68000"], "sharp-x68000"),
+    sys("PC98", "PC-98", &["hdi", "fdi", "d98", "zip", "7z"], &["pc9801"], "np2kai", "NEC - PC-98", &["NEC PC-9801"], "pc-9800-series"),
+    sys("PC88", "PC-88", &["d88", "zip", "7z"], &["pc8801"], "quasi88", "NEC - PC-88", &["NEC PC-8801"], "pc-8800-series"),
+    sys("DOS", "MS-DOS", &["dosz", "zip", "7z"], &["pcdos"], "dosbox_pure", "DOS", &["MS-DOS"], "dos"),
 ];
+
+impl System {
+    /// Whether a folder is named after this system.
+    fn owns(&self, folder: &str) -> bool {
+        let bare = |s: &str| {
+            let s: String = s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+            let maker = ["sony", "nintendo", "sega", "microsoft", "nec", "snk", "atari", "commodore"];
+            // A maker's name alone says nothing.
+            let rest = maker
+                .iter()
+                .find_map(|m| s.strip_prefix(m))
+                .filter(|r| r.len() > 1 && !r.chars().all(|c| c.is_ascii_digit()));
+            rest.map(str::to_string).unwrap_or(s)
+        };
+        let name = bare(folder);
+        let all = [self.id, self.name, self.art]
+            .into_iter()
+            .chain(self.folders.iter().copied())
+            .chain(self.listed.iter().copied());
+        !name.is_empty() && all.map(bare).any(|n| n == name)
+    }
+}
 
 /// The system a file is for: by its ending if only one uses that, or else by the nearest folder named after one.
 fn system_of(path: &Path, by_ext: &HashMap<&str, Vec<&'static System>>) -> Option<&'static System> {
@@ -59,13 +134,24 @@ fn system_of(path: &Path, by_ext: &HashMap<&str, Vec<&'static System>>) -> Optio
     if let [only] = all[..] {
         return Some(only);
     }
-    path.ancestors().skip(1).find_map(|dir| {
-        let name = dir.file_name()?.to_str()?.to_lowercase();
-        let name: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
-        let bare = ["sony", "nintendo", "sega", "microsoft"].iter().find_map(|m| name.strip_prefix(m)).unwrap_or(&name);
-        all.iter().copied().find(|s| [name.as_str(), bare].iter().any(|n| s.id.eq_ignore_ascii_case(n) || s.folders.contains(n)))
-    })
+    path.ancestors()
+        .skip(1)
+        .find_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            all.iter().copied().find(|s| s.owns(name))
+        })
+        .filter(|s| s.id != "ARC" || !path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| BOARDS.contains(&n)))
 }
+
+/// Arcade boards' own files, which sit beside the games that need them.
+const BOARDS: &[&str] = &[
+    "acpsx", "airlbios", "ar_bios", "atpsx", "awbios", "bctvidbs", "bubsys", "cchip", "chihiro", "cpzn1", "cpzn2",
+    "crysbios", "cvs", "decocass", "f355bios", "f355dlx", "galgbios", "gp_110", "gq863", "hikaru", "hng64",
+    "hod2bios", "isgsm", "itech3", "konamigv", "konamigx", "lindbios", "macsbios", "maxaflex", "megaplay", "megatech",
+    "midssio", "mie", "namcoc69", "namcoc70", "namcoc75", "naomi", "naomi2", "naomigd", "neogeo", "nss", "pgm",
+    "playch10", "psarc95", "psar", "qsound", "qsound_hle", "segasp", "sfcbox", "sgypbios", "skns", "stvbios",
+    "sys573", "sys246", "sys256", "taitofx1", "taitogn", "taitotz", "tps", "triforce", "vspsx", "ym2608",
+];
 
 /// The files a disc's index names, which have to stay beside it.
 fn parts(path: &Path) -> Vec<PathBuf> {
@@ -118,7 +204,7 @@ pub fn system(id: &str) -> Option<&'static System> {
 }
 
 /// "Zelda, The - Link (USA) (Rev 1)" as a title and its edition.
-fn split_name(name: &str) -> (String, Option<String>) {
+pub fn split_name(name: &str) -> (String, Option<String>) {
     let at = name.find(['(', '[']).unwrap_or(name.len());
     let mut title = name[..at].trim().to_string();
     for a in ["The", "A", "An"] {
@@ -445,9 +531,13 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
             let listed: bool =
                 tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM known WHERE system=?)")?.query_row([sys], |r| r.get(0))?;
             let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let art = system(sys).filter(|_| !listed && stem.contains('(')).map(|s| format!("{}/{}", s.art, art_name(stem)));
-            tx.prepare_cached("UPDATE game SET sha1=?,state=3,art=COALESCE(art,?) WHERE id=?")?.execute(params![sum, art, id])?;
+            let art = system(sys)
+                .filter(|s| !listed && stem.contains('(') && !s.art.is_empty())
+                .map(|s| format!("{}/{}", s.art, art_name(stem)));
+            tx.prepare_cached("UPDATE game SET sha1=?,state=3,art=COALESCE(art,?) WHERE id=?")?
+                .execute(params![sum, art, id])?;
         }
+        guide::fit(&tx, *id)?;
     }
     // A better name can move a game from one set of versions to another.
     for (id, _, sys, _, sort) in &todo {
@@ -540,6 +630,9 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     parts.next()
 }
 
+/// Stars there run lower than Steam's percentages, so they're raised to compare.
+pub const BACKLOGGD: i64 = 10;
+
 /// Where a retro game places in lists. `rated` is its score and how many gave one. Most games haven't been looked up,
 /// so how well known one is counts too, and stands alone until then.
 pub fn rank(system: &str, title: &str, rated: Option<(i64, i64)>) -> Option<i64> {
@@ -555,8 +648,9 @@ pub fn rank(system: &str, title: &str, rated: Option<(i64, i64)>) -> Option<i64>
             .collect()
     });
     let fame = all.get(&(self::system(system)?.id, sort_key(title))).copied();
-    // Stars run lower than Steam's percentages, so they're raised to compare.
-    let Some(stars) = rated.map(|(score, votes)| crate::db::rank((score + 10).min(100), votes)) else { return fame };
+    let Some(stars) = rated.map(|(score, votes)| crate::db::rank(score, votes)) else {
+        return fame;
+    };
     Some((stars + fame.unwrap_or(600)) / 2)
 }
 
@@ -582,7 +676,7 @@ pub fn weigh(db: &Connection) -> Result<()> {
     let mut all: Vec<(i64, i64)> = Vec::new();
     while let Some(r) = rows.next()? {
         let (system, title, score): (String, String, Option<i64>) = (r.get(1)?, r.get(2)?, r.get(3)?);
-        if let Some(n) = rank(&system, &title, score.map(|s| (s, 100))) {
+        if let Some(n) = rank(&system, &title, score.map(|s| ((s + BACKLOGGD).min(100), 100))) {
             all.push((n, r.get(0)?));
         }
     }

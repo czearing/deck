@@ -1,5 +1,6 @@
 //! Looks games up online and keeps what it finds: Steam's description and screenshots, or Backloggd's player rating for
-//! a console game. Both give written reviews. An opened game goes first; the rest follow bit by bit, best known first.
+//! a console game the guide has no score for. Both give written reviews. An opened game goes first; then ones played or
+//! marked as favorites, and ones without a score. The rest wait until they're opened.
 //! `looked` is when a game was last looked up: 0 is never, and `DESCRIBED` has all but its reviews.
 use crate::web::fetch;
 use anyhow::{Context, Result};
@@ -44,12 +45,14 @@ pub fn up(db: &Connection, id: u32) -> Result<bool> {
     Ok(found)
 }
 
-/// Works through every game not looked up yet. `ready` holds it back until it's a good time, and `got` hears of each.
+/// Works through the games that can't wait to be opened. `ready` holds it back until it's a good time, and `got` hears of each.
 pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, bool)) -> Result<()> {
     const PLAYED: &str = "SELECT id FROM game WHERE id IN (SELECT id FROM game WHERE played>0 UNION SELECT id FROM game
         WHERE fav>0) AND looked<=0 AND state<>0 AND hidden=0 ORDER BY played DESC LIMIT 1";
-    const REST: &str = "SELECT id FROM game WHERE looked<=0 AND state<>0 AND hidden=0 ORDER BY rank DESC LIMIT 1";
-    const MISSED: &str = "SELECT id FROM game WHERE score IS NULL AND looked>0 AND looked<unixepoch()-?1 AND system<>'STEAM'
+    const REST: &str =
+        "SELECT id FROM game WHERE looked<=0 AND score IS NULL AND state<>0 AND hidden=0 ORDER BY rank DESC LIMIT 1";
+    const MISSED: &str =
+        "SELECT id FROM game WHERE score IS NULL AND looked>0 AND looked<unixepoch()-?1 AND system<>'STEAM'
         AND hidden=0 ORDER BY looked LIMIT 1";
     let mut tries = 0;
     loop {
@@ -306,39 +309,12 @@ fn plain(html: &str) -> String {
     kept.join("\n").trim().to_string()
 }
 
-fn slug(system: &str) -> &'static str {
-    match system {
-        "A26" => "atari2600",
-        "GBA" => "gba",
-        "GBC" => "gbc",
-        "GEN" => "genesis-slash-megadrive",
-        "NES" => "nes",
-        "PCE" => "turbografx16--1",
-        "SNES" => "snes",
-        "SMS" => "sms",
-        "GG" => "gamegear",
-        "N64" => "n64",
-        "NDS" => "nds",
-        "3DS" => "3ds",
-        "GC" => "ngc",
-        "WII" => "wii",
-        "WIIU" => "wiiu",
-        "PS1" => "ps",
-        "PS2" => "ps2",
-        "PSP" => "psp",
-        "DC" => "dc",
-        "SAT" => "saturn",
-        "XBOX" => "xbox",
-        _ => "gb",
-    }
-}
-
 fn key(title: &str) -> String {
     title.to_lowercase().replace('é', "e").replace('&', "and").chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 /// A title as its words, with numbers all written one way and without the owner's name some lists put in front.
-fn terms(title: &str) -> Vec<String> {
+pub fn terms(title: &str) -> Vec<String> {
     const ROMAN: [&str; 9] = ["ii", "iii", "iv", "", "vi", "vii", "viii", "ix", ""];
     let t = title.to_lowercase().replace(['é', 'è'], "e").replace(['ō', 'ô'], "o").replace('ū', "u").replace('&', " and ");
     let t = t.replace(['\'', '’', '.'], "");
@@ -348,12 +324,12 @@ fn terms(title: &str) -> Vec<String> {
 }
 
 /// A title and its subtitle.
-fn halves(title: &str) -> (&str, &str) {
+pub fn halves(title: &str) -> (&str, &str) {
     title.split_once(':').or_else(|| title.split_once(" - ")).map_or((title, ""), |(a, b)| (a.trim(), b.trim()))
 }
 
 /// How far apart two titles are, when they could be of one game: 0 is the same, and anything else needs the year to agree.
-fn apart(ours: &str, theirs: &str) -> Option<i64> {
+pub fn apart(ours: &str, theirs: &str) -> Option<i64> {
     let (a, b) = (terms(ours), terms(theirs));
     if a.concat() == b.concat() {
         return Some(0);
@@ -404,15 +380,17 @@ fn after<'a>(s: &'a str, mark: &'a str, end: char) -> impl Iterator<Item = &'a s
 
 const SITE: &str = "https://backloggd.com";
 /// How many ratings make a score. `rank` already gives few of them little say.
-const FEWEST: u64 = 5;
+pub const FEWEST: u64 = 5;
 
 fn players(db: &Connection, id: u32, title: &str, system: &str, year: Option<i64>) -> Result<bool> {
     let near: &[&str] = match system {
         "GB" => &["gb", "gbc"],
         "GBC" => &["gbc", "gb"],
-        "NES" => &["nes", "famicom", "fds"],
+        "NES" | "FDS" => &["nes", "famicom", "fds"],
         "SNES" => &["snes", "sfam"],
-        _ => &[slug(system)],
+        "MSX" => &["msx", "msx2"],
+        "ARC" => &["arcade", "neogeomvs", "neogeoaes"],
+        _ => &[crate::tag::system(system).map_or("", |s| s.slug)],
     };
     let mut tried: HashSet<String> = HashSet::new();
     for query in wordings(title) {
@@ -475,8 +453,12 @@ fn page(db: &Connection, id: u32, title: &str, system: &str, near: &[&str], game
     }
     let score = (sum / n as f64 * 20.0).round() as i64;
     let rates = format!("{n} players on Backloggd");
-    let rank = crate::tag::rank(system, title, Some((score, n as i64)));
-    db.execute("UPDATE game SET score=?, rates=?, rank=? WHERE id=?", params![score, rates, rank, id])?;
+    let rank = crate::tag::rank(system, title, Some(((score + crate::tag::BACKLOGGD).min(100), n as i64)));
+    // One measure for the whole library where there is one.
+    db.execute(
+        "UPDATE game SET score=?, rates=?, rank=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM guide WHERE id=game.guide AND votes>=?)",
+        params![score, rates, rank, id, FEWEST],
+    )?;
     Ok(Some(true))
 }
 

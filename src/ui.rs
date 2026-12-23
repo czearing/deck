@@ -65,7 +65,16 @@ enum Check {
 }
 
 /// Whether it's a good time for work nobody asked for.
-type Calm = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+/// How much may be done in the background: nothing beside a game or while Deck is out of sight.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Default)]
+pub enum Ease {
+    #[default]
+    Busy,
+    Front,
+    Plugged,
+}
+
+type Calm = std::sync::Arc<(std::sync::Mutex<Ease>, std::sync::Condvar)>;
 
 /// Downloads asked to stop.
 type Stop = Arc<Mutex<HashSet<u32>>>;
@@ -296,7 +305,7 @@ impl App {
         work::downloads(data.clone(), gets, stop.clone(), tell.clone(), cc.egui_ctx.clone());
         work::finder(data.clone(), finds, tell.clone(), cc.egui_ctx.clone());
         let calm = Calm::default();
-        work::filler(data.clone(), calm.clone(), tell.clone());
+        work::filler(data.clone(), calm.clone(), tell.clone(), cc.egui_ctx.clone());
         let (watch, looks) = channel();
         let (say, ctx) = (tell.clone(), cc.egui_ctx.clone());
         crate::running::watch(data.clone(), looks, move |id| {
@@ -404,7 +413,11 @@ impl App {
 
     /// The library is looked up while Deck is in front and plugged in: on battery it would keep the Wi-Fi awake.
     fn settle(&mut self, focused: bool) {
-        let calm = focused && self.alone() && self.plugged;
+        let calm = match focused && self.alone() {
+            true if self.plugged => Ease::Plugged,
+            true => Ease::Front,
+            false => Ease::Busy,
+        };
         let mut on = self.calm.0.lock().unwrap();
         if *on != calm {
             *on = calm;

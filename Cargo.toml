@@ -9,6 +9,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 cpal = "0.16"
 dirs = "6"
 eframe = { version = "0.31", default-features = false, features = ["glow"] }
+flate2 = "1"
 gilrs = "0.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

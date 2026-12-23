@@ -1,6 +1,6 @@
 //! What happens off the drawing thread. Each of these sleeps until it's asked for something.
 use super::*;
-use crate::{look, steam, tag, update};
+use crate::{guide, look, steam, tag, update};
 
 /// Answers lists and tag counts.
 pub fn lists(data: PathBuf, asks: Receiver<Ask>, tell: Sender<Told>, ctx: Context) {
@@ -127,19 +127,28 @@ pub fn finder(data: PathBuf, finds: Receiver<u32>, tell: Sender<Told>, ctx: Cont
     });
 }
 
-/// Looks the rest of the library up while `calm` is set.
-pub fn filler(data: PathBuf, calm: Calm, tell: Sender<Told>) {
+/// Fetches the guide, then looks up what it leaves out, while `calm` allows. The first guide doesn't wait for power.
+pub fn filler(data: PathBuf, calm: Calm, tell: Sender<Told>, ctx: Context) {
     std::thread::spawn(move || {
-        let Ok(db) = db::open(&data) else { return };
-        let ready = || drop(calm.1.wait_while(calm.0.lock().unwrap(), |on| !*on));
+        let Ok(mut db) = db::open(&data) else { return };
+        let wait = |need: Ease| drop(calm.1.wait_while(calm.0.lock().unwrap(), |now| *now < need));
         loop {
+            let need = if guide::any(&db).unwrap_or(false) { Ease::Plugged } else { Ease::Front };
+            match guide::renew(&mut db, &data, &|| wait(need)) {
+                Ok(Some(_)) => {
+                    let _ = tell.send(Told::Changed);
+                    ctx.request_repaint();
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("guide: {e:#}"),
+            }
             // Heard at the next frame, so it never wakes the screen.
             let got = |id, _| drop(tell.send(Told::Looked(id)));
-            if let Err(e) = look::fill(&db, ready, got) {
+            if let Err(e) = look::fill(&db, || wait(Ease::Plugged), got) {
                 eprintln!("look up: {e:#}");
             }
             std::thread::sleep(Duration::from_secs(600));
-            ready();
+            wait(Ease::Front);
         }
     });
 }

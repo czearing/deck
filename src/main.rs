@@ -4,6 +4,7 @@ mod art;
 mod db;
 mod device;
 mod emu;
+mod guide;
 mod input;
 mod look;
 mod running;
@@ -30,7 +31,11 @@ fn main() -> Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["known", from] => println!("{} known releases", tag::load_known(&mut db::open(&data)?, Path::new(from))?),
         ["fetch"] => {
-            let c = db::open(&data)?;
+            let mut c = db::open(&data)?;
+            println!(
+                "{} games in the guide",
+                guide::renew(&mut c, &data, &|| ())?.map_or("No newer".into(), |n| n.to_string())
+            );
             look::fill(&c, || (), |id, found| println!("{id} {}", if found { "found" } else { "nothing" }))?;
         }
         ["pack", to] => println!("{} releases", db::pack(&db::open(&data)?, Path::new(to))?),
