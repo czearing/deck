@@ -53,6 +53,11 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
                 }
                 steam_was = now;
             }
+            match crate::cloud::catch_up(&data, &db) {
+                Err(crate::cloud::Fail::Key) => say(Told::Note(running::BAD_KEY.into())),
+                Err(crate::cloud::Fail::Other(e)) => eprintln!("saves: {e}"),
+                _ => {}
+            }
             if matches!(c, Check::Steam) {
                 return Ok(());
             }

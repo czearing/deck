@@ -54,6 +54,14 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 Deck finds them, starts each game full screen in one that plays it, and pauses, resumes, and quits it like any other game.
 **More → Play with…** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
 
+**Cloud saves** — go on from where you left off on any device, through your own server. **Power → Cloud saves** opens a
+small file for the server's address and key; pick it again to try them. Deck fetches the newest save before a game starts
+and sends yours when it closes. Without the server you play as usual, and saves go up once it's back. If a game was saved in
+two places, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
+It works for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
+TurboGrafx-16 and WonderSwan in RetroArch, and for the cartridges mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX play.
+Save states, and systems that keep every game on shared cards, such as PS2, aren't synced.
+
 <details>
 <summary>Supported systems and library settings</summary>
 
@@ -74,7 +82,9 @@ Disc games, zipped games, and arcade games go in a folder named after their syst
 Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application Support/Deck` on Mac:
 
 - `emulators.txt` adds emulators or changes how they start, in the format of [Deck's own list](assets/emulators.txt).
+  A `saves` line there has Deck sync an emulator's saves.
 - `games.txt` replaces the default `Games` folder with your own folders, one per line.
+- `server.txt` has the server for cloud saves: `address = https://…` and `key = …`.
 - `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from, one per line.
 
 Choose **Power → Look for new games** to rescan. Deck downloads the LaunchBox Games Database (about 110 MB, checked

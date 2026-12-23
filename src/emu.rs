@@ -4,7 +4,7 @@
 use crate::web::fetch;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +17,8 @@ struct Emulator {
     /// The core it loads for each system, for one that works that way.
     cores: Vec<(String, String)>,
     site: String,
+    /// Where it keeps in-game saves, each for some systems or, with none named, for all.
+    saves: Vec<(Vec<String>, String)>,
 }
 
 /// A game's emulator, and what to start it with.
@@ -26,6 +28,8 @@ pub struct Ready {
     pub key: String,
     pub program: PathBuf,
     pub args: Vec<String>,
+    /// The game's in-game save, there or not, if it's known where that goes.
+    pub save: Option<PathBuf>,
 }
 
 /// Something in the list of what could play a game.
@@ -61,6 +65,10 @@ fn read(text: &str) -> Vec<Emulator> {
                 "programs" if Path::new(v).is_absolute() => e.programs = vec![v.into()],
                 "programs" => e.programs = words().collect(),
                 "run" => e.run = words().collect(),
+                "saves" => {
+                    let (of, at) = v.split_once(": ").unwrap_or(("", v));
+                    e.saves.push((of.split_whitespace().map(str::to_uppercase).collect(), at.trim().into()));
+                }
                 "site" => e.site = v.into(),
                 _ => {}
             }
@@ -76,8 +84,14 @@ fn catalog(data: &Path) -> Vec<Emulator> {
     rest.sort_by_key(|e| e.systems.len());
     for e in rest {
         match all.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&e.name)) {
-            Some(own) if own.cores.is_empty() => own.cores = e.cores,
-            Some(_) => {}
+            Some(own) => {
+                if own.cores.is_empty() {
+                    own.cores = e.cores;
+                }
+                if own.saves.is_empty() {
+                    own.saves = e.saves;
+                }
+            }
             None => all.push(e),
         }
     }
@@ -108,7 +122,7 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
     if let Some(program) = used.as_deref().map(PathBuf::from).filter(|p| p.is_absolute() && p.exists()) {
         let (name, key) = (called(&program), program.to_string_lossy().into_owned());
         let program = inside(program).with_context(|| format!("{name} couldn't be opened"))?;
-        return Ok(Ok(Ready { name, key, program, args: vec![rom.into()] }));
+        return Ok(Ok(Ready { name, key, program, args: vec![rom.into()], save: None }));
     }
     let all = catalog(data);
     let suits = suited(&all, system, used.as_deref());
@@ -118,9 +132,8 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
     };
     let mut core_at = String::new();
     if e.run.iter().any(|a| a == "{core}") {
-        let known = e.cores.iter().chain(all.iter().flat_map(|a| &a.cores)).find(|c| c.0 == system);
-        let known = known.with_context(|| format!("{} has no core for this system", e.name))?;
-        core_at = core(&program, &known.1)?.to_string_lossy().into_owned();
+        let known = core_for(e, &all, system).with_context(|| format!("{} has no core for this system", e.name))?;
+        core_at = core(&program, known)?.to_string_lossy().into_owned();
     }
     let at = Path::new(rom);
     let fill = |a: &String| match a.as_str() {
@@ -129,7 +142,115 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
         "{name}" => at.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         _ => a.replace("{rom}", rom),
     };
-    Ok(Ok(Ready { name: e.name.clone(), key: e.name.clone(), args: e.run.iter().map(fill).collect(), program }))
+    let save = save(e, &all, &program, system, at);
+    Ok(Ok(Ready { name: e.name.clone(), key: e.name.clone(), args: e.run.iter().map(fill).collect(), program, save }))
+}
+
+fn core_for<'a>(e: &'a Emulator, all: &'a [Emulator], system: &str) -> Option<&'a str> {
+    let mut known = e.cores.iter().chain(all.iter().flat_map(|a| &a.cores));
+    Some(&known.find(|c| c.0 == system)?.1)
+}
+
+/// Where the emulators in use keep the saves of these games, each a system and a path.
+pub fn saves(data: &Path, db: &Connection, games: &[(String, String)]) -> Vec<Option<PathBuf>> {
+    let all = catalog(data);
+    let mut plays = HashMap::new();
+    let mut one = |(system, rom): &(String, String)| {
+        let found = plays.entry(system.clone()).or_insert_with(|| {
+            let used = used(db, system).filter(|u| !Path::new(u).is_absolute());
+            let suits = suited(&all, system, used.as_deref());
+            let here = programs(&suits);
+            suits.into_iter().find_map(|e| Some((e, pick(e, &here)?)))
+        });
+        let (e, program) = found.as_ref()?;
+        save(e, &all, program, system, Path::new(rom))
+    };
+    games.iter().map(&mut one).collect()
+}
+
+/// Where an emulator keeps a game's save: the newest there is, or else the first place that could take one.
+fn save(e: &Emulator, all: &[Emulator], program: &Path, system: &str, rom: &Path) -> Option<PathBuf> {
+    let text = |p: Option<PathBuf>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let mut any = Vec::new();
+    for (_, at) in e.saves.iter().filter(|s| s.0.is_empty() || s.0.iter().any(|s| s == system)) {
+        let mut at = at.clone();
+        if at.contains("{cores}") {
+            let Some(dir) = core_saves(program, core_for(e, all, system)?, rom) else { continue };
+            at = at.replace("{cores}", &text(Some(dir)));
+        }
+        at = at.replace("{folder}", &text(rom.parent().map(Into::into)));
+        at = at.replace("{program}", &text(program.parent().map(Into::into)));
+        at = at.replace("{documents}", &text(dirs::document_dir())).replace("{config}", &text(dirs::data_dir()));
+        any.push(PathBuf::from(at.replace("{home}", &text(dirs::home_dir())).replace("{name}", &rom.file_stem()?.to_string_lossy())));
+    }
+    let time = |p: &PathBuf| p.metadata().ok()?.modified().ok();
+    let newest = any.iter().filter(|p| time(p).is_some()).max_by_key(|p| time(p)).cloned();
+    let made = |p: &PathBuf| e.saves.iter().any(|s| s.1.contains("{cores}")) || p.parent().is_some_and(Path::is_dir);
+    newest.or_else(|| any.into_iter().find(made))
+}
+
+/// The folder RetroArch has a core keep saves in, which by default is named after the core.
+fn core_saves(program: &Path, core: &str, rom: &Path) -> Option<PathBuf> {
+    const NAMES: [(&str, &str); 15] = [
+        ("snes9x", "Snes9x"),
+        ("mgba", "mGBA"),
+        ("gambatte", "Gambatte"),
+        ("fceumm", "FCEUmm"),
+        ("genesis_plus_gx", "Genesis Plus GX"),
+        ("picodrive", "PicoDrive"),
+        ("pcsx_rearmed", "PCSX-ReARMed"),
+        ("melondsds", "melonDS DS"),
+        ("mupen64plus_next", "Mupen64Plus-Next"),
+        ("mednafen_pce_fast", "Beetle PCE Fast"),
+        ("mednafen_supergrafx", "Beetle SuperGrafx"),
+        ("mednafen_vb", "Beetle VB"),
+        ("mednafen_wswan", "Beetle WonderSwan"),
+        ("mednafen_ngp", "Beetle NeoPop"),
+        ("mednafen_lynx", "Beetle Lynx"),
+    ];
+    let (home, settings) = retroarch(program).ok()?;
+    let on = |k: &str, usual: bool| setting(&settings, k).map_or(usual, |v| v == "true");
+    let beside = rom.parent()?.to_path_buf();
+    let mut dir = match setting(&settings, "savefile_directory").filter(|s| *s != "default") {
+        _ if on("savefiles_in_content_dir", false) => beside.clone(),
+        Some(s) => placed(&home, s),
+        None if cfg!(target_os = "macos") => dirs::document_dir()?.join("RetroArch").join("saves"),
+        None => home.join("saves"),
+    };
+    if on("sort_savefiles_by_content_enable", false) {
+        dir.push(beside.file_name()?);
+    }
+    if on("sort_savefiles_enable", true) {
+        dir.push(NAMES.iter().find(|n| n.0 == core)?.1);
+    }
+    Some(dir)
+}
+
+/// RetroArch's own folder, and its settings.
+fn retroarch(program: &Path) -> Result<(PathBuf, String)> {
+    let home = match std::env::consts::OS {
+        "windows" => program.parent().context("RetroArch isn't in a folder")?.to_path_buf(),
+        "macos" => dirs::data_dir().unwrap_or_default().join("RetroArch"),
+        _ => dirs::config_dir().unwrap_or_default().join("retroarch"),
+    };
+    let settings = [home.join("retroarch.cfg"), home.join("config").join("retroarch.cfg")];
+    let settings = settings.iter().find_map(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+    Ok((home, settings))
+}
+
+fn setting<'a>(settings: &'a str, name: &str) -> Option<&'a str> {
+    let mut all = settings.lines().filter_map(|l| l.split_once('='));
+    let v = all.find(|l| l.0.trim() == name)?.1.trim().trim_matches('"');
+    Some(v).filter(|v| !v.is_empty())
+}
+
+/// A folder as RetroArch writes it, where : is its own.
+fn placed(home: &Path, dir: &str) -> PathBuf {
+    match dir {
+        s if s.starts_with(':') => home.join(s[1..].trim_start_matches(['\\', '/'])),
+        s if s.starts_with("~/") => dirs::home_dir().unwrap_or_default().join(&s[2..]),
+        s => s.into(),
+    }
 }
 
 /// Everything that could play a system: the emulators here that are known to, any other program among the user's
@@ -333,20 +454,9 @@ fn core(program: &Path, name: &str) -> Result<PathBuf> {
         ("macos", _) => ("apple/osx/x86_64", "dylib"),
         _ => ("linux/x86_64", "so"),
     };
-    let home = match std::env::consts::OS {
-        "windows" => program.parent().context("RetroArch isn't in a folder")?.to_path_buf(),
-        "macos" => dirs::data_dir().unwrap_or_default().join("RetroArch"),
-        _ => dirs::config_dir().unwrap_or_default().join("retroarch"),
-    };
-    let settings = [home.join("retroarch.cfg"), home.join("config").join("retroarch.cfg")];
-    let settings = settings.iter().find_map(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    let set = settings.lines().find_map(|l| l.strip_prefix("libretro_directory")?.split('"').nth(1));
-    let dir = match set.filter(|s| !s.is_empty() && *s != "default") {
-        Some(s) if s.starts_with(':') => home.join(s[1..].trim_start_matches(['\\', '/'])),
-        Some(s) if s.starts_with("~/") => dirs::home_dir().unwrap_or_default().join(&s[2..]),
-        Some(s) => s.into(),
-        None => home.join("cores"),
-    };
+    let (home, settings) = retroarch(program)?;
+    let set = setting(&settings, "libretro_directory").filter(|s| *s != "default");
+    let dir = set.map_or_else(|| home.join("cores"), |s| placed(&home, s));
     let file = format!("{name}_libretro.{ext}");
     let path = dir.join(&file);
     if !path.exists() {

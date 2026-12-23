@@ -6,7 +6,10 @@
 # systems   what it plays, by the short names in src/tag.rs.
 # programs  names to look for, or a whole path. * stands for anything.
 # run       what it's started with. {rom} is the game, {folder} the folder it's in and {name} its name without ending.
-# cores     for one that loads a core per system: SYSTEM:core. {core} is that core's path.
+# saves     where in-game saves go, for Deck to sync: {folder} and {name} as above, {program} the emulator's own folder,
+#           {documents}, {config} and {home} the user's. Start with "SYSTEM SYSTEM: " when it's only for some. Can repeat.
+# cores     for one that loads a core per system: SYSTEM:core. {core} is that core's path, and in
+#           saves {cores} is the folder that core keeps them in.
 
 [DuckStation]
 systems = PS1
@@ -36,6 +39,7 @@ site = https://dolphin-emu.org/download
 systems = NDS
 programs = melonDS.exe melonDS.app melonDS*.AppImage melonDS
 run = -f {rom}
+saves = {folder}/{name}.sav
 site = https://melonds.kuribo64.net/downloads.php
 
 [Azahar]
@@ -84,36 +88,49 @@ site = https://ryujinx.app
 systems = GBA GB GBC
 programs = mGBA.exe mGBA.app mGBA*.AppImage mgba-qt
 run = -f {rom}
+saves = {folder}/{name}.sav
 site = https://mgba.io/downloads.html
 
 [Snes9x]
 systems = SNES
 programs = snes9x*.exe Snes9x.app snes9x-gtk
 run = -fullscreen {rom}
+saves = {program}/Saves/{name}.srm
+saves = {config}/Snes9x/SRAMs/{name}.srm
+saves = {folder}/{name}.srm
 site = https://www.snes9x.com
 
 [bsnes]
 systems = SNES
 programs = bsnes.exe bsnes.app bsnes
 run = --fullscreen {rom}
+saves = {folder}/{name}.srm
 site = https://github.com/bsnes-emu/bsnes/releases
 
 [SameBoy]
 systems = GB GBC
 programs = sameboy.exe SameBoy.app sameboy
 run = --fullscreen {rom}
+saves = {folder}/{name}.sav
 site = https://sameboy.github.io
 
 [Mesen]
 systems = NES FDS SNES GB GBC GBA PCE PCECD SGX SMS GG SG WS WSC COL
 programs = Mesen.exe Mesen.app Mesen*.AppImage Mesen
 run = --fullscreen {rom}
+saves = NES GBA SMS GG: {program}/Saves/{name}.sav
+saves = SNES GB GBC: {program}/Saves/{name}.srm
+saves = NES GBA SMS GG: {documents}/Mesen2/Saves/{name}.sav
+saves = SNES GB GBC: {documents}/Mesen2/Saves/{name}.srm
+saves = NES GBA SMS GG: {config}/Mesen2/Saves/{name}.sav
+saves = SNES GB GBC: {config}/Mesen2/Saves/{name}.srm
 site = https://www.mesen.ca
 
 [FCEUX]
 systems = NES FDS
 programs = fceux*.exe qfceux.exe fceux.app fceux
 run = {rom}
+saves = NES: {program}/sav/{name}.sav
 site = https://fceux.com
 
 [RMG]
@@ -273,4 +290,5 @@ site = https://tasvideos.org/BizHawk
 cores = A26:stella2014 A52:a5200 A78:prosystem A800:atari800 JAG:virtualjaguar LYNX:mednafen_lynx ST:hatari GB:gambatte GBA:mgba GBC:gambatte GEN:genesis_plus_gx NES:fceumm FDS:fceumm PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx PCFX:mednafen_pcfx SNES:snes9x SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx 32X:picodrive SCD:genesis_plus_gx N64:mupen64plus_next VB:mednafen_vb PKMN:pokemini NDS:melondsds 3DS:azahar GC:dolphin WII:dolphin PS1:pcsx_rearmed PS2:pcsx2 PSP:ppsspp DC:flycast SAT:mednafen_saturn ARC:fbneo NGCD:neocd NGP:mednafen_ngp NGPC:mednafen_ngp WS:mednafen_wswan WSC:mednafen_wswan 3DO:opera CDI:same_cdi COL:gearcoleco INTV:freeintv VEC:vecx SV:potator C64:vice_x64 AMI:puae ZX:fuse CPC:cap32 MSX:bluemsx X68:px68k PC98:np2kai PC88:quasi88 DOS:dosbox_pure
 programs = retroarch.exe RetroArch.app retroarch
 run = -f -L {core} {rom}
+saves = NES SNES N64 GB GBC GBA NDS VB SMS GG GEN 32X PS1 PCE SGX WS WSC: {cores}/{name}.srm
 site = https://www.retroarch.com/?page=platforms

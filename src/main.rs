@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod art;
+mod cloud;
 mod db;
 mod device;
 mod emu;

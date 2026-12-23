@@ -92,6 +92,9 @@ enum Told {
     Running(Option<u32>),
     /// The emulator for a game that was asked for, or what else could play it.
     Emulator(Box<Game>, Result<Result<crate::emu::Ready, Vec<crate::emu::Choice>>, String>),
+    /// A game was saved both here and on the server, at these times.
+    Clash(Box<Game>, [i64; 2]),
+    Note(String),
     /// What could play a game.
     Choices(u32, Vec<crate::emu::Choice>),
     /// This newer build is in place for the next start.
@@ -109,6 +112,7 @@ enum View {
 }
 
 pub struct App {
+    ctx: Context,
     db: Connection,
     data: PathBuf,
     ask: Sender<Ask>,
@@ -316,6 +320,7 @@ impl App {
         let _ = watch.send(crate::running::Watch::Look);
         work::updates(data.clone(), nudges, tell.clone(), cc.egui_ctx.clone());
         let mut app = App {
+            ctx: cc.egui_ctx.clone(),
             art: Art::new(&cc.egui_ctx, &data),
             icon,
             db,
@@ -555,6 +560,8 @@ impl App {
                 }
                 Told::Running(id) => self.changed(id),
                 Told::Emulator(g, how) => self.emulate(*g, how),
+                Told::Clash(g, times) => self.clash(*g, times),
+                Told::Note(s) => self.say(s),
                 Told::Choices(id, all) => self.offer(id, all),
                 Told::Updated(n) => self.updated = Some(n),
                 Told::Looked(id) => {
@@ -1232,7 +1239,7 @@ impl App {
             View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
-                Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+                Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
                 Over::Read(Some(_), _) => &[["LS", "↑ ↓", "Scroll"], ["LS", "← →", "Next review"], ["B", "Esc", "Close"]],
                 _ => &[["LS", "↑ ↓", "Scroll"], ["B", "Esc", "Close"]],
             },

@@ -20,6 +20,8 @@ pub enum Over {
     With(usize, Vec<Choice>),
     /// Its other versions, to change to one.
     Versions(usize),
+    /// It was saved in two places: this one's, or the server's.
+    Keep(usize, [String; 2]),
 }
 
 #[derive(Clone)]
@@ -75,6 +77,7 @@ impl Page {
             Over::Swap(at) => (4, *at),
             Over::With(at, _) => (5, *at),
             Over::Versions(at) => (6, *at),
+            Over::Keep(at, _) => (7, *at),
         };
         [1, over, 0, at]
     }
@@ -142,6 +145,8 @@ const UPDATE: &str = "Restart Deck to update";
 const RESUME: &str = "Resume game";
 const QUIT: &str = "Quit game";
 
+const CLOUD: &str = "Cloud saves";
+
 const SOUND: &str = "Turn sounds on";
 const QUIET: &str = "Turn sounds off";
 
@@ -150,7 +155,7 @@ fn power_menu(updated: bool, running: bool, sounds: bool) -> Vec<&'static str> {
     if updated {
         v.push(UPDATE);
     }
-    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Look for new games", if sounds { QUIET } else { SOUND }, "Close Deck"]);
+    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Look for new games", CLOUD, if sounds { QUIET } else { SOUND }, "Close Deck"]);
     if device::CAN_BOOT {
         v.push("Start with this device");
     }
@@ -305,6 +310,22 @@ impl App {
                     return self.change(page, id);
                 }
                 Act::Back => page.over = Over::No,
+                _ => {}
+            }
+            self.view = View::Game(page);
+            return;
+        }
+        if let Over::Keep(at, _) = &mut page.over {
+            match a {
+                Act::Up => *at = 0,
+                Act::Down => *at = 1,
+                Act::Back => page.over = Over::No,
+                Act::Ok => {
+                    let (at, g) = (*at, page.g.clone());
+                    page.over = Over::No;
+                    self.view = View::Game(page);
+                    return self.keep(at, g);
+                }
                 _ => {}
             }
             self.view = View::Game(page);
@@ -795,6 +816,18 @@ impl App {
             }
             return;
         }
+        if let Over::Keep(at, names) = &page.over {
+            let picked = menu(ui, full, &[&names[0], &names[1]], *at);
+            if !matches!(picked, Picked::No) {
+                if let View::Game(p) = &mut self.view {
+                    p.over = Over::No;
+                }
+            }
+            if let Picked::One(i) = picked {
+                self.keep(i, page.g.clone());
+            }
+            return;
+        }
         if let Over::With(at, all) = &page.over {
             let names: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
             let picked = menu(ui, full, &names, *at);
@@ -901,6 +934,7 @@ impl App {
                 self.say("Looking for new games");
                 Ok(())
             }
+            CLOUD => self.cloud(),
             SOUND | QUIET => self.sounds.turn().map_err(Into::into),
             "Close Deck" => {
                 device::desktop();

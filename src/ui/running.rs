@@ -1,8 +1,11 @@
 //! Games as they start, run and end, in Steam or in an emulator.
 use super::*;
+use crate::cloud::{self, Done, Fail, Pick};
 use crate::emu::{self, Choice, Ready};
 use crate::running::{self, Watch};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+pub const BAD_KEY: &str = "Your server doesn't take the key in server.txt";
 
 pub struct Running {
     pub id: u32,
@@ -24,6 +27,10 @@ pub struct Starting {
 
 impl App {
     pub(super) fn start(&mut self, g: &Game) {
+        self.start_from(g, Pick::Ask);
+    }
+
+    fn start_from(&mut self, g: &Game, pick: Pick) {
         let mut new = Starting {
             id: g.id,
             title: g.title.clone(),
@@ -44,7 +51,22 @@ impl App {
             // Finding its emulator takes a moment, and that may have something to download first.
             let (g, data, tell) = (g.clone(), self.data.clone(), self.tell.clone());
             std::thread::spawn(move || {
-                let how = db::open(&data).and_then(|db| emu::ready(&data, &db, &g.system, &g.path));
+                let how = db::open(&data).and_then(|db| {
+                    let how = emu::ready(&data, &db, &g.system, &g.path)?;
+                    if let Ok(Ready { save: Some(at), .. }) = &how {
+                        match cloud::sync(&data, &db, &g.system, &g.path, at, pick) {
+                            Ok(Done::Clash(mine, theirs)) => return Ok(Err([mine, theirs])),
+                            Err(Fail::Other(e)) => eprintln!("save of {}: {e}", g.title),
+                            _ => {}
+                        }
+                    }
+                    Ok(Ok(how))
+                });
+                let how = match how {
+                    Ok(Err(times)) => return drop(tell.send(Told::Clash(Box::new(g), times))),
+                    Ok(Ok(how)) => Ok(how),
+                    Err(e) => Err(e),
+                };
                 let _ = tell.send(Told::Emulator(Box::new(g), how.map_err(|e| e.to_string())));
             });
         }
@@ -91,6 +113,72 @@ impl App {
                 self.say(format!("{} couldn't be started: {e}", ready.name));
             }
         }
+    }
+
+    /// Asks which save to go on from.
+    pub(super) fn clash(&mut self, g: Game, [mine, theirs]: [i64; 2]) {
+        if self.starting.take_if(|s| s.id == g.id && s.host.is_empty()).is_none() {
+            return;
+        }
+        if !matches!(&self.view, View::Game(p) if p.g.id == g.id) {
+            self.open(g);
+        }
+        if let View::Game(page) = &mut self.view {
+            let name = |what: &str, at| format!("{what} · {}", cloud::ago(at));
+            page.over = Over::Keep(0, [name("Use this device's save", mine), name("Use the server's save", theirs)]);
+        }
+        self.say("Saved in two places. The other one is kept as a backup.");
+    }
+
+    pub(super) fn keep(&mut self, at: usize, g: Game) {
+        self.start_from(&g, [Pick::Mine, Pick::Theirs][at]);
+    }
+
+    /// Sends the save of a game that just closed.
+    fn send_save(&self, id: u32) {
+        let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()).filter(|g| g.steam().is_none()) else { return };
+        if cloud::server(&self.data).is_none() {
+            return;
+        }
+        let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let Ok(db) = db::open(&data) else { return };
+            let Some(at) = emu::saves(&data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten() else { return };
+            let note = match cloud::sync(&data, &db, &g.system, &g.path, &at, Pick::Send) {
+                Ok(Done::Clash(..)) => format!("{} was also saved elsewhere. Pick a save when you next play it.", g.title),
+                Err(Fail::Away) => "Your server is away. This save goes up once it's back.".into(),
+                Err(Fail::Key) => BAD_KEY.into(),
+                Err(Fail::Other(e)) => return eprintln!("save of {}: {e}", g.title),
+                _ => return,
+            };
+            let _ = tell.send(Told::Note(note));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Opens the server's settings to fill in, or tries the server that's there.
+    pub(super) fn cloud(&mut self) -> anyhow::Result<()> {
+        let Some(server) = cloud::server(&self.data) else {
+            device::open(&cloud::settings(&self.data)?.to_string_lossy())?;
+            self.say("Fill in your server's address and key, then pick Cloud saves again");
+            return Ok(());
+        };
+        self.say("Trying your server…");
+        let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            cloud::retry();
+            let how = server.check().and_then(|()| cloud::catch_up(&data, &db::open(&data)?));
+            let note = match how {
+                Ok(()) => "Cloud saves are on, and all sent".into(),
+                Err(Fail::Away) => "Your server is away. Saves go up once it's back.".into(),
+                Err(Fail::Key) => BAD_KEY.into(),
+                Err(Fail::Never) => "There are no cloud saves at that address, or the server needs an update".into(),
+                Err(e) => format!("Cloud saves didn't work: {e:?}"),
+            };
+            let _ = tell.send(Told::Note(note));
+            ctx.request_repaint();
+        });
+        Ok(())
     }
 
     /// Lists what could play a game, once that's been looked for.
@@ -143,6 +231,9 @@ impl App {
         for r in was.iter().chain(&self.running) {
             let _ = self.db.execute("UPDATE game SET played=unixepoch() WHERE id=?", [r.id]);
             self.rows.remove(&r.id);
+        }
+        if let Some(r) = was.filter(|r| Some(r.id) != id) {
+            self.send_save(r.id);
         }
         self.quitting = None;
         if let (None, Some(g)) = (&self.running, self.next.take()) {
