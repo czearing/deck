@@ -19,7 +19,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=1073741824;",
     )?;
     // Each part of Deck that reads the library opens it for itself, so an up-to-date one is ready at once.
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 10 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 11 {
         upgrade(&db, dir)?;
     }
     borrow_known(&db, dir)?;
@@ -205,6 +205,13 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
             PRAGMA user_version=10;",
         )?;
         tx.commit()?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 11 {
+        // RetroArch was noted down for playing these when nothing else could. Deck does now.
+        for s in crate::emu::own_systems() {
+            db.execute("DELETE FROM kept WHERE name='emu:'||? AND value='RetroArch'", [s])?;
+        }
+        db.execute_batch("PRAGMA user_version=11")?;
     }
     Ok(())
 }

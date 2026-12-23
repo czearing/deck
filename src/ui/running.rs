@@ -99,6 +99,9 @@ impl App {
         running::give_way();
         let mut run = std::process::Command::new(&ready.program);
         run.args(&ready.args).current_dir(ready.program.parent().unwrap_or(&self.data));
+        if ready.key == emu::OWN && std::env::args().any(|a| a == "--window") {
+            run.arg("--window");
+        }
         match run.spawn() {
             Ok(mut child) => {
                 (s.host, s.since) = (ready.name, Instant::now());

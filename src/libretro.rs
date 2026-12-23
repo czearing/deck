@@ -1,0 +1,458 @@
+//! Runs a libretro core: an emulator without a window, menus or settings of its own. Only cores that draw in memory
+//! are taken, as those cost least and work alike, so no system needs code here. One core runs per process.
+use anyhow::{bail, ensure, Context, Result};
+use libloading::Library;
+use std::collections::HashMap;
+use std::ffi::{c_char, c_uint, c_void, CStr, CString};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Geometry {
+    size: [c_uint; 2],
+    most: [c_uint; 2],
+    aspect: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Av {
+    geometry: Geometry,
+    fps: f64,
+    rate: f64,
+}
+
+#[repr(C)]
+struct Info {
+    name: *const c_char,
+    version: *const c_char,
+    exts: *const c_char,
+    by_path: bool,
+    keeps_zip: bool,
+}
+
+#[repr(C)]
+struct Content {
+    path: *const c_char,
+    data: *const c_void,
+    size: usize,
+    meta: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Discs {
+    eject: Option<unsafe extern "C" fn(bool) -> bool>,
+    ejected: Option<unsafe extern "C" fn() -> bool>,
+    at: Option<unsafe extern "C" fn() -> c_uint>,
+    put: Option<unsafe extern "C" fn(c_uint) -> bool>,
+    count: Option<unsafe extern "C" fn() -> c_uint>,
+    replace: *const c_void,
+    add: *const c_void,
+}
+// SAFETY: these point at code in the core, which is never unloaded.
+unsafe impl Send for Discs {}
+
+#[repr(C)]
+struct Variable {
+    key: *const c_char,
+    value: *const c_char,
+}
+
+/// How a frame's pixels are laid out.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub enum Pixels {
+    #[default]
+    Rgb1555,
+    Xrgb8888,
+    Rgb565,
+}
+
+impl Pixels {
+    pub fn bytes(self) -> usize {
+        if self == Pixels::Xrgb8888 { 4 } else { 2 }
+    }
+}
+
+/// The picture as the core last drew it, without gaps between rows.
+#[derive(Default)]
+pub struct Frame {
+    pub data: Vec<u8>,
+    pub size: [usize; 2],
+    pub pixels: Pixels,
+}
+
+impl Frame {
+    pub fn rgba(&self) -> Vec<u8> {
+        let wide = |v: u16, n: u32| (v as u32 * 255 / ((1 << n) - 1)) as u8;
+        match self.pixels {
+            Pixels::Xrgb8888 => self.data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect(),
+            kind => {
+                let one = |p: &[u8]| {
+                    let v = u16::from_ne_bytes([p[0], p[1]]);
+                    match kind {
+                        Pixels::Rgb565 => [wide(v >> 11, 5), wide(v >> 5 & 63, 6), wide(v & 31, 5), 255],
+                        _ => [wide(v >> 10 & 31, 5), wide(v >> 5 & 31, 5), wide(v & 31, 5), 255],
+                    }
+                };
+                self.data.chunks_exact(2).flat_map(one).collect()
+            }
+        }
+    }
+}
+
+/// One player's controller: a bit for each button, in libretro's order, and both sticks.
+#[derive(Clone, Copy, Default)]
+pub struct Pad {
+    pub held: u16,
+    pub sticks: [i16; 4],
+}
+
+/// Where a zip is unpacked to while its game is open.
+pub const OPEN: &str = "open";
+
+pub const PLAYERS: usize = 4;
+
+/// What the core asks for and hands over while it runs.
+#[derive(Default)]
+pub struct Host {
+    pub frame: Frame,
+    /// The picture has changed since this was last cleared.
+    pub fresh: bool,
+    pub sound: Vec<i16>,
+    pub pads: [Pad; PLAYERS],
+    /// The core reads the left stick, so it isn't a second D-pad.
+    pub sticks: bool,
+    /// Whether the next frame's picture and sound are wanted.
+    pub wants: [bool; 2],
+    /// Quarter turns to the left.
+    pub turns: u32,
+    pub over: bool,
+    pub said: String,
+    av: Av,
+    retimed: bool,
+    pixels: Pixels,
+    options: HashMap<CString, CString>,
+    discs: Option<Discs>,
+    gpu: bool,
+    folders: [CString; 2],
+}
+
+static HOST: Mutex<Option<Host>> = Mutex::new(None);
+
+fn host<T>(f: impl FnOnce(&mut Host) -> T) -> T {
+    let mut h: MutexGuard<Option<Host>> = HOST.lock().unwrap_or_else(|e| e.into_inner());
+    f(h.get_or_insert_with(Default::default))
+}
+
+unsafe extern "C" fn environment(what: c_uint, data: *mut c_void) -> bool {
+    unsafe fn put<T>(data: *mut c_void, v: T) -> bool {
+        if !data.is_null() {
+            data.cast::<T>().write(v);
+        }
+        true
+    }
+    let text = |p: *const c_char| CStr::from_ptr(p).to_owned();
+    match what & 0xffff {
+        1 => host(|h| h.turns = *data.cast::<c_uint>() % 4),
+        3 | 51 => return what & 0xffff == 51 || put(data, true),
+        6 => host(|h| h.said = text(*data.cast::<*const c_char>()).to_string_lossy().into_owned()),
+        7 => host(|h| h.over = true),
+        9 => return put(data, host(|h| h.folders[0].as_ptr())),
+        30 | 31 => return put(data, host(|h| h.folders[1].as_ptr())),
+        10 => {
+            let kind = match *data.cast::<c_uint>() {
+                0 => Pixels::Rgb1555,
+                1 => Pixels::Xrgb8888,
+                2 => Pixels::Rgb565,
+                _ => return false,
+            };
+            host(|h| h.pixels = kind);
+        }
+        13 => host(|h| h.discs = (!data.is_null()).then(|| *data.cast::<Discs>())),
+        14 => {
+            host(|h| h.gpu = true);
+            return false;
+        }
+        15 => {
+            let v = &mut *data.cast::<Variable>();
+            let key = text(v.key);
+            // What's kept is never changed or dropped, so the core can hold on to it.
+            v.value = host(|h| h.options.get(&key).map_or(std::ptr::null(), |v| v.as_ptr()));
+            return !v.value.is_null();
+        }
+        16 => {
+            let mut at = data.cast::<Variable>();
+            while !at.is_null() && !(*at).key.is_null() {
+                // "What it's called; usual|other|other"
+                let (key, all) = (text((*at).key), text((*at).value).to_string_lossy().into_owned());
+                let usual = all.split_once("; ").map_or("", |v| v.1).split('|').next().unwrap_or("");
+                host(|h| _ = h.options.entry(key).or_insert_with(|| CString::new(usual).unwrap_or_default()));
+                at = at.add(1);
+            }
+        }
+        17 => return put(data, false),
+        32 => host(|h| (h.av, h.retimed) = (*data.cast::<Av>(), true)),
+        37 => host(|h| h.av.geometry = *data.cast::<Geometry>()),
+        39 => return put(data, 0 as c_uint),
+        47 => return put(data, host(|h| h.wants[0] as i32 | (h.wants[1] as i32) << 1)),
+        49 => return put(data, host(|h| !h.wants[1])),
+        8 | 11 | 18 | 34 | 35 | 36 => {}
+        _ => return false,
+    }
+    true
+}
+
+unsafe extern "C" fn video(data: *const c_void, w: c_uint, h: c_uint, pitch: usize) {
+    // Nothing given means the same picture again.
+    if data.is_null() || data as isize == -1 || w == 0 || h == 0 {
+        return;
+    }
+    let (w, h) = (w as usize, h as usize);
+    host(|host| {
+        if !host.wants[0] {
+            return;
+        }
+        let row = w * host.pixels.bytes();
+        let f = &mut host.frame;
+        if f.size != [w, h] || f.pixels != host.pixels {
+            (f.size, f.pixels) = ([w, h], host.pixels);
+            f.data = vec![0; row * h];
+            host.fresh = true;
+        }
+        for (y, to) in f.data.chunks_exact_mut(row).enumerate() {
+            let from = std::slice::from_raw_parts(data.cast::<u8>().add(y * pitch), row);
+            if from != to {
+                to.copy_from_slice(from);
+                host.fresh = true;
+            }
+        }
+    });
+}
+
+unsafe extern "C" fn sample(left: i16, right: i16) {
+    host(|h| h.sound.extend([left, right]));
+}
+
+unsafe extern "C" fn samples(data: *const i16, frames: usize) -> usize {
+    if !data.is_null() {
+        host(|h| h.sound.extend_from_slice(std::slice::from_raw_parts(data, frames * 2)));
+    }
+    frames
+}
+
+unsafe extern "C" fn poll() {}
+
+unsafe extern "C" fn state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
+    host(|h| {
+        let Some(pad) = h.pads.get(port as usize).copied() else { return 0 };
+        match (device & 0xff, index, id) {
+            (1, _, 256) => pad.held as i16,
+            (1, _, 0..16) => (pad.held >> id & 1) as i16,
+            (5, 0 | 1, 0 | 1) => {
+                h.sticks |= index == 0;
+                pad.sticks[(index * 2 + id) as usize]
+            }
+            (5, 2, 0..16) => (pad.held >> id & 1) as i16 * i16::MAX,
+            _ => 0,
+        }
+    })
+}
+
+type Call = unsafe extern "C" fn();
+
+/// The kinds of memory a cartridge keeps, and the file each goes in.
+pub const KEPT: [(c_uint, &str); 2] = [(0, "srm"), (1, "rtc")];
+
+pub struct Core {
+    run: Call,
+    unload: Call,
+    end: Call,
+    size: unsafe extern "C" fn() -> usize,
+    save: unsafe extern "C" fn(*mut c_void, usize) -> bool,
+    load: unsafe extern "C" fn(*const c_void, usize) -> bool,
+    memory: unsafe extern "C" fn(c_uint) -> *mut u8,
+    memory_size: unsafe extern "C" fn(c_uint) -> usize,
+    pub fps: f64,
+    pub rate: f64,
+    /// Cores may go on reading the game from where they were given it.
+    _game: (CString, Vec<u8>),
+}
+
+impl Core {
+    /// Opens a game. `system` is where BIOS files are, and `own` where a core puts files of its own.
+    pub fn open(core: &Path, game: &Path, system: &Path, own: &Path) -> Result<Core> {
+        let path = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).context("That name can't be used");
+        host(|h| Ok::<_, anyhow::Error>((h.wants, h.folders) = ([true; 2], [path(system)?, path(own)?])))?;
+        // SAFETY: these are libretro's functions with their documented types, in the order it asks for.
+        unsafe {
+            // Never unloaded: it ends with the process.
+            let lib: &'static Library = Box::leak(Box::new(Library::new(core).context("The emulator couldn't be opened")?));
+            macro_rules! get {
+                ($name:literal) => {
+                    *lib.get(concat!("retro_", $name, "\0").as_bytes()).context("That isn't a libretro core")?
+                };
+            }
+            let set: unsafe extern "C" fn(unsafe extern "C" fn(c_uint, *mut c_void) -> bool) = get!("set_environment");
+            set(environment);
+            let set: unsafe extern "C" fn(unsafe extern "C" fn(*const c_void, c_uint, c_uint, usize)) = get!("set_video_refresh");
+            set(video);
+            let set: unsafe extern "C" fn(unsafe extern "C" fn(i16, i16)) = get!("set_audio_sample");
+            set(sample);
+            let set: unsafe extern "C" fn(unsafe extern "C" fn(*const i16, usize) -> usize) = get!("set_audio_sample_batch");
+            set(samples);
+            let set: unsafe extern "C" fn(Call) = get!("set_input_poll");
+            set(poll);
+            let set: unsafe extern "C" fn(unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i16) = get!("set_input_state");
+            set(state);
+            let init: Call = get!("init");
+            init();
+            let about: unsafe extern "C" fn(*mut Info) = get!("get_system_info");
+            let mut info = Info { name: std::ptr::null(), version: std::ptr::null(), exts: std::ptr::null(), by_path: false, keeps_zip: false };
+            about(&mut info);
+            let exts = if info.exts.is_null() { "".into() } else { CStr::from_ptr(info.exts).to_string_lossy().to_lowercase() };
+            let exts: Vec<&str> = exts.split('|').collect();
+
+            let mut at = game.to_path_buf();
+            let mut data = Vec::new();
+            let zip = game.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+            if zip && !info.keeps_zip && !exts.contains(&"zip") {
+                (at, data) = unzip(game, &exts, info.by_path.then_some(&*own.join(OPEN)))?;
+            } else if !info.by_path {
+                data = std::fs::read(game).context("The game's file couldn't be read")?;
+            }
+            let name = path(&at)?;
+            let content = Content {
+                path: name.as_ptr(),
+                data: if data.is_empty() { std::ptr::null() } else { data.as_ptr().cast() },
+                size: data.len(),
+                meta: std::ptr::null(),
+            };
+            let load: unsafe extern "C" fn(*const Content) -> bool = get!("load_game");
+            let opened = load(&content);
+            let (gpu, said) = host(|h| (h.gpu, std::mem::take(&mut h.said)));
+            if !opened {
+                ensure!(!gpu, "This one needs an emulator of its own");
+                bail!(if said.is_empty() { "The game couldn't be opened. It may need a BIOS file, or be damaged.".into() } else { said });
+            }
+            let timing: unsafe extern "C" fn(*mut Av) = get!("get_system_av_info");
+            let mut av = Av::default();
+            timing(&mut av);
+            host(|h| h.av = av);
+            Ok(Core {
+                run: get!("run"),
+                unload: get!("unload_game"),
+                end: get!("deinit"),
+                size: get!("serialize_size"),
+                save: get!("serialize"),
+                load: get!("unserialize"),
+                memory: get!("get_memory_data"),
+                memory_size: get!("get_memory_size"),
+                fps: if av.fps > 1.0 { av.fps } else { 60.0 },
+                rate: if av.rate > 1.0 { av.rate } else { 44100.0 },
+                _game: (name, data),
+            })
+        }
+    }
+
+    /// Plays one frame.
+    pub fn run(&mut self, picture: bool, sound: bool) {
+        host(|h| h.wants = [picture, sound]);
+        // SAFETY: a game is loaded, and this is the thread that loaded it.
+        unsafe { (self.run)() };
+        host(|h| {
+            if !sound {
+                h.sound.clear();
+            }
+            if std::mem::take(&mut h.retimed) && h.av.fps > 1.0 && h.av.rate > 1.0 {
+                (self.fps, self.rate) = (h.av.fps, h.av.rate);
+            }
+        });
+    }
+
+    pub fn state(&self) -> Option<Vec<u8>> {
+        // SAFETY: the buffer is as big as the core asked for.
+        unsafe {
+            let mut b = vec![0u8; (self.size)()];
+            (!b.is_empty() && (self.save)(b.as_mut_ptr().cast(), b.len())).then_some(b)
+        }
+    }
+
+    pub fn restore(&mut self, state: &[u8]) -> bool {
+        // SAFETY: the core checks what it's given, and is told how long it is.
+        unsafe { (self.load)(state.as_ptr().cast(), state.len()) }
+    }
+
+    /// What the cartridge or memory card holds now.
+    pub fn kept(&mut self, kind: c_uint) -> &mut [u8] {
+        // SAFETY: the core owns this much memory there while the game is loaded.
+        unsafe {
+            let (at, size) = ((self.memory)(kind), (self.memory_size)(kind));
+            if at.is_null() || size == 0 { &mut [] } else { std::slice::from_raw_parts_mut(at, size) }
+        }
+    }
+
+    pub fn aspect(&self) -> f32 {
+        host(|h| {
+            let [w, y] = h.frame.size.map(|v| v.max(1) as f32);
+            match h.av.geometry.aspect {
+                a if a > 0.0 => a,
+                _ if h.turns % 2 == 1 => y / w,
+                _ => w / y,
+            }
+        })
+    }
+
+    /// Which disc is in, out of how many.
+    pub fn disc(&self) -> Option<(u32, u32)> {
+        let d = host(|h| h.discs)?;
+        // SAFETY: the core gave these to be called between frames.
+        unsafe { Some((d.at?(), d.count?())).filter(|d| d.1 > 1) }
+    }
+
+    pub fn put_disc(&mut self, at: u32) {
+        let Some(Discs { eject: Some(eject), put: Some(put), .. }) = host(|h| h.discs) else { return };
+        // SAFETY: as above.
+        unsafe {
+            eject(true);
+            put(at);
+            eject(false);
+        }
+    }
+
+    /// Lets the core write what it keeps in files of its own.
+    pub fn close(&mut self) {
+        // SAFETY: nothing of the core's is used after this.
+        unsafe {
+            (self.unload)();
+            (self.end)();
+        }
+    }
+}
+
+/// Everything shared with the core, for as long as `f` takes. The core mustn't be run meanwhile.
+pub fn with<T>(f: impl FnOnce(&mut Host) -> T) -> T {
+    host(f)
+}
+
+/// The game inside a zip, unpacked to `to` with everything beside it when the core reads it from disk by itself.
+fn unzip(path: &Path, exts: &[&str], to: Option<&Path>) -> Result<(PathBuf, Vec<u8>)> {
+    let mut zip = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    // A disc's list of tracks says more than the tracks do.
+    let rank = |name: &str| {
+        let ext = name.rsplit('.').next().unwrap_or("").to_lowercase();
+        let first = ["m3u", "cue", "ccd"].iter().position(|e| *e == ext).unwrap_or(3);
+        exts.contains(&ext.as_str()).then_some(first)
+    };
+    let name = zip.file_names().filter_map(|n| Some((rank(n)?, n))).min().context("There's no game in that zip")?.1.to_string();
+    if let Some(to) = to {
+        zip.extract(to)?;
+        return Ok((to.join(name), Vec::new()));
+    }
+    let mut f = zip.by_name(&name)?;
+    let mut b = Vec::with_capacity(f.size() as usize);
+    f.read_to_end(&mut b)?;
+    Ok((path.with_file_name(name.rsplit('/').next().unwrap_or(&name)), b))
+}

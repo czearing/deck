@@ -50,6 +50,8 @@ impl Script {
         } else if let Some(key) = s.strip_prefix("key:").and_then(Key::from_name) {
             let modifiers = Default::default();
             self.press = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).into();
+        } else if let Some((key, pressed)) = ["down:", "up:"].iter().find_map(|p| Some((Key::from_name(s.strip_prefix(p)?)?, *p == "down:"))) {
+            self.press = vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
         } else if s == "fps" {
             self.frames.sort_by(f32::total_cmp);
             let at = |q: f32| self.frames.get((self.frames.len() as f32 * q) as usize).map_or(0.0, |v| v * 1000.0);

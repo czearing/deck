@@ -5,13 +5,15 @@ use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::UI::Input::XboxController::*;
 use windows_sys::Win32::UI::Input::{GetRawInputDeviceList, RAWINPUTDEVICELIST};
 
-const BUTTONS: [(Button, u16); 12] = [
+const BUTTONS: [(Button, u16); 14] = [
     (Button::South, XINPUT_GAMEPAD_A),
     (Button::East, XINPUT_GAMEPAD_B),
     (Button::West, XINPUT_GAMEPAD_X),
     (Button::North, XINPUT_GAMEPAD_Y),
     (Button::LeftTrigger, XINPUT_GAMEPAD_LEFT_SHOULDER),
     (Button::RightTrigger, XINPUT_GAMEPAD_RIGHT_SHOULDER),
+    (Button::LeftThumb, XINPUT_GAMEPAD_LEFT_THUMB),
+    (Button::RightThumb, XINPUT_GAMEPAD_RIGHT_THUMB),
     (Button::Start, XINPUT_GAMEPAD_START),
     (Button::Select, XINPUT_GAMEPAD_BACK),
     (Button::DPadUp, XINPUT_GAMEPAD_DPAD_UP),
@@ -33,6 +35,10 @@ impl Pad {
 
     pub fn stick(&self) -> (f32, f32) {
         (self.0.sThumbLX as f32 / 32767.0, self.0.sThumbLY as f32 / 32767.0)
+    }
+
+    pub fn right_stick(&self) -> (f32, f32) {
+        (self.0.sThumbRX as f32 / 32767.0, self.0.sThumbRY as f32 / 32767.0)
     }
 }
 

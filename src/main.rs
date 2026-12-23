@@ -7,12 +7,14 @@ mod device;
 mod emu;
 mod guide;
 mod input;
+mod libretro;
 mod look;
 mod pc;
 mod running;
 #[cfg(feature = "script")]
 mod script;
 mod sound;
+mod speaker;
 mod steam;
 mod tag;
 mod ui;
@@ -43,6 +45,9 @@ fn main() -> Result<()> {
         ["pack", to] => println!("{} releases", db::pack(&db::open(&data)?, Path::new(to))?),
         ["boot", how @ ("on" | "off" | "shell")] => device::boot(how)?,
         ["version"] => println!("{}", update::version()),
+        ["play", system, core, bios, rom, ref more @ ..] => {
+            ui::play::open(&data, system, Path::new(core), Path::new(bios), Path::new(rom), more.contains(&"--window"))?
+        }
         ["bench", n] => bench(&data, n.parse()?)?,
         _ => {
             if !running::only(&data) {

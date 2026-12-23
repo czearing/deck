@@ -1,15 +1,23 @@
 # The emulators Deck knows. To add one or change how one starts, make an emulators.txt like this in Deck's data folder:
 # what's there comes first, and replaces anything here with the same name.
 #
-# Order here only breaks ties. The one last used for a system plays it, then one made for the fewest systems.
+# Order here only breaks ties. The one last used for a system plays it, then Deck, then one made for the fewest systems.
 #
 # systems   what it plays, by the short names in src/tag.rs.
 # programs  names to look for, or a whole path. * stands for anything.
-# run       what it's started with. {rom} is the game, {folder} the folder it's in and {name} its name without ending.
+# run       what it's started with. {rom} is the game, {folder} the folder it's in and {name} its name without ending,
+#           {system} its system and {bios} the folder with the consoles' own software.
 # saves     where in-game saves go, for Deck to sync: {folder} and {name} as above, {program} the emulator's own folder,
-#           {documents}, {config} and {home} the user's. Start with "SYSTEM SYSTEM: " when it's only for some. Can repeat.
+#           {data} Deck's data
+#           folder, {documents}, {config} and {home} the user's. Start with "SYSTEM SYSTEM: " when it's only for some. Can repeat.
 # cores     for one that loads a core per system: SYSTEM:core. {core} is that core's path, and in
 #           saves {cores} is the folder that core keeps them in.
+
+# Deck itself, for systems with a core that draws without the graphics chip.
+[Deck]
+cores = A26:stella2014 A52:a5200 A78:prosystem LYNX:mednafen_lynx GB:gambatte GBC:gambatte GBA:mgba NES:fceumm FDS:fceumm SNES:snes9x GEN:genesis_plus_gx SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx SCD:genesis_plus_gx 32X:picodrive PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx VB:mednafen_vb PKMN:pokemini WS:mednafen_wswan WSC:mednafen_wswan NGP:mednafen_ngp NGPC:mednafen_ngp PS1:pcsx_rearmed ARC:fbneo NGCD:neocd COL:gearcoleco INTV:freeintv VEC:vecx SV:potator
+run = play {system} {core} {bios} {rom}
+saves = NES SNES GB GBC GBA VB SMS GG GEN 32X PS1 PCE SGX WS WSC: {data}/play/{system}/{name}.srm
 
 [DuckStation]
 systems = PS1

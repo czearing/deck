@@ -50,8 +50,11 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 
 **Sounds** — soft ticks as you move around. **Power → Turn sounds off** silences them.
 
-**Retro** — Put games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac, and install any emulators you like.
-Deck finds them, starts each game full screen in one that plays it, and pauses, resumes, and quits it like any other game.
+**Retro** — Put games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac.
+Deck plays most systems up to the PlayStation by itself, with nothing to install: it downloads the small libretro core a system needs the first time.
+**View + Menu** (or Esc) pauses, with save states, fast forward and picture settings. **View + RT** fast forwards. Your place is
+kept every minute and when you leave. PlayStation, Sega CD and other disc systems may need a BIOS from your own console: put it in the `bios` folder of Deck's data folder.
+Newer systems play in any emulators you install. Deck finds them, starts each game full screen, and pauses, resumes, and quits it like any other game.
 **More → Play with…** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
 
 **PC games and ports** — Recompilations, fan ports, itch.io games, anything with its own program. Put each game's folder in
@@ -64,7 +67,7 @@ small file for the server's address and key; pick it again to try them. Deck fet
 and sends yours when it closes. Without the server you play as usual, and saves go up once it's back. If a game was saved in
 two places, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
 It works for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
-TurboGrafx-16 and WonderSwan in RetroArch, and for the cartridges mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX play.
+TurboGrafx-16 and WonderSwan in Deck's own player and RetroArch, and for the cartridges mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX play.
 Save states, and systems that keep every game on shared cards, such as PS2, aren't synced.
 
 <details>

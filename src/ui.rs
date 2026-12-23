@@ -1,6 +1,7 @@
 mod folders;
 mod home;
 mod page;
+pub mod play;
 mod running;
 mod work;
 
@@ -293,24 +294,42 @@ fn hints(p: &Painter, mut x: f32, y: f32, all: &[[&str; 3]], pad: bool) {
     }
 }
 
+/// The bar at the bottom: what each button does, and what there is to say.
+fn foot(p: &Painter, full: Rect, all: &[[&str; 3]], pad: bool, note: Option<&str>) {
+    let r = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOT), full.max);
+    p.rect_filled(r, 0.0, BG);
+    p.hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
+    hints(p, r.left() + GUTTER, r.center().y, all, pad);
+    if let Some(n) = note {
+        let g = p.layout_no_wrap(n.to_string(), bold(13.0), ACCENT);
+        let at = pos2(r.right() - GUTTER - g.size().x, r.center().y - g.size().y / 2.0);
+        p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(16.0, 8.0)), 0.0, BG);
+        p.galley(at, g, ACCENT);
+    }
+}
+
+fn theme(ctx: &Context) {
+    let mut fonts = FontDefinitions::empty();
+    for (name, bytes) in [
+        ("inter", &include_bytes!("../assets/Inter-Regular.ttf")[..]),
+        ("bold", &include_bytes!("../assets/Inter-SemiBold.ttf")[..]),
+    ] {
+        fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_static(bytes)));
+    }
+    for (family, font) in [
+        (FontFamily::Proportional, "inter"),
+        (FontFamily::Monospace, "inter"),
+        (FontFamily::Name("bold".into()), "bold"),
+    ] {
+        fonts.families.insert(family, vec![font.into()]);
+    }
+    ctx.set_fonts(fonts);
+    ctx.set_visuals(Visuals { panel_fill: BG, ..Visuals::dark() });
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext, data: PathBuf, icon: &IconData) -> anyhow::Result<Self> {
-        let mut fonts = FontDefinitions::empty();
-        for (name, bytes) in [
-            ("inter", &include_bytes!("../assets/Inter-Regular.ttf")[..]),
-            ("bold", &include_bytes!("../assets/Inter-SemiBold.ttf")[..]),
-        ] {
-            fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_static(bytes)));
-        }
-        for (family, font) in [
-            (FontFamily::Proportional, "inter"),
-            (FontFamily::Monospace, "inter"),
-            (FontFamily::Name("bold".into()), "bold"),
-        ] {
-            fonts.families.insert(family, vec![font.into()]);
-        }
-        cc.egui_ctx.set_fonts(fonts);
-        cc.egui_ctx.set_visuals(Visuals { panel_fill: BG, ..Visuals::dark() });
+        theme(&cc.egui_ctx);
         let size = [icon.width as usize, icon.height as usize];
         let mark = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
         let filter = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
@@ -1331,16 +1350,8 @@ impl App {
     }
 
     fn foot(&self, p: &Painter, full: Rect, all: &[[&str; 3]]) {
-        let r = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOT), full.max);
-        p.rect_filled(r, 0.0, BG);
-        p.hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
-        hints(p, r.left() + GUTTER, r.center().y, all, self.input.pad);
-        if let Some((n, _)) = self.note.as_ref().filter(|n| n.1.elapsed() < Duration::from_secs(4)) {
-            let g = p.layout_no_wrap(n.clone(), bold(13.0), ACCENT);
-            let at = pos2(r.right() - GUTTER - g.size().x, r.center().y - g.size().y / 2.0);
-            p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(16.0, 8.0)), 0.0, BG);
-            p.galley(at, g, ACCENT);
-        }
+        let note = self.note.as_ref().filter(|n| n.1.elapsed() < Duration::from_secs(4)).map(|n| n.0.as_str());
+        foot(p, full, all, self.input.pad, note);
     }
 }
 

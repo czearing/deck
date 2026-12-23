@@ -481,6 +481,7 @@ dependencies = [
  "gilrs",
  "image",
  "libc",
+ "libloading",
  "objc2-app-kit 0.2.2",
  "rusqlite",
  "serde_json",

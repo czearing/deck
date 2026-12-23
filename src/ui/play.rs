@@ -1,0 +1,904 @@
+//! Deck's own player: a libretro core in a window of its own, with a pause menu and save states. It's a program apart
+//! from Deck, so it's followed, frozen and closed like any other emulator.
+use super::*;
+use crate::input::Act;
+use crate::libretro::{self, Core, Pad, Pixels, KEPT, PLAYERS};
+use crate::speaker::Speaker;
+use anyhow::{Context as _, Result};
+use gilrs::{Axis, Button, Gilrs};
+use sha1::{Digest, Sha1};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
+use std::thread::JoinHandle;
+
+/// Buttons in libretro's order, by where they are on the controller.
+const BUTTONS: [Button; 16] = [
+    Button::South, Button::West, Button::Select, Button::Start, Button::DPadUp, Button::DPadDown, Button::DPadLeft,
+    Button::DPadRight, Button::East, Button::North, Button::LeftTrigger, Button::RightTrigger, Button::LeftTrigger2,
+    Button::RightTrigger2, Button::LeftThumb, Button::RightThumb,
+];
+const SELECT: u16 = 1 << 2;
+const START: u16 = 1 << 3;
+const R2: u16 = 1 << 13;
+const THUMBS: u16 = 3 << 14;
+/// Their A and B are the other way round from an Xbox controller's, and go by name rather than by place.
+const NAMED: [&str; 6] = ["GB", "GBC", "GBA", "NES", "FDS", "SNES"];
+/// And only have two to press, which X and Z are for.
+const PAIR: [&str; 5] = ["GB", "GBC", "GBA", "NES", "FDS"];
+
+const SLOTS: usize = 5;
+const MARK: &[u8] = b"DECK1";
+const EVERY: Duration = Duration::from_secs(60);
+
+pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, window: bool) -> Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/deck.png"))?;
+    let stem = rom.file_stem().context("That isn't a game")?.to_string_lossy().into_owned();
+    let title = tag::split_name(&stem).0;
+    let view = ViewportBuilder::default()
+        .with_title(&title)
+        .with_icon(icon)
+        .with_inner_size([1280.0, 720.0])
+        .with_fullscreen(!window);
+    let options = eframe::NativeOptions { viewport: view, ..Default::default() };
+    let own = data.join("play").join(system);
+    let _ = std::fs::remove_dir_all(own.join(libretro::OPEN));
+    std::fs::create_dir_all(&own)?;
+    let (core, bios, rom) = (core.to_path_buf(), bios.to_path_buf(), rom.to_path_buf());
+    let (settings, system) = (data.join("play.txt"), system.to_string());
+    let make = move |cc: &eframe::CreationContext| {
+        theme(&cc.egui_ctx);
+        let game = Playing::open(&core, &rom, &bios, own, stem);
+        Ok(Box::new(Player::new(&cc.egui_ctx, title, system, settings, game)) as Box<dyn eframe::App>)
+    };
+    eframe::run_native("deck-player", options, Box::new(make)).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+/// The game, and what's kept of it.
+struct Playing {
+    core: Core,
+    own: PathBuf,
+    stem: String,
+    /// What each kind of the cartridge's memory held when it was last written.
+    was: [Vec<u8>; KEPT.len()],
+    /// States are packed and written off the game's time, in order.
+    write: Option<Sender<Box<dyn FnOnce() + Send>>>,
+    writer: Option<JoinHandle<()>>,
+}
+
+fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let part = path.with_extension("part");
+    std::fs::write(&part, bytes)?;
+    std::fs::rename(part, path)
+}
+
+impl Playing {
+    fn open(core: &Path, rom: &Path, bios: &Path, own: PathBuf, stem: String) -> Result<Self> {
+        let core = Core::open(core, rom, bios, &own)?;
+        let (write, jobs) = channel::<Box<dyn FnOnce() + Send>>();
+        let writer = std::thread::spawn(move || jobs.into_iter().for_each(|j| j()));
+        let mut g = Playing { core, own, stem, was: Default::default(), write: Some(write), writer: Some(writer) };
+        for (i, (kind, ext)) in KEPT.iter().enumerate() {
+            let have = std::fs::read(g.file(ext)).unwrap_or_default();
+            let memory = g.core.kept(*kind);
+            let n = have.len().min(memory.len());
+            memory[..n].copy_from_slice(&have[..n]);
+            g.was[i] = memory.to_vec();
+        }
+        // Some cores can only take a state once they've run.
+        g.core.run(true, false);
+        if let Ok((sum, disc, state)) = g.read("auto") {
+            // A save from elsewhere is newer than where this device left off.
+            if sum == g.sum() {
+                g.take(disc, &state);
+            }
+        }
+        Ok(g)
+    }
+
+    fn file(&self, ext: &str) -> PathBuf {
+        self.own.join(format!("{}.{ext}", self.stem))
+    }
+
+    /// Writes the game's own save if it has changed.
+    fn flush(&mut self) -> std::io::Result<()> {
+        for (i, (kind, ext)) in KEPT.iter().enumerate() {
+            let to = self.file(ext);
+            let memory = self.core.kept(*kind);
+            if *memory != self.was[i][..] {
+                store(&to, memory)?;
+                self.was[i] = memory.to_vec();
+            }
+        }
+        Ok(())
+    }
+
+    fn sum(&self) -> [u8; 20] {
+        std::fs::read(self.file(KEPT[0].1)).map(|b| Sha1::digest(b).into()).unwrap_or_default()
+    }
+
+    fn read(&self, name: &str) -> Result<([u8; 20], u32, Vec<u8>)> {
+        let b = std::fs::read(self.file(name))?;
+        let b = b.strip_prefix(MARK).filter(|b| b.len() > 24).context("That save is damaged")?;
+        let mut state = Vec::new();
+        flate2::read::DeflateDecoder::new(&b[24..]).read_to_end(&mut state)?;
+        Ok((b[..20].try_into()?, u32::from_le_bytes(b[20..24].try_into()?), state))
+    }
+
+    fn take(&mut self, disc: u32, state: &[u8]) -> bool {
+        if self.core.disc().is_some_and(|d| d.0 != disc && disc < d.1) {
+            self.core.put_disc(disc);
+        }
+        self.core.restore(state)
+    }
+
+    /// Keeps where the game is now, with a picture of it for all but the automatic one.
+    fn keep(&mut self, name: &str) -> Result<()> {
+        self.flush().context("The game's save couldn't be written")?;
+        let state = self.core.state().context("This game can't be saved this way")?;
+        let mut out = MARK.to_vec();
+        out.extend(self.sum());
+        out.extend(self.core.disc().map_or(0, |d| d.0).to_le_bytes());
+        let (to, png) = (self.file(name), self.file(&format!("{name}.png")));
+        let shot = (name != "auto").then(|| libretro::with(|h| (h.frame.rgba(), h.frame.size)));
+        let job = move || {
+            let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
+            let done = z.write_all(&state).and_then(|()| z.finish()).and_then(|b| store(&to, &b));
+            if let Err(e) = done {
+                eprintln!("{}: {e}", to.display());
+            }
+            if let Some((px, [w, h])) = shot {
+                let _ = image::save_buffer(png, &px, w as u32, h as u32, image::ColorType::Rgba8);
+            }
+        };
+        let _ = self.write.as_ref().context("closing")?.send(Box::new(job));
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        let _ = self.keep("auto");
+        self.write = None;
+        self.writer.take().map(JoinHandle::join);
+        self.core.close();
+        let _ = std::fs::remove_dir_all(self.own.join(libretro::OPEN));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Settings {
+    speed: usize,
+    exact: bool,
+    smooth: bool,
+    volume: usize,
+    swap: bool,
+}
+
+impl Settings {
+    fn read(at: &Path) -> Self {
+        let text = std::fs::read_to_string(at).unwrap_or_default();
+        let get = |name: &str, usual: usize| {
+            let v = text.lines().find_map(|l| l.split_once('=').filter(|l| l.0 == name)?.1.parse().ok());
+            v.unwrap_or(usual)
+        };
+        Settings {
+            speed: get("speed", 3).clamp(2, 4),
+            exact: get("exact", 0) == 1,
+            smooth: get("smooth", 0) == 1,
+            volume: get("volume", 80).min(100),
+            swap: get("swap", 0) == 1,
+        }
+    }
+
+    fn write(&self, at: &Path) -> std::io::Result<()> {
+        let Settings { speed, exact, smooth, volume, swap } = *self;
+        let (exact, smooth, swap) = (exact as u8, smooth as u8, swap as u8);
+        store(at, format!("speed={speed}\nexact={exact}\nsmooth={smooth}\nvolume={volume}\nswap={swap}\n").as_bytes())
+    }
+
+    fn rows(&self) -> [(&'static str, String); 5] {
+        let pick = |on: bool, a: &str, b: &str| if on { a } else { b }.to_string();
+        [
+            ("Fast forward", format!("{}×", self.speed)),
+            ("Screen size", pick(self.exact, "Pixel perfect", "Fit")),
+            ("Picture", pick(self.smooth, "Smooth", "Pixelated")),
+            ("Volume", format!("{}%", self.volume)),
+            ("Swap A and B", pick(self.swap, "On", "Off")),
+        ]
+    }
+
+    fn turn(&mut self, row: usize, up: bool) {
+        match row {
+            0 => self.speed = if up { (self.speed + 1).min(4) } else { (self.speed - 1).max(2) },
+            1 => self.exact = !self.exact,
+            2 => self.smooth = !self.smooth,
+            3 => self.volume = if up { (self.volume + 5).min(100) } else { self.volume.saturating_sub(5) },
+            _ => self.swap = !self.swap,
+        }
+    }
+}
+
+/// The controllers, read once a frame while the game plays.
+#[derive(Default)]
+struct Controls {
+    any: Option<Gilrs>,
+    #[cfg(windows)]
+    xbox: Option<crate::xbox::Pads>,
+    #[cfg(windows)]
+    looked: Option<Instant>,
+}
+
+impl Controls {
+    fn read(&mut self) -> Vec<Pad> {
+        fn one(is: impl Fn(Button) -> bool, sticks: [(f32, f32); 2]) -> Pad {
+            let held = BUTTONS.iter().enumerate().filter(|b| is(*b.1)).fold(0, |n, b| n | 1 << b.0);
+            let to = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+            Pad { held, sticks: [to(sticks[0].0), to(-sticks[0].1), to(sticks[1].0), to(-sticks[1].1)] }
+        }
+        #[cfg(windows)]
+        {
+            use crate::xbox::Pads;
+            const FINDS: Duration = Duration::from_secs(2);
+            let since = *self.looked.get_or_insert_with(Instant::now);
+            if self.xbox.is_none() && self.any.is_none() {
+                (self.xbox, self.any) = (Pads::open(0), Gilrs::new().ok());
+            }
+            if since.elapsed() > FINDS {
+                self.looked = Some(Instant::now());
+                if self.xbox.as_ref().is_some_and(Pads::stale) {
+                    *self = Self::default();
+                    return self.read();
+                }
+                // By now every controller has been found. The general service goes unless only it can read one.
+                if let Some(g) = &self.any {
+                    self.xbox = Pads::open(g.gamepads().count()).filter(|p| !p.is_empty());
+                    if self.xbox.is_some() {
+                        self.any = None;
+                    }
+                }
+            }
+            if let Some(x) = self.xbox.as_ref().filter(|x| !x.is_empty()) {
+                match x.read() {
+                    Some(all) => return all.iter().map(|p| one(|b| p.is(b), [p.stick(), p.right_stick()])).collect(),
+                    None => *self = Self::default(),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        if self.any.is_none() {
+            self.any = Gilrs::new().ok();
+        }
+        let Some(g) = &mut self.any else { return vec![] };
+        while g.next_event().is_some() {}
+        let stick = |p: &gilrs::Gamepad, x, y| (p.value(x), p.value(y));
+        g.gamepads()
+            .map(|(_, p)| {
+                let sticks = [stick(&p, Axis::LeftStickX, Axis::LeftStickY), stick(&p, Axis::RightStickX, Axis::RightStickY)];
+                one(|b| p.is_pressed(b), sticks)
+            })
+            .collect()
+    }
+}
+
+struct Slot {
+    at: i64,
+    shot: Option<TextureHandle>,
+}
+
+enum Screen {
+    Game,
+    Menu(usize),
+    /// The save picked, whether Save rather than Restore is, and whether to write over it was asked.
+    States(usize, bool, bool),
+    Discs(usize),
+    Settings(usize),
+}
+
+struct Player {
+    title: String,
+    system: String,
+    file: PathBuf,
+    settings: Settings,
+    game: Result<Playing, String>,
+    input: Input,
+    controls: Controls,
+    screen: Screen,
+    slots: Vec<Option<Slot>>,
+    picture: Option<TextureHandle>,
+    /// The picture made small, which looks blurred behind the menu.
+    blur: Option<TextureHandle>,
+    speaker: Option<Speaker>,
+    heard: Instant,
+    sound: Vec<i16>,
+    due: Instant,
+    lag: Duration,
+    fast: bool,
+    combo: bool,
+    /// Buttons that were down when the game came back, until they're let go.
+    mute: [u16; PLAYERS],
+    kept: Instant,
+    note: Option<(String, Instant)>,
+    focused: bool,
+    /// Paused because something else came to the front.
+    away: bool,
+    #[cfg(feature = "script")]
+    script: crate::script::Script,
+}
+
+fn picture(ctx: &Context, name: &str, size: [usize; 2], rgba: &[u8]) -> TextureHandle {
+    ctx.load_texture(name, ColorImage::from_rgba_unmultiplied(size, rgba), TextureOptions::LINEAR)
+}
+
+/// Asked to close from outside, as Deck does where windows can't be told to.
+static CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Everything is kept already, so closing can be at once.
+static KEPT_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+fn heed() {
+    extern "C" fn asked(_: libc::c_int) {
+        if KEPT_ALL.load(Relaxed) {
+            // SAFETY: allowed in a signal handler.
+            unsafe { libc::_exit(0) }
+        }
+        CLOSE.store(true, Relaxed);
+    }
+    // SAFETY: the handler only touches atomics.
+    unsafe { libc::signal(libc::SIGTERM, asked as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+}
+
+/// Keeps the screen on while a game plays: a controller doesn't count as being there.
+fn stay_on(on: bool) {
+    #[cfg(windows)]
+    // SAFETY: a plain call.
+    unsafe {
+        use windows_sys::Win32::System::Power::*;
+        SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+impl Player {
+    fn new(ctx: &Context, title: String, system: String, file: PathBuf, game: Result<Playing>) -> Self {
+        let mut input = Input::new(ctx);
+        input.focus(game.is_err());
+        let mut p = Player {
+            title,
+            system,
+            settings: Settings::read(&file),
+            file,
+            game: game.map_err(|e| format!("{e:#}")),
+            input,
+            controls: Default::default(),
+            screen: Screen::Game,
+            slots: vec![],
+            picture: None,
+            blur: None,
+            speaker: None,
+            heard: Instant::now() - Duration::from_secs(9),
+            sound: vec![],
+            due: Instant::now(),
+            lag: Duration::ZERO,
+            fast: false,
+            combo: false,
+            mute: [u16::MAX; PLAYERS],
+            kept: Instant::now(),
+            note: None,
+            focused: false,
+            away: false,
+            #[cfg(feature = "script")]
+            script: Default::default(),
+        };
+        if let Ok(g) = &p.game {
+            let slot = |i: usize| {
+                let at = std::fs::metadata(g.file(&i.to_string())).ok()?.modified().ok()?;
+                let at = at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+                let shot = image::open(g.file(&format!("{i}.png"))).ok().map(|i| i.into_rgba8());
+                let shot = shot.map(|s| picture(ctx, "slot", [s.width() as usize, s.height() as usize], &s));
+                Some(Slot { at, shot })
+            };
+            p.slots = (1..=SLOTS).map(slot).collect();
+            let pad = !p.controls.read().is_empty();
+            p.say(if pad { "View + Menu pauses" } else { "Esc pauses" });
+            stay_on(true);
+            #[cfg(unix)]
+            heed();
+        }
+        p
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.note = Some((text.into(), Instant::now()));
+    }
+
+    fn pause(&mut self, ctx: &Context, away: bool) {
+        let Ok(g) = &mut self.game else { return };
+        if let Err(e) = g.keep("auto") {
+            self.note = Some((format!("{e:#}"), Instant::now()));
+        } else {
+            self.note = None;
+        }
+        (self.screen, self.away, self.fast, self.speaker) = (Screen::Menu(0), away, false, None);
+        self.controls = Default::default();
+        let (size, px) = libretro::with(|h| (h.frame.size, h.frame.rgba()));
+        if size[0] > 0 {
+            let small = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, px).map(|i| image::imageops::thumbnail(&i, 24, 14));
+            self.blur = small.map(|s| picture(ctx, "blur", [24, 14], &s));
+        }
+        self.input.focus(!away);
+        if let Some(w) = self.game.as_ref().ok().and_then(|g| g.write.as_ref()) {
+            let _ = w.send(Box::new(|| KEPT_ALL.store(true, Relaxed)));
+        }
+        stay_on(false);
+    }
+
+    fn resume(&mut self) {
+        (self.screen, self.away) = (Screen::Game, false);
+        (self.due, self.lag, self.mute) = (Instant::now(), Duration::ZERO, [u16::MAX; PLAYERS]);
+        self.kept = Instant::now();
+        KEPT_ALL.store(false, Relaxed);
+        self.input.focus(false);
+        stay_on(true);
+    }
+
+    fn save(&mut self, i: usize, ctx: &Context) {
+        let Ok(g) = &mut self.game else { return };
+        KEPT_ALL.store(false, Relaxed);
+        match g.keep(&(i + 1).to_string()) {
+            Ok(()) => {
+                let shot = libretro::with(|h| picture(ctx, "slot", h.frame.size, &h.frame.rgba()));
+                if let Some(w) = &g.write {
+                    let _ = w.send(Box::new(|| KEPT_ALL.store(true, Relaxed)));
+                }
+                self.slots[i] = Some(Slot { at: chrono::Utc::now().timestamp(), shot: Some(shot) });
+                self.say(if i == 0 { "Saved to main save".into() } else { format!("Saved to slot {}", i + 1) });
+            }
+            Err(e) => self.say(format!("{e:#}")),
+        }
+    }
+
+    fn restore(&mut self, i: usize) {
+        let Ok(g) = &mut self.game else { return };
+        // One just saved may still be on its way to the disk.
+        let (done, wait) = channel();
+        if let Some(w) = &g.write {
+            let _ = w.send(Box::new(move || _ = done.send(())));
+            let _ = wait.recv();
+        }
+        match g.read(&(i + 1).to_string()).map(|(_, disc, state)| g.take(disc, &state)) {
+            Ok(true) => self.resume(),
+            Ok(false) => self.say("That save is from another version and can't be opened"),
+            Err(e) => self.say(format!("{e:#}")),
+        }
+    }
+
+    fn items(&self) -> Vec<&'static str> {
+        let mut v = vec!["Resume", "Save", "Save states"];
+        if self.game.as_ref().is_ok_and(|g| g.core.disc().is_some()) {
+            v.push("Change disc");
+        }
+        v.extend(["Settings", "Save & exit"]);
+        v
+    }
+
+    fn act(&mut self, a: Act, ctx: &Context) {
+        if self.game.is_err() {
+            if matches!(a, Act::Ok | Act::Back) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            return;
+        }
+        let (items, discs) = (self.items(), self.game.as_ref().ok().and_then(|g| g.core.disc()));
+        match (&mut self.screen, a) {
+            (Screen::Game, _) => {}
+            (Screen::Menu(_), Act::Back | Act::Power) => self.resume(),
+            (Screen::Menu(at), Act::Up) => *at = at.saturating_sub(1),
+            (Screen::Menu(at), Act::Down) => *at = (*at + 1).min(items.len() - 1),
+            (Screen::Menu(at), Act::Ok) => match items[*at] {
+                "Resume" => self.resume(),
+                "Save" => self.save(0, ctx),
+                "Save states" => self.screen = Screen::States(0, self.slots[0].is_none(), false),
+                "Change disc" => self.screen = Screen::Discs(discs.map_or(0, |d| d.0 as usize)),
+                "Settings" => self.screen = Screen::Settings(0),
+                _ => ctx.send_viewport_cmd(ViewportCommand::Close),
+            },
+            (_, Act::Power) => self.resume(),
+            (Screen::States(..), Act::Back) => self.screen = Screen::Menu(2),
+            (Screen::States(i, save, sure), Act::Left | Act::Right) => {
+                *i = if a == Act::Left { i.saturating_sub(1) } else { (*i + 1).min(SLOTS - 1) };
+                (*save, *sure) = (*save || self.slots[*i].is_none(), false);
+            }
+            (Screen::States(i, save, sure), Act::Up | Act::Down) => {
+                (*save, *sure) = (a == Act::Down || self.slots[*i].is_none(), false);
+            }
+            (Screen::States(i, save, sure), Act::Ok) => {
+                let i = *i;
+                if !*save {
+                    self.restore(i);
+                } else if self.slots[i].is_some() && !*sure {
+                    *sure = true;
+                } else {
+                    *sure = false;
+                    self.save(i, ctx);
+                }
+            }
+            (Screen::Discs(_), Act::Back) => self.screen = Screen::Menu(3),
+            (Screen::Discs(at), Act::Up) => *at = at.saturating_sub(1),
+            (Screen::Discs(at), Act::Down) => *at = (*at + 1).min(discs.map_or(0, |d| d.1 as usize - 1)),
+            (Screen::Discs(at), Act::Ok) => {
+                let at = *at as u32;
+                if let Ok(g) = &mut self.game {
+                    g.core.put_disc(at);
+                }
+                self.resume();
+            }
+            (Screen::Settings(_), Act::Back) => self.screen = Screen::Menu(items.len() - 2),
+            (Screen::Settings(at), Act::Up) => *at = at.saturating_sub(1),
+            (Screen::Settings(at), Act::Down) => *at = (*at + 1).min(4),
+            (Screen::Settings(at), Act::Left | Act::Right | Act::Ok) => {
+                self.settings.turn(*at, a != Act::Left);
+                self.picture = None;
+                if let Err(e) = self.settings.write(&self.file) {
+                    self.say(e.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The buttons held now, or none if the game was paused.
+    fn hold(&mut self, ctx: &Context) -> bool {
+        let mut pads = self.controls.read();
+        pads.truncate(PLAYERS);
+        pads.resize(PLAYERS, Pad::default());
+        let held = pads.iter().fold(0, |n, p| n | p.held);
+        for (p, mute) in pads.iter_mut().zip(&mut self.mute) {
+            *mute &= p.held;
+            p.held &= !*mute;
+        }
+        let first = pads[0].held;
+        if first & (SELECT | START) == SELECT | START || first & THUMBS == THUMBS {
+            self.pause(ctx, false);
+            return false;
+        }
+        let combo = held & (SELECT | R2) == SELECT | R2;
+        if combo && !self.combo {
+            self.fast = !self.fast;
+        }
+        self.combo = combo;
+        let stick = !libretro::with(|h| h.sticks);
+        let named = NAMED.contains(&&*self.system) != self.settings.swap;
+        for p in &mut pads {
+            if stick {
+                let [x, y, ..] = p.sticks;
+                for (on, bit) in [(y < -16000, 4), (y > 16000, 5), (x < -16000, 6), (x > 16000, 7)] {
+                    p.held |= (on as u16) << bit;
+                }
+            }
+            if named {
+                // B and A, then Y and X.
+                p.held = p.held & !0x303 | (p.held & 3) << 8 | p.held >> 8 & 3;
+            }
+        }
+        let pair = PAIR.contains(&&*self.system);
+        let (pause, full, tab) = ctx.input(|i| {
+            let face = if pair { [Key::Z, Key::S, Key::X, Key::A] } else { [Key::X, Key::Z, Key::S, Key::A] };
+            let keys = [
+                (face[0], 0), (face[1], 1), (Key::Enter, 3), (Key::ArrowUp, 4), (Key::ArrowDown, 5), (Key::ArrowLeft, 6),
+                (Key::ArrowRight, 7), (face[2], 8), (face[3], 9), (Key::Q, 10), (Key::W, 11), (Key::E, 12), (Key::R, 13),
+            ];
+            pads[0].held |= keys.iter().filter(|k| i.key_down(k.0)).fold(0, |n, k| n | 1 << k.1);
+            pads[0].held |= (i.modifiers.shift as u16) << 2;
+            (i.key_pressed(Key::Escape) || i.key_pressed(Key::P), i.key_pressed(Key::F), i.key_down(Key::Tab))
+        });
+        if full {
+            let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+        }
+        if pause {
+            self.pause(ctx, false);
+            return false;
+        }
+        libretro::with(|h| h.pads.copy_from_slice(&pads));
+        self.speed(tab);
+        true
+    }
+
+    /// Runs the game past the frames that aren't shown.
+    fn speed(&mut self, tab: bool) {
+        let Ok(g) = &mut self.game else { return };
+        let period = Duration::from_secs_f64(1.0 / g.core.fps);
+        let mut skip = if self.fast || tab { self.settings.speed - 1 } else { 0 };
+        if skip == 0 && self.lag >= period && self.speaker.as_ref().is_none_or(Speaker::low) {
+            // The screen is a little slower than the game, and the sound is about to run out.
+            (skip, self.lag) = (1, self.lag - period);
+        }
+        let quiet = self.fast || tab;
+        for _ in 0..skip {
+            g.core.run(false, !quiet);
+        }
+        g.core.run(true, !quiet);
+    }
+
+    /// Plays until there's a new picture.
+    fn play(&mut self, ctx: &Context) {
+        if self.kept.elapsed() > EVERY {
+            self.kept = Instant::now();
+            if let Some(e) = self.game.as_mut().ok().and_then(|g| g.keep("auto").err()) {
+                self.say(format!("{e:#}"));
+            }
+        }
+        if self.speaker.as_ref().is_none_or(Speaker::broken) && self.heard.elapsed() > Duration::from_secs(2) {
+            (self.speaker, self.heard) = (Speaker::open().ok(), Instant::now());
+        }
+        // Games that draw every other frame needn't be shown twice.
+        for _ in 0..3 {
+            let now = Instant::now();
+            let Ok(g) = &self.game else { return };
+            let period = Duration::from_secs_f64(1.0 / g.core.fps);
+            if now < self.due {
+                std::thread::sleep(self.due - now);
+            } else {
+                self.lag = (self.lag + (now - self.due)).min(period * 2);
+                self.due = now;
+            }
+            self.due += period;
+            if !self.hold(ctx) {
+                return;
+            }
+            self.sound.clear();
+            let (over, fresh) = libretro::with(|h| {
+                std::mem::swap(&mut h.sound, &mut self.sound);
+                (h.over, h.fresh)
+            });
+            if let (Some(s), Ok(g)) = (&mut self.speaker, &self.game) {
+                s.play(&self.sound, g.core.rate, (self.settings.volume as f32 / 100.0).powi(2));
+            }
+            if over || CLOSE.load(Relaxed) {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            if fresh || over {
+                break;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn draw(&mut self, ctx: &Context, p: &Painter, full: Rect) {
+        let Ok(g) = &self.game else { return };
+        let options = if self.settings.smooth { TextureOptions::LINEAR } else { TextureOptions::NEAREST };
+        let (size, turns) = libretro::with(|h| {
+            if h.frame.size[0] > 0 && (std::mem::take(&mut h.fresh) || self.picture.is_none()) {
+                let px = colors(&h.frame);
+                let image = ColorImage { size: h.frame.size, pixels: px };
+                match &mut self.picture {
+                    Some(t) => t.set(image, options),
+                    None => self.picture = Some(ctx.load_texture("game", image, options)),
+                }
+            }
+            (h.frame.size, h.turns)
+        });
+        let Some(t) = &self.picture else { return };
+        let aspect = g.core.aspect();
+        let mut r = fit(full, vec2(aspect, 1.0));
+        if self.settings.exact {
+            let dot = 1.0 / ctx.pixels_per_point();
+            let lines = size[if turns % 2 == 1 { 0 } else { 1 }] as f32 * dot;
+            let h = (r.height() / lines).floor().max(1.0) * lines;
+            r = Rect::from_center_size(full.center(), vec2(h * aspect, h));
+            // On whole pixels, or every line would blur or double.
+            r = r.translate(((r.min / dot).round() * dot) - r.min);
+        }
+        let mut mesh = Mesh::with_texture(t.id());
+        let uv = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
+        for (i, at) in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].into_iter().enumerate() {
+            mesh.vertices.push(epaint::Vertex { pos: at, uv: uv[(i + turns as usize) % 4], color: Color32::WHITE });
+        }
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        p.add(mesh);
+    }
+
+    fn paused(&mut self, ui: &mut Ui, full: Rect) -> Option<Act> {
+        let p = ui.painter().clone();
+        if let Some(b) = &self.blur {
+            image(&p, b, full, 0.0);
+        }
+        p.rect_filled(full, 0.0, Color32::from_black_alpha(199));
+        let mid = full.center().x;
+        let wide = full.width() - 80.0;
+        let g = p.layout_no_wrap(self.title.clone(), bold(24.0), TEXT).size().x.min(wide);
+        line(&p, pos2(mid - g / 2.0, full.top() + 36.0), &self.title, bold(24.0), TEXT, wide);
+        let what = match self.screen {
+            Screen::States(..) => "Save states",
+            Screen::Discs(_) => "Change disc",
+            Screen::Settings(_) => "Settings",
+            _ => "Paused",
+        };
+        p.text(pos2(mid, full.top() + 70.0), Align2::CENTER_TOP, what, plain(15.0), TEXT_2);
+        let mut hit = None;
+        let click = |ui: &Ui, r: Rect, id: (&str, usize)| ui.interact(r, Id::new(id), Sense::click()).clicked();
+        let area = Rect::from_min_max(pos2(full.left(), full.top() + 100.0), pos2(full.right(), full.bottom() - FOOT));
+        let row = |n: usize, i: usize, w: f32| {
+            let h = ((area.height() - 10.0) / n as f32 - 10.0).min(52.0);
+            let top = area.center().y - (n as f32 * (h + 10.0) - 10.0) / 2.0;
+            Rect::from_min_size(pos2(mid - w / 2.0, top + i as f32 * (h + 10.0)), vec2(w, h))
+        };
+        match &mut self.screen {
+            Screen::Game => {}
+            Screen::Menu(_) | Screen::Discs(_) => {
+                let names: Vec<String> = match self.screen {
+                    Screen::Menu(_) => self.items().into_iter().map(String::from).collect(),
+                    _ => {
+                        let n = self.game.as_ref().ok().and_then(|g| g.core.disc()).map_or(0, |d| d.1);
+                        (1..=n).map(|i| format!("Disc {i}")).collect()
+                    }
+                };
+                let (Screen::Menu(at) | Screen::Discs(at)) = &mut self.screen else { return None };
+                for (i, name) in names.iter().enumerate() {
+                    let r = row(names.len(), i, 320.0);
+                    p.rect_filled(r, 10.0, if i == *at { ACCENT } else { SURFACE_3 });
+                    centered(&p, r, name, bold(16.0), if i == *at { BG } else { TEXT });
+                    if click(ui, r, ("menu", i)) {
+                        (*at, hit) = (i, Some(Act::Ok));
+                    }
+                }
+            }
+            Screen::Settings(at) => {
+                for (i, (name, value)) in self.settings.rows().iter().enumerate() {
+                    let r = row(5, i, 460.0);
+                    let on = i == *at;
+                    p.rect_filled(r, 10.0, if on { ACCENT } else { SURFACE_3 });
+                    let color = if on { BG } else { TEXT };
+                    p.text(r.left_center() + vec2(18.0, 0.0), Align2::LEFT_CENTER, name, bold(16.0), color);
+                    let value = if on { format!("‹  {value}  ›") } else { value.clone() };
+                    p.text(r.right_center() - vec2(18.0, 0.0), Align2::RIGHT_CENTER, value, plain(16.0), color);
+                    let tap = ui.interact(r, Id::new(("set", i)), Sense::click());
+                    if let (true, Some(to)) = (tap.clicked(), tap.interact_pointer_pos()) {
+                        (*at, hit) = (i, Some(if to.x > r.right() - 60.0 || to.x < r.center().x { Act::Right } else { Act::Left }));
+                    }
+                }
+            }
+            Screen::States(at, save, sure) => {
+                let gap = 16.0;
+                let w = ((full.width() - GUTTER * 2.0 - gap * 4.0) / 5.0).min(240.0);
+                let (left, h) = (mid - (w * 5.0 + gap * 4.0) / 2.0, w / 1.5);
+                let top = area.center().y - (h + 160.0) / 2.0;
+                let hint = "Your place is also kept automatically every minute and whenever you pause.";
+                p.text(pos2(mid, area.top() + 4.0), Align2::CENTER_TOP, hint, plain(14.0), TEXT_3);
+                for (i, s) in self.slots.iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(left + i as f32 * (w + gap), top), vec2(w, h));
+                    p.rect_filled(r, 10.0, SURFACE_2);
+                    match s.as_ref().map(|s| &s.shot) {
+                        Some(Some(t)) => image(&p, t, fit(r, t.size_vec2()), 4.0),
+                        Some(None) => centered(&p, r, "No preview", plain(14.0), TEXT_3),
+                        None => centered(&p, r, "Empty", plain(14.0), TEXT_3),
+                    }
+                    if i == *at {
+                        ring(&p, r, 10.0);
+                    }
+                    let name = if i == 0 { "Main save".into() } else { format!("Slot {}", i + 1) };
+                    line(&p, r.left_bottom() + vec2(0.0, 12.0), &name, bold(15.0), TEXT, w);
+                    let when = s.as_ref().map_or(String::new(), |s| crate::cloud::ago(s.at));
+                    line(&p, r.left_bottom() + vec2(0.0, 33.0), &when, plain(13.0), TEXT_3, w);
+                    if click(ui, r, ("slot", i)) {
+                        (*at, *save, *sure) = (i, s.is_none(), false);
+                    }
+                }
+                let full_one = self.slots[*at].is_some();
+                for (i, name) in ["Restore save", if *sure { "Overwrite?" } else { "Save" }].into_iter().enumerate() {
+                    let r = Rect::from_min_size(pos2(mid - 160.0, top + h + 68.0 + i as f32 * 54.0), vec2(320.0, 46.0));
+                    let (on, can) = (*save == (i == 1), i == 1 || full_one);
+                    p.rect_filled(r, 10.0, if on { ACCENT } else { SURFACE_3 });
+                    centered(&p, r, name, bold(16.0), if on { BG } else if can { TEXT } else { TEXT_3.gamma_multiply(0.5) });
+                    if can && click(ui, r, ("do", i)) {
+                        if !on {
+                            (*save, *sure) = (i == 1, false);
+                        }
+                        hit = Some(Act::Ok);
+                    }
+                }
+            }
+        }
+        let keys: &[[&str; 3]] = match self.screen {
+            Screen::Menu(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Resume"]],
+            Screen::Settings(_) => &[["LS", "← →", "Change"], ["B", "Esc", "Back"]],
+            _ => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
+        };
+        foot(&p, full, keys, self.input.pad, self.note.as_ref().map(|n| &*n.0));
+        hit
+    }
+}
+
+fn colors(f: &libretro::Frame) -> Vec<Color32> {
+    let pair = |p: &[u8]| u16::from_ne_bytes([p[0], p[1]]);
+    // Five or six bits stretched to eight, so white stays white.
+    let five = |v: u16| ((v & 31) << 3 | (v & 31) >> 2) as u8;
+    let six = |v: u16| ((v & 63) << 2 | (v & 63) >> 4) as u8;
+    match f.pixels {
+        Pixels::Xrgb8888 => f.data.chunks_exact(4).map(|p| Color32::from_rgb(p[2], p[1], p[0])).collect(),
+        Pixels::Rgb565 => f.data.chunks_exact(2).map(pair).map(|v| Color32::from_rgb(five(v >> 11), six(v >> 5), five(v))).collect(),
+        Pixels::Rgb1555 => f.data.chunks_exact(2).map(pair).map(|v| Color32::from_rgb(five(v >> 10), five(v >> 5), five(v))).collect(),
+    }
+}
+
+impl eframe::App for Player {
+    #[cfg(feature = "script")]
+    fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
+        raw.events.append(&mut self.script.press);
+    }
+
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        #[cfg(feature = "script")]
+        for a in self.script.step(ctx) {
+            self.act(a, ctx);
+        }
+        let focused = ctx.input(|i| i.focused);
+        if focused != self.focused {
+            self.focused = focused;
+            match self.screen {
+                Screen::Game if !focused && !cfg!(feature = "script") => self.pause(ctx, true),
+                Screen::Game => {}
+                _ if focused && self.away => self.resume(),
+                _ => self.input.focus(focused),
+            }
+        }
+        let playing = matches!(self.screen, Screen::Game) && self.game.is_ok();
+        if playing {
+            self.play(ctx);
+        } else {
+            for a in self.input.acts(ctx, false) {
+                self.act(a, ctx);
+            }
+            if matches!(self.screen, Screen::Game) && self.game.is_ok() {
+                ctx.request_repaint();
+            }
+        }
+        if self.note.as_ref().is_some_and(|n| n.1.elapsed() > Duration::from_secs(4)) {
+            self.note = None;
+        } else if let Some(n) = &self.note {
+            ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(n.1.elapsed()) + Duration::from_millis(20));
+        }
+        CentralPanel::default().frame(Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| {
+            let full = ui.max_rect();
+            let p = ui.painter().clone();
+            if let Err(e) = &self.game {
+                p.text(full.center(), Align2::CENTER_BOTTOM, format!("{} couldn't start", self.title), bold(20.0), TEXT);
+                let g = p.layout(e.clone(), plain(15.0), TEXT_2, full.width() * 0.7);
+                p.galley(full.center() + vec2(-g.size().x / 2.0, 12.0), g, TEXT_2);
+                foot(&p, full, &[["B", "Esc", "Back"]], self.input.pad, None);
+                if ui.interact(full, Id::new("back"), Sense::click()).clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                return;
+            }
+            if !matches!(self.screen, Screen::Game) {
+                if let Some(a) = self.paused(ui, full) {
+                    self.act(a, ctx);
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            ctx.set_cursor_icon(CursorIcon::None);
+            self.draw(ctx, &p, full);
+            let chip = |text: &str, at: Pos2, side: Align2| {
+                let g = p.layout_no_wrap(text.into(), bold(14.0), TEXT);
+                let r = side.anchor_size(at, g.size() + vec2(24.0, 14.0));
+                p.rect_filled(r, 10.0, Color32::from_black_alpha(190));
+                p.galley(r.center() - g.size() / 2.0, g, TEXT);
+            };
+            if self.fast || ctx.input(|i| i.key_down(Key::Tab)) {
+                chip(&format!("{}×", self.settings.speed), full.right_top() + vec2(-16.0, 16.0), Align2::RIGHT_TOP);
+            }
+            if let Some((n, _)) = &self.note {
+                chip(n, full.center_bottom() - vec2(0.0, 24.0), Align2::CENTER_BOTTOM);
+            }
+        });
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.speaker = None;
+        if let Ok(g) = &mut self.game {
+            g.close();
+        }
+    }
+}
