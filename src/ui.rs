@@ -1,0 +1,1252 @@
+mod home;
+mod page;
+mod player;
+mod running;
+mod work;
+
+use crate::art::Art;
+use crate::db::{self, Catalog, Detail, Facet, Game, Query, Rail, Review, Shelf};
+use crate::device;
+use crate::input::{Act, Input};
+use crate::play::{self, Player};
+use crate::tag::{self, named as system};
+use eframe::egui::{self, *};
+use home::Home;
+use page::{Over, Page};
+use player::{Menu, Session};
+use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+// The dark theme.
+const BG: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x0f);
+const SURFACE: Color32 = Color32::from_rgb(0x14, 0x14, 0x17);
+const SURFACE_2: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1e);
+const SURFACE_3: Color32 = Color32::from_rgb(0x22, 0x22, 0x27);
+const BORDER: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x20);
+const TEXT: Color32 = Color32::from_rgb(0xec, 0xec, 0xee);
+const TEXT_2: Color32 = Color32::from_rgb(0xa1, 0xa1, 0xaa);
+const TEXT_3: Color32 = Color32::from_rgb(0x8a, 0x8a, 0x94);
+const ACCENT: Color32 = Color32::from_rgb(0xa9, 0x9c, 0xf5);
+const STAR: Color32 = Color32::from_rgb(0xf5, 0xc4, 0x51);
+
+/// How a score is colored, best first.
+const TIER: [Color32; 4] = [
+    Color32::from_rgb(0x23, 0x91, 0x5f),
+    Color32::from_rgb(0x5d, 0x8a, 0x2c),
+    Color32::from_rgb(0xa8, 0x6b, 0x12),
+    Color32::from_rgb(0xc0, 0x47, 0x3f),
+];
+
+const GUTTER: f32 = 36.0;
+const HEAD: f32 = 116.0;
+const FOOT: f32 = 44.0;
+const GAP: f32 = 20.0;
+/// A, B, X and Y as they're colored on an Xbox controller.
+const FACE: [(&str, Color32); 4] = [
+    ("A", Color32::from_rgb(0x6c, 0xc2, 0x4a)),
+    ("B", Color32::from_rgb(0xf0, 0x5a, 0x50)),
+    ("X", Color32::from_rgb(0x4a, 0xa3, 0xf0)),
+    ("Y", Color32::from_rgb(0xf5, 0xc4, 0x51)),
+];
+const KEYS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-.&"];
+
+enum Ask {
+    List(u64, Query),
+    /// The home screen's rows, for this day.
+    Home(u64),
+    Facet(Facet),
+}
+
+enum Check {
+    Files,
+    Steam,
+}
+
+/// Whether it's a good time for work nobody asked for.
+type Calm = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+/// Downloads asked to stop.
+type Stop = Arc<Mutex<HashSet<u32>>>;
+
+enum Told {
+    List(u64, Vec<u32>),
+    Home(Vec<Rail>),
+    Facet(Facet, Vec<(String, u32)>),
+    Changed,
+    Tagging(u32),
+    Getting(u32, f32),
+    /// A download ended: finished, stopped, or failed.
+    Got(u32, Result<bool, String>),
+    Looked(u32),
+    /// The Steam game that's running, when that changes.
+    Running(Option<u32>),
+    /// This newer build is in place for the next start.
+    Updated(u64),
+}
+
+enum View {
+    Grid,
+    Game(Box<Page>),
+    Filter { facet: usize, at: usize, top: f32 },
+    Search { row: usize, col: usize },
+    Power(usize),
+}
+
+enum Play {
+    No,
+    Starting(Game, Receiver<anyhow::Result<PathBuf>>),
+    On(Box<Session>),
+}
+
+pub struct App {
+    db: Connection,
+    data: PathBuf,
+    ask: Sender<Ask>,
+    check: Sender<Check>,
+    get: Sender<u32>,
+    find: Sender<u32>,
+    nudge: Sender<()>,
+    nudged: Option<Instant>,
+    /// A newer build waiting for a restart, and that restart once it's begun.
+    updated: Option<u64>,
+    leaving: Option<(std::process::Child, Instant)>,
+    watch: Sender<crate::running::Watch>,
+    running: Option<running::Running>,
+    starting: Option<running::Starting>,
+    /// When the running game was asked to close, and what to play after it.
+    quitting: Option<Instant>,
+    next: Option<Game>,
+    calm: Calm,
+    plugged: bool,
+    /// When anything was last pressed.
+    touched: Option<Instant>,
+    stop: Stop,
+    getting: HashMap<u32, f32>,
+    told: Receiver<Told>,
+    art: Art,
+    input: Input,
+    query: Query,
+    asked: u64,
+    ids: Vec<u32>,
+    listed: bool,
+    rows: HashMap<u32, Game>,
+    facets: HashMap<Facet, Vec<(String, u32)>>,
+    at: usize,
+    /// The selected game, kept through a library change.
+    on: Option<u32>,
+    cols: usize,
+    top: f32,
+    follow: bool,
+    trail: Vec<(Query, Option<u32>)>,
+    view: View,
+    play: Play,
+    settings: play::Settings,
+    home: Home,
+    /// How many games a screen of the grid holds.
+    screen: usize,
+    tagging: u32,
+    note: Option<(String, Instant)>,
+    focused: bool,
+    /// Clock and charge, and when they were read.
+    status: String,
+    read: Option<Instant>,
+    #[cfg(feature = "script")]
+    script: crate::script::Script,
+}
+
+fn bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("bold".into()))
+}
+
+fn plain(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+/// One line of text, cut to `width`; returns the space it took.
+fn line(p: &Painter, at: Pos2, text: &str, font: FontId, color: Color32, width: f32) -> Rect {
+    wrapped(p, at, text, font, color, width, 1)
+}
+
+fn wrapped(p: &Painter, at: Pos2, text: &str, font: FontId, color: Color32, width: f32, rows: usize) -> Rect {
+    let mut job = text::LayoutJob::simple(text.to_string(), font, color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    let g = p.layout_job(job);
+    let r = Rect::from_min_size(at, g.size());
+    p.galley(at, g, color);
+    r
+}
+
+fn centered(p: &Painter, r: Rect, text: &str, font: FontId, color: Color32) {
+    p.text(r.center(), Align2::CENTER_CENTER, text, font, color);
+}
+
+fn ring(p: &Painter, r: Rect, radius: f32) {
+    p.rect_stroke(r.expand(3.0), radius + 3.0, Stroke::new(3.0, ACCENT), StrokeKind::Outside);
+}
+
+/// The largest rect of `size`'s shape inside `r`.
+fn fit(r: Rect, size: Vec2) -> Rect {
+    Rect::from_center_size(r.center(), size * (r.width() / size.x).min(r.height() / size.y))
+}
+
+fn image(p: &Painter, t: &TextureHandle, r: Rect, radius: f32) {
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    p.add(epaint::RectShape::filled(r, radius, Color32::WHITE).with_texture(t.id(), uv));
+}
+
+fn commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A score out of 100 on its color.
+fn chip(p: &Painter, at: Pos2, score: i64, size: f32) -> Rect {
+    let g = p.layout_no_wrap(score.to_string(), bold(size), Color32::WHITE);
+    let r = Rect::from_min_size(at, g.size() + vec2(size, size * 0.4));
+    p.rect_filled(r, 6.0, TIER[db::tier(score)]);
+    p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+    r
+}
+
+/// One controller button or key, `x` on its left and `y` through its middle; returns its right edge.
+fn button(p: &Painter, x: f32, y: f32, name: &str, pad: bool) -> f32 {
+    const H: f32 = 22.0;
+    let round = |w: f32| Rect::from_min_size(pos2(x, y - H / 2.0), vec2(w, H));
+    let face = FACE.iter().find(|f| pad && f.0 == name);
+    if let Some((_, color)) = face {
+        let r = round(H);
+        p.circle(r.center(), H / 2.0 - 0.75, SURFACE_2, Stroke::new(1.5, *color));
+        centered(p, r, name, bold(12.0), *color);
+        return r.right();
+    }
+    if pad && (name == "View" || name == "Menu") {
+        let r = round(H);
+        let (c, pen) = (r.center(), Stroke::new(1.3, TEXT));
+        p.circle_filled(c, H / 2.0, SURFACE_3);
+        if name == "Menu" {
+            for dy in [-3.5, 0.0, 3.5] {
+                p.line_segment([c + vec2(-4.5, dy), c + vec2(4.5, dy)], pen);
+            }
+        } else {
+            let back = Rect::from_min_size(c - vec2(5.0, 5.0), vec2(7.0, 6.0));
+            p.rect_stroke(back, 1.0, pen, StrokeKind::Middle);
+            p.rect(back.translate(vec2(3.0, 4.0)), 1.0, SURFACE_3, pen, StrokeKind::Middle);
+        }
+        return r.right();
+    }
+    let g = p.layout_no_wrap(name.to_string(), bold(11.0), TEXT);
+    let r = round((g.size().x + 14.0).max(H));
+    p.rect(r, if pad { 8.0 } else { 5.0 }, SURFACE_3, Stroke::new(1.0, TEXT_3.gamma_multiply(0.4)), StrokeKind::Inside);
+    p.galley(r.center() - g.size() / 2.0, g, TEXT);
+    r.right()
+}
+
+/// A row of hints, each its controller buttons, its keys and what they do.
+fn hints(p: &Painter, mut x: f32, y: f32, all: &[[&str; 3]], pad: bool) {
+    for [buttons, keys, what] in all {
+        for name in (if pad { buttons } else { keys }).split(' ') {
+            x = button(p, x, y, name, pad) + 4.0;
+        }
+        x = line(p, pos2(x + 3.0, y - 8.0), what, plain(13.0), TEXT_2, 160.0).right() + 20.0;
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, data: PathBuf) -> anyhow::Result<Self> {
+        let mut fonts = FontDefinitions::empty();
+        for (name, bytes) in [
+            ("inter", &include_bytes!("../assets/Inter-Regular.ttf")[..]),
+            ("bold", &include_bytes!("../assets/Inter-SemiBold.ttf")[..]),
+        ] {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_static(bytes)));
+        }
+        for (family, font) in [
+            (FontFamily::Proportional, "inter"),
+            (FontFamily::Monospace, "inter"),
+            (FontFamily::Name("bold".into()), "bold"),
+        ] {
+            fonts.families.insert(family, vec![font.into()]);
+        }
+        cc.egui_ctx.set_fonts(fonts);
+        cc.egui_ctx.set_visuals(Visuals { panel_fill: BG, ..Visuals::dark() });
+
+        let db = db::open(&data)?;
+        let (ask, asks) = channel();
+        let (tell, told) = channel();
+        let (check, checks) = channel();
+        let (get, gets) = channel();
+        let (find, finds) = channel();
+        let (nudge, nudges) = channel();
+        let stop = Stop::default();
+        work::lists(data.clone(), asks, tell.clone(), cc.egui_ctx.clone());
+        work::watch(data.clone(), checks, tell.clone(), cc.egui_ctx.clone());
+        work::downloads(data.clone(), gets, stop.clone(), tell.clone(), cc.egui_ctx.clone());
+        work::finder(data.clone(), finds, tell.clone(), cc.egui_ctx.clone());
+        let calm = Calm::default();
+        work::filler(data.clone(), calm.clone(), tell.clone());
+        let (watch, looks) = channel();
+        let (say, ctx) = (tell.clone(), cc.egui_ctx.clone());
+        crate::running::watch(data.clone(), looks, move |app| {
+            let _ = say.send(Told::Running(app));
+            ctx.request_repaint();
+        });
+        let _ = watch.send(crate::running::Watch::Look);
+        work::updates(data.clone(), nudges, tell, cc.egui_ctx.clone());
+        let mut app = App {
+            art: Art::new(&cc.egui_ctx, &data),
+            db,
+            settings: play::Settings::read(&data),
+            data,
+            ask,
+            check,
+            get,
+            find,
+            nudge,
+            nudged: None,
+            updated: None,
+            leaving: None,
+            watch,
+            running: None,
+            starting: None,
+            quitting: None,
+            next: None,
+            calm,
+            plugged: false,
+            touched: None,
+            stop,
+            getting: HashMap::new(),
+            told,
+            input: Input::new(&cc.egui_ctx),
+            query: Query::default(),
+            asked: 0,
+            ids: Vec::new(),
+            listed: false,
+            rows: HashMap::new(),
+            facets: HashMap::new(),
+            at: 0,
+            on: None,
+            cols: 1,
+            top: 0.0,
+            follow: true,
+            trail: Vec::new(),
+            view: View::Grid,
+            play: Play::No,
+            home: Home::default(),
+            screen: 1,
+            tagging: 0,
+            note: None,
+            focused: true,
+            status: String::new(),
+            read: None,
+            #[cfg(feature = "script")]
+            script: Default::default(),
+        };
+        app.relist();
+        Ok(app)
+    }
+
+    /// Draws nothing while another app is in front, and otherwise only for input, news and the clock.
+    fn rest(&mut self, ctx: &Context) {
+        const TICK: Duration = Duration::from_secs(30);
+        let focused = cfg!(feature = "script") && std::env::var_os("DECK_FOCUS").is_none() || ctx.input(|i| i.focused);
+        if focused != self.focused {
+            self.focused = focused;
+            self.input.focus(focused);
+            if focused {
+                let _ = self.check.send(Check::Steam);
+                let _ = self.watch.send(crate::running::Watch::Look);
+                self.read = None;
+            } else if let Play::On(s) = &mut self.play {
+                s.menu.get_or_insert(Menu::Main(0));
+                let _ = s.player.store();
+            }
+        }
+        if self.leaving.is_some() {
+            self.leave(ctx);
+        }
+        self.usher(focused, ctx);
+        self.settle(focused);
+        if !focused {
+            return;
+        }
+        self.renew(ctx);
+        if self.read.is_none_or(|t| t.elapsed() >= TICK) {
+            self.read = Some(Instant::now());
+            let battery = device::battery();
+            self.plugged = battery.is_none_or(|b| b.1);
+            self.status = match battery {
+                Some((n, true)) => format!("{n}% charging   {}", device::clock()),
+                Some((n, false)) => format!("{n}%   {}", device::clock()),
+                None => device::clock(),
+            };
+        }
+        ctx.request_repaint_after(TICK);
+        if let Some(left) = self.note.as_ref().and_then(|n| Duration::from_secs(4).checked_sub(n.1.elapsed())) {
+            ctx.request_repaint_after(left);
+        }
+    }
+
+    /// Games are looked up while Deck is in front: on battery, only while it's being used.
+    fn settle(&mut self, focused: bool) {
+        const USED: Duration = Duration::from_secs(120);
+        let used = self.touched.is_some_and(|t| t.elapsed() < USED);
+        let calm = focused && self.alone() && (self.plugged || used);
+        let mut on = self.calm.0.lock().unwrap();
+        if *on != calm {
+            *on = calm;
+            self.calm.1.notify_all();
+        }
+    }
+
+    /// Looks for a newer build now and then, and moves to it when nobody would notice: on the home screen, left alone.
+    fn renew(&mut self, ctx: &Context) {
+        const EVERY: Duration = Duration::from_secs(600);
+        const ALONE: Duration = Duration::from_secs(30);
+        if self.leaving.is_some() || !self.alone() {
+            return;
+        }
+        if self.nudged.is_none_or(|t| t.elapsed() > EVERY) {
+            self.nudged = Some(Instant::now());
+            let _ = self.nudge.send(());
+        }
+        let idle = self.at_home() && matches!(self.view, View::Grid) && self.getting.is_empty() && self.tagging == 0;
+        if self.updated.is_some() && idle {
+            match self.touched.and_then(|t| ALONE.checked_sub(t.elapsed())) {
+                Some(left) => ctx.request_repaint_after(left),
+                None => self.restart(ctx),
+            }
+        }
+    }
+
+    fn restart(&mut self, ctx: &Context) {
+        match crate::update::restart() {
+            Ok(new) => self.leaving = Some((new, Instant::now())),
+            Err(e) => {
+                self.updated = None;
+                self.say(format!("Couldn't restart: {e}"));
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Stays until the new build's window has opened over this one, or for good if it fails.
+    fn leave(&mut self, ctx: &Context) {
+        const OPENS: Duration = Duration::from_millis(1500);
+        let Some((new, since)) = &mut self.leaving else { return };
+        if matches!(new.try_wait(), Ok(Some(_))) {
+            self.leaving = None;
+            if let Some(n) = self.updated.take() {
+                if let Err(e) = crate::update::undo(&self.data, n) {
+                    eprintln!("undo: {e:#}");
+                }
+            }
+        } else if since.elapsed() >= OPENS {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn relist(&mut self) {
+        self.asked += 1;
+        if self.at_home() {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let _ = self.ask.send(Ask::Home(now.map_or(0, |d| d.as_secs() / 86400)));
+            return;
+        }
+        let _ = self.ask.send(Ask::List(self.asked, self.query.clone()));
+    }
+
+    fn show(&mut self, mut query: Query) {
+        if query.shelf == Shelf::Home && !(query.text.is_empty() && query.tags.is_empty()) {
+            query.shelf = Shelf::All;
+        }
+        if query.shelf == Shelf::Home {
+            self.trail.clear();
+        }
+        self.query = query;
+        (self.at, self.on, self.follow) = (0, None, true);
+        self.relist();
+    }
+
+    fn want_facet(&mut self, i: usize) {
+        if !self.facets.contains_key(&Facet::ALL[i]) {
+            let _ = self.ask.send(Ask::Facet(Facet::ALL[i]));
+        }
+    }
+
+    fn hear(&mut self) {
+        while let Ok(t) = self.told.try_recv() {
+            match t {
+                Told::List(n, ids) if n == self.asked => {
+                    if let Some(i) = self.on.and_then(|on| ids.iter().position(|id| *id == on)) {
+                        self.at = i;
+                    }
+                    self.at = self.at.min(ids.len().saturating_sub(1));
+                    self.ids = ids;
+                    self.listed = true;
+                }
+                Told::List(..) => {}
+                Told::Home(rails) => self.home.hear(rails),
+                Told::Facet(f, v) => {
+                    self.facets.insert(f, v);
+                }
+                Told::Changed => {
+                    self.rows.clear();
+                    self.facets.clear();
+                    if let View::Game(page) = &self.view {
+                        self.refresh(page.g.id);
+                    }
+                    if let View::Filter { facet, .. } = self.view {
+                        self.want_facet(facet);
+                    }
+                    self.relist();
+                }
+                Told::Tagging(n) => self.tagging = n,
+                Told::Getting(id, f) => {
+                    self.getting.insert(id, f);
+                }
+                Told::Got(id, how) => {
+                    self.getting.remove(&id);
+                    self.refresh(id);
+                    match how {
+                        Ok(true) => {
+                            let name = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()).map(|g| g.title);
+                            self.say(format!("{} is ready to play", name.unwrap_or_default()));
+                            self.facets.clear();
+                            self.relist();
+                        }
+                        Ok(false) => self.say("Download stopped"),
+                        Err(e) => self.say(e),
+                    }
+                }
+                Told::Running(app) => self.changed(app),
+                Told::Updated(n) => self.updated = Some(n),
+                Told::Looked(id) => {
+                    let shown = self.rows.contains_key(&id) || self.home.more.as_ref().is_some_and(|m| m.0 == id);
+                    self.refresh(id);
+                    if shown {
+                        self.need(&[id]);
+                    }
+                    if let (Some(m), Some(g)) = (&mut self.home.more, self.rows.get(&id)) {
+                        if m.0 == id {
+                            m.1 = db::detail(&self.db, g).unwrap_or_default();
+                        }
+                    }
+                    self.facets.remove(&Facet::Rating);
+                }
+            }
+        }
+    }
+
+    /// Reads the games in `ids` that aren't held yet. A screenful takes well under a millisecond.
+    fn need(&mut self, ids: &[u32]) {
+        if self.rows.len() > 3000 {
+            self.rows.clear();
+        }
+        let want: Vec<u32> = ids.iter().copied().filter(|id| !self.rows.contains_key(id)).collect();
+        if !want.is_empty() {
+            for g in db::games(&self.db, &want).unwrap_or_default() {
+                self.rows.insert(g.id, g);
+            }
+        }
+    }
+
+    fn row(&mut self, i: usize) -> Option<Game> {
+        let id = *self.ids.get(i)?;
+        self.need(&[id]);
+        self.rows.get(&id).cloned()
+    }
+
+    fn select(&mut self, i: usize) {
+        self.at = i.min(self.ids.len().saturating_sub(1));
+        self.on = self.ids.get(self.at).copied();
+        self.follow = true;
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.note = Some((text.into(), Instant::now()));
+    }
+
+    fn first_letter(&mut self, i: usize) -> char {
+        let key = self.row(i).map(|g| db::sort_key(&g.title)).unwrap_or_default();
+        key.chars().next().filter(|c| c.is_alphabetic()).unwrap_or('0')
+    }
+
+    /// Where the letters from `c` on begin, or those after it, found by halving the A–Z list.
+    fn letter_start(&mut self, c: char, after: bool) -> usize {
+        let (mut lo, mut hi) = (0, self.ids.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let m = self.first_letter(mid);
+            if if after { m > c } else { m >= c } {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    }
+
+    /// Letters only follow each other when the list is A–Z.
+    fn by_letter(&self) -> bool {
+        self.query.sort() == 3 && !matches!(self.query.shelf, Shelf::Home | Shelf::Recent) && self.query.text.is_empty()
+    }
+
+    fn letter(&mut self, forward: bool) {
+        if self.ids.is_empty() {
+            return;
+        }
+        if !self.by_letter() {
+            return self.select(if forward { self.at + self.screen } else { self.at.saturating_sub(self.screen) });
+        }
+        let here = self.first_letter(self.at);
+        let mut to = self.letter_start(here, forward);
+        if !forward && to >= self.at && to > 0 {
+            let before = self.first_letter(to - 1);
+            to = self.letter_start(before, false);
+        }
+        if to < self.ids.len() {
+            self.select(to);
+        }
+    }
+
+    fn favorite(&mut self, g: &Game) {
+        let _ = self.db.execute("UPDATE game SET fav=1-fav WHERE id=?", [g.id]);
+        self.rows.remove(&g.id);
+        self.say(if g.fav { "Removed from favorites" } else { "Added to favorites" });
+        if self.query.shelf == Shelf::Favorites {
+            self.relist();
+        }
+    }
+
+    fn launch(&mut self, g: Game, ctx: &Context) {
+        let Some(core) = tag::system(&g.system).map(|s| s.core) else {
+            return self.say(format!("{} games can't be played yet", system(&g.system)));
+        };
+        let (tx, rx) = channel();
+        let (data, ctx) = (self.data.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(play::core(&data, core));
+            ctx.request_repaint();
+        });
+        self.play = Play::Starting(g, rx);
+    }
+
+    fn act(&mut self, a: Act, ctx: &Context) {
+        match self.view {
+            View::Search { row, col } => self.act_search(a, row, col),
+            _ if a == Act::Search && !matches!(self.view, View::Power(_)) => self.view = View::Search { row: 1, col: 0 },
+            View::Power(at) => self.act_power(a, at, ctx),
+            _ if a == Act::Power => self.view = View::Power(0),
+            View::Grid => self.act_grid(a),
+            View::Game(ref page) => {
+                let page = page.clone();
+                self.act_game(a, page, ctx);
+            }
+            View::Filter { facet, at, top } => self.act_filter(a, facet, at, top),
+        }
+    }
+
+    fn act_filter(&mut self, a: Act, mut facet: usize, mut at: usize, top: f32) {
+        let f = Facet::ALL[facet];
+        let len = self.facets.get(&f).map_or(0, Vec::len);
+        let step = 1 + self.input.run as usize / 12;
+        match a {
+            Act::Up => at = at.saturating_sub(step),
+            Act::Down => at = (at + step).min(len.saturating_sub(1)),
+            Act::Left | Act::Right | Act::PrevShelf | Act::NextShelf => {
+                let n = Facet::ALL.len();
+                facet = (facet + if matches!(a, Act::Left | Act::PrevShelf) { n - 1 } else { 1 }) % n;
+                at = if facet == 0 { self.query.sort() } else { 0 };
+                self.want_facet(facet);
+            }
+            Act::Ok => {
+                if let Some((v, _)) = self.facets.get(&f).and_then(|v| v.get(at)).cloned() {
+                    return self.tagged((f, v));
+                }
+            }
+            Act::Back | Act::Filter => return self.view = View::Grid,
+            _ => {}
+        }
+        self.view = View::Filter { facet, at, top };
+    }
+
+    fn act_search(&mut self, a: Act, mut row: usize, mut col: usize) {
+        match a {
+            Act::Up => row = row.saturating_sub(1),
+            Act::Down if row < KEYS.len() => row += 1,
+            Act::Left => col = (col + 9) % 10,
+            Act::Right => col = (col + 1) % 10,
+            Act::Ok if self.input.pad || cfg!(feature = "script") => return self.key(row, col),
+            Act::Down | Act::Ok | Act::Filter => return self.view = View::Grid,
+            Act::Back => {
+                if !self.query.text.is_empty() {
+                    let q = Query { text: String::new(), ..self.query.clone() };
+                    self.show(q);
+                }
+                return self.view = View::Grid;
+            }
+            _ => {}
+        }
+        self.view = View::Search { row, col };
+    }
+
+    fn key(&mut self, row: usize, col: usize) {
+        let mut q = self.query.clone();
+        match KEYS.get(row).and_then(|k| k.chars().nth(col)) {
+            Some(c) => q.text.push(c),
+            None if col < 4 => q.text.push(' '),
+            None if col < 7 => {
+                q.text.pop();
+            }
+            None => return self.view = View::Grid,
+        }
+        self.show(q);
+    }
+
+    /// Narrows to a tag, replacing any of its kind. From a game's page it starts afresh.
+    fn tagged(&mut self, t: (Facet, String)) {
+        self.trail.push((self.query.clone(), self.on));
+        let mut q = if matches!(self.view, View::Game(..)) { Query::default() } else { self.query.clone() };
+        q.tags.retain(|(f, _)| *f != t.0);
+        q.tags.push(t);
+        self.view = View::Grid;
+        self.show(q);
+    }
+
+    fn act_grid(&mut self, a: Act) {
+        let (cols, last) = (self.cols, self.ids.len().saturating_sub(1));
+        let step = 1 + self.input.run as usize / 14;
+        match a {
+            Act::Up | Act::Down | Act::Left | Act::Right | Act::PrevLetter | Act::NextLetter | Act::Ok if self.at_home() => {
+                self.act_home(a)
+            }
+            Act::Up => self.select(self.at - step.min(self.at / cols) * cols),
+            Act::Down => self.select(self.at + step.min(last / cols - self.at / cols) * cols),
+            Act::Left => self.select(self.at.saturating_sub(1)),
+            Act::Right => self.select(self.at + 1),
+            Act::PrevLetter | Act::NextLetter => self.letter(a == Act::NextLetter),
+            Act::Ok => {
+                if let Some(g) = self.row(self.at) {
+                    self.open(g);
+                }
+            }
+            Act::Favorite => {
+                let g = if self.at_home() { self.home_game() } else { self.row(self.at) };
+                if let Some(g) = g {
+                    self.favorite(&g);
+                }
+            }
+            Act::Filter => {
+                self.view = View::Filter { facet: 0, at: self.query.sort(), top: 0.0 };
+                self.want_facet(0);
+            }
+            Act::PrevShelf | Act::NextShelf => {
+                let all = [Shelf::Home, Shelf::All, Shelf::Recent, Shelf::Favorites];
+                let i = all.iter().position(|s| *s == self.query.shelf).unwrap_or(0);
+                let shelf = all[(i + if a == Act::NextShelf { 1 } else { 3 }) % 4];
+                self.trail.clear();
+                self.show(Query { shelf, ..Default::default() });
+            }
+            Act::Back => {
+                if let Some((q, on)) = self.trail.pop() {
+                    self.show(q);
+                    self.on = on;
+                } else if !self.query.text.is_empty() || !self.query.tags.is_empty() {
+                    let shelf = self.query.shelf;
+                    self.show(Query { shelf, ..Default::default() });
+                } else if !self.at_home() {
+                    self.show(Query::default());
+                } else if self.home.at > 0 {
+                    self.home.at = 0;
+                    self.act_home(Act::Up);
+                } else {
+                    self.view = View::Power(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn browse(&mut self, ui: &mut Ui, ctx: &Context) {
+        let typing = matches!(self.view, View::Search { .. });
+        if typing {
+            let mut q = self.query.clone();
+            for e in ctx.input(|i| i.events.clone()) {
+                match e {
+                    Event::Text(t) => q.text.push_str(&t),
+                    Event::Key { key: Key::Backspace, pressed: true, .. } => {
+                        q.text.pop();
+                    }
+                    _ => {}
+                }
+            }
+            if q != self.query {
+                self.show(q);
+            }
+        }
+        #[allow(unused_mut)]
+        let mut acts = self.input.acts(ctx, typing);
+        #[cfg(feature = "script")]
+        acts.extend(self.script.step(ctx));
+        if self.leaving.is_some() {
+            acts.clear();
+        }
+        self.wait(&mut acts);
+        if !acts.is_empty() || ctx.input(|i| i.pointer.any_down() || i.smooth_scroll_delta != Vec2::ZERO) {
+            self.touched = Some(Instant::now());
+        }
+        for a in acts {
+            self.act(a, ctx);
+        }
+
+        let full = ui.max_rect();
+        let p = ui.painter().clone();
+        p.rect_filled(full, 0.0, BG);
+        if self.at_home() {
+            self.home(ui, full);
+        } else {
+            self.grid(ui, full);
+        }
+        self.header(ui, full);
+        match self.view {
+            View::Grid => {}
+            View::Game(..) => self.game(ui, full, ctx),
+            View::Filter { .. } => self.filter(ui, full),
+            View::Search { .. } => self.search(ui, full),
+            View::Power(at) => self.power(ui, full, at, ctx),
+        }
+        self.footer(&p, full);
+        self.waiting(ui, full);
+    }
+
+    fn header(&mut self, ui: &mut Ui, full: Rect) {
+        let p = ui.painter().clone();
+        let h = if self.at_home() { 78.0 } else { HEAD };
+        p.rect_filled(Rect::from_min_size(full.min, vec2(full.width(), h)), 0.0, BG);
+        let left = full.left() + GUTTER;
+        let mut at = pos2(left, full.top() + 24.0);
+        let (pad, browsing) = (self.input.pad, matches!(self.view, View::Grid));
+        if browsing {
+            at.x = button(&p, at.x, full.top() + 40.0, if pad { "LB" } else { "[" }, pad) + 16.0;
+        }
+        for (s, name) in [
+            (Shelf::Home, "Home"),
+            (Shelf::All, "Games"),
+            (Shelf::Recent, "Continue"),
+            (Shelf::Favorites, "Favorites"),
+        ] {
+            let on = self.query.shelf == s;
+            let t = line(&p, at, name, bold(24.0), if on { TEXT } else { TEXT_3 }, 300.0);
+            if on {
+                let under = Rect::from_min_size(t.left_bottom() + vec2(0.0, 5.0), vec2(t.width(), 3.0));
+                p.rect_filled(under, 2.0, ACCENT);
+            }
+            if ui.interact(t.expand(10.0), Id::new(name), Sense::click()).clicked() {
+                self.trail.clear();
+                self.view = View::Grid;
+                self.show(Query { shelf: s, ..Default::default() });
+            }
+            at.x = t.right() + 28.0;
+        }
+        if browsing {
+            button(&p, at.x - 12.0, full.top() + 40.0, if pad { "RB" } else { "]" }, pad);
+        }
+        let end = pos2(full.right() - GUTTER, full.top() + 40.0);
+        let status = p.text(end, Align2::RIGHT_CENTER, &self.status, bold(14.0), TEXT_2);
+        if ui.interact(status.expand(12.0), Id::new("status"), Sense::click()).clicked() {
+            self.view = View::Power(0);
+        }
+        let find = Rect::from_min_size(pos2(status.left() - 24.0 - 260.0, full.top() + 22.0), vec2(260.0, 36.0));
+        let typing = matches!(self.view, View::Search { .. });
+        p.rect(find, 8.0, SURFACE, Stroke::new(1.0, if typing { ACCENT } else { BORDER }), StrokeKind::Inside);
+        let (text, color) = if self.query.text.is_empty() && !typing {
+            ("Search".to_string(), TEXT_3)
+        } else {
+            (format!("{}{}", self.query.text, if typing { "|" } else { "" }), TEXT)
+        };
+        line(&p, find.min + vec2(14.0, 9.0), &text, plain(14.0), color, 200.0);
+        if browsing {
+            button(&p, find.right() - 30.0, find.center().y, if pad { "X" } else { "/" }, pad);
+        }
+        if ui.interact(find, Id::new("find"), Sense::click()).clicked() {
+            self.view = View::Search { row: 1, col: 0 };
+        }
+
+        let count = match self.ids.len() {
+            _ if !self.listed || self.at_home() => String::new(),
+            1 => "1 game".into(),
+            n => format!("{} games", commas(n)),
+        };
+        let mut x = line(&p, pos2(left, full.top() + 78.0), &count, plain(14.0), TEXT_2, 300.0).right() + 14.0;
+        for (f, v) in self.query.tags.clone() {
+            let name = if f == Facet::System { system(&v).to_string() } else { v };
+            let g = p.layout_no_wrap(name, plain(13.0), ACCENT);
+            let r = Rect::from_min_size(pos2(x, full.top() + 73.0), g.size() + vec2(22.0, 10.0));
+            p.rect_filled(r, 12.0, ACCENT.gamma_multiply(0.14));
+            p.galley(r.min + vec2(11.0, 5.0), g, ACCENT);
+            if ui.interact(r, Id::new(("tag", f.label())), Sense::click()).clicked() {
+                let mut q = self.query.clone();
+                q.tags.retain(|t| t.0 != f);
+                self.show(q);
+            }
+            x = r.right() + 8.0;
+        }
+        let busy = match self.getting.len() {
+            0 if self.tagging == 0 => self.running.as_ref().map(|r| format!("{} is running", r.title)),
+            0 => Some(format!("Tagging {} new games", commas(self.tagging as usize))),
+            n => {
+                let done = self.getting.values().fold(0.0f32, |a, b| a.max(*b)) * 100.0;
+                let more = if n > 1 { format!(", {} waiting", n - 1) } else { String::new() };
+                Some(format!("Downloading {done:.0}%{more}"))
+            }
+        };
+        if let Some(s) = busy {
+            let g = p.layout_no_wrap(s, plain(13.0), TEXT_2);
+            let r = Align2::RIGHT_CENTER.anchor_size(pos2(full.right() - GUTTER, full.top() + 91.0), g.size() + vec2(22.0, 10.0));
+            p.rect_filled(r, 12.0, Color32::from_black_alpha(170));
+            p.galley(r.min + vec2(11.0, 5.0), g, TEXT_2);
+        }
+    }
+
+    fn empty(&self, p: &Painter, area: Rect) {
+        let (a, b) = match self.query.shelf {
+            _ if !self.query.text.is_empty() || !self.query.tags.is_empty() => {
+                ("Nothing matches", "Try fewer letters or another tag.".to_string())
+            }
+            Shelf::Recent => ("Nothing played yet", "Games you play wait here, where you left them.".into()),
+            Shelf::Favorites => ("No favorites yet", format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
+            Shelf::Home | Shelf::All => {
+                let at: Vec<_> = tag::roots(&self.data).iter().map(|r| r.display().to_string()).collect();
+                ("No games yet", format!("Put games in {}, or sign in to Steam.", at.join(" or ")))
+            }
+        };
+        p.text(area.center(), Align2::CENTER_BOTTOM, a, bold(20.0), TEXT);
+        p.text(area.center() + vec2(0.0, 10.0), Align2::CENTER_TOP, b, plain(14.0), TEXT_2);
+    }
+
+    fn grid(&mut self, ui: &mut Ui, full: Rect) {
+        let area = Rect::from_min_max(full.min + vec2(0.0, HEAD), full.max - vec2(0.0, FOOT));
+        let p = ui.painter().with_clip_rect(area);
+        if self.ids.is_empty() {
+            if self.listed {
+                self.empty(&p, area);
+            }
+            return;
+        }
+        let width = area.width() - GUTTER * 2.0;
+        self.cols = ((width + GAP) / (176.0 + GAP)).floor().max(2.0) as usize;
+        let w = (width - GAP * (self.cols - 1) as f32) / self.cols as f32;
+        let h = w + 64.0;
+        let rows = self.ids.len().div_ceil(self.cols);
+        let max = (rows as f32 * h - area.height() + 12.0).max(0.0);
+
+        let drag = ui.interact(area, Id::new("grid"), Sense::click_and_drag());
+        let wheel = if drag.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let by = wheel + if drag.dragged() { drag.drag_delta().y } else { 0.0 };
+        if by != 0.0 {
+            self.follow = false;
+            self.top -= by;
+        }
+        if self.follow {
+            let y = (self.at / self.cols) as f32 * h;
+            let low = (y + h - area.height() + 12.0).min(y);
+            let to = self.top.clamp(low, y).clamp(0.0, max);
+            let d = to - self.top;
+            // Glide to a near row; a far jump lands at once.
+            if d.abs() < 0.5 || d.abs() > area.height() * 3.0 {
+                self.top = to;
+            } else {
+                let dt = ui.input(|i| i.stable_dt).min(0.05);
+                self.top += d * (1.0 - (-dt * 18.0).exp());
+                ui.ctx().request_repaint();
+            }
+        }
+        self.top = self.top.clamp(0.0, max);
+
+        let first = (self.top / h) as usize;
+        let last = ((self.top + area.height()) / h) as usize + 1;
+        let range = (first * self.cols).min(self.ids.len())..(last * self.cols).min(self.ids.len());
+        let ahead = range.end..(range.end + self.cols * 2).min(self.ids.len());
+        let near = self.ids[range.start..ahead.end].to_vec();
+        self.need(&near);
+        self.screen = self.cols * ((area.height() / h) as usize).max(1);
+        // What's visible is asked for last, so it loads soonest.
+        for i in ahead {
+            if let Some(a) = self.rows.get(&self.ids[i]).and_then(|g| g.art.as_deref()) {
+                self.art.get(a, false);
+            }
+        }
+        for i in range.rev() {
+            let Some(g) = self.rows.get(&self.ids[i]).cloned() else { continue };
+            let (c, r) = (i % self.cols, i / self.cols);
+            let min = pos2(area.left() + GUTTER + c as f32 * (w + GAP), area.top() + 12.0 + (r as f32 * h - self.top));
+            self.tile(&p, &g, min, w, i == self.at && matches!(self.view, View::Grid), true);
+        }
+        if let (true, Some(at)) = (drag.clicked(), drag.interact_pointer_pos()) {
+            let c = ((at.x - area.left() - GUTTER) / (w + GAP)).floor();
+            let i = ((at.y - area.top() - 12.0 + self.top) / h) as usize * self.cols + c.max(0.0) as usize;
+            if c >= 0.0 && (c as usize) < self.cols && i < self.ids.len() {
+                self.select(i);
+                self.act_grid(Act::Ok);
+            }
+        }
+        if max > 0.0 {
+            let track = area.height() - 16.0;
+            let size = (track * area.height() / (rows as f32 * h)).max(36.0);
+            let y = area.top() + 8.0 + (track - size) * (self.top / max);
+            p.rect_filled(Rect::from_min_size(pos2(area.right() - 9.0, y), vec2(4.0, size)), 2.0, SURFACE_3);
+        }
+    }
+
+    fn tile(&mut self, p: &Painter, g: &Game, min: Pos2, w: f32, on: bool, named: bool) {
+        let cover = Rect::from_min_size(min, vec2(w, w));
+        p.rect(cover, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        match g.art.as_deref().and_then(|a| self.art.get(a, false)) {
+            Some(t) => image(p, &t, fit(cover.shrink(1.0), t.size_vec2()), 7.0),
+            None => {
+                wrapped(p, cover.min + vec2(14.0, 14.0), &g.title, bold(15.0), TEXT_3, w - 28.0, 4);
+            }
+        }
+        if g.fav {
+            let at = cover.right_top() + vec2(-14.0, 14.0);
+            p.circle_filled(at, 9.0, BG);
+            p.circle_filled(at, 4.5, STAR);
+        }
+        if let Some(s) = g.score.filter(|_| named) {
+            chip(p, cover.min + vec2(8.0, 8.0), s, 12.0);
+        }
+        if self.is_running(g.id) {
+            let t = p.layout_no_wrap("Running".into(), bold(12.0), BG);
+            let size = t.size() + vec2(16.0, 8.0);
+            let r = Rect::from_min_size(cover.left_bottom() + vec2(8.0, -8.0 - size.y), size);
+            p.rect_filled(r, 6.0, ACCENT);
+            p.galley(r.min + vec2(8.0, 4.0), t, BG);
+        } else if let Some(f) = self.getting.get(&g.id) {
+            let bar = Rect::from_min_size(cover.left_bottom() + vec2(10.0, -14.0), vec2(w - 20.0, 5.0));
+            p.rect_filled(bar, 2.5, BG);
+            p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, 5.0)), 2.5, ACCENT);
+        } else if !g.local {
+            let c = cover.right_bottom() - vec2(18.0, 18.0);
+            p.circle_filled(c, 11.0, BG);
+            let pen = Stroke::new(1.8, TEXT);
+            p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 3.0)], pen);
+            p.line(vec![c + vec2(-3.5, -0.5), c + vec2(0.0, 3.0), c + vec2(3.5, -0.5)], pen);
+            p.line_segment([c + vec2(-4.5, 6.0), c + vec2(4.5, 6.0)], pen);
+        }
+        if on {
+            ring(p, cover, 8.0);
+        }
+        if !named {
+            return;
+        }
+        line(p, cover.left_bottom() + vec2(0.0, 10.0), &g.title, bold(14.0), TEXT, w);
+        let sub = match g.year {
+            Some(y) => format!("{} · {y}", system(&g.system)),
+            None => system(&g.system).to_string(),
+        };
+        line(p, cover.left_bottom() + vec2(0.0, 30.0), &sub, plain(12.0), TEXT_3, w);
+    }
+
+    fn filter(&mut self, ui: &mut Ui, full: Rect) {
+        let View::Filter { mut facet, mut at, mut top } = self.view else { return };
+        let p = ui.painter().clone();
+        let shade = ui.interact(full, Id::new("shade"), Sense::click());
+        p.rect_filled(full, 0.0, Color32::from_black_alpha(150));
+        let panel = Rect::from_min_max(pos2(full.right() - 560.0, full.top()), full.max);
+        p.rect_filled(panel, 0.0, SURFACE);
+        let mut pick = None;
+        for (i, f) in Facet::ALL.into_iter().enumerate() {
+            let r = Rect::from_min_size(panel.min + vec2(14.0, 24.0 + i as f32 * 48.0), vec2(150.0, 42.0));
+            if i == facet {
+                p.rect_filled(r, 8.0, SURFACE_3);
+            }
+            line(&p, r.min + vec2(14.0, 11.0), f.label(), bold(15.0), if i == facet { TEXT } else { TEXT_2 }, 130.0);
+            if ui.interact(r, Id::new(("facet", i)), Sense::click()).clicked() {
+                (facet, at, top) = (i, if i == 0 { self.query.sort() } else { 0 }, 0.0);
+                self.want_facet(i);
+            }
+        }
+        const H: f32 = 44.0;
+        let list = Rect::from_min_max(panel.min + vec2(180.0, 16.0), panel.max - vec2(14.0, FOOT));
+        let q = p.with_clip_rect(list);
+        let y = at as f32 * H;
+        let to = top.clamp((y + H * 2.0 - list.height()).max(0.0), (y - H).max(0.0).max(y + H * 2.0 - list.height()));
+        top += (to - top) * 0.4;
+        if (to - top).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+        let f = Facet::ALL[facet];
+        if let Some(values) = self.facets.get(&f) {
+            let from = (top / H) as usize;
+            for (i, (v, n)) in values.iter().enumerate().skip(from).take((list.height() / H) as usize + 2) {
+                let min = list.min + vec2(4.0, 8.0 + i as f32 * H - top);
+                let r = Rect::from_min_size(min, vec2(list.width() - 8.0, H - 4.0));
+                if i == at {
+                    q.rect(r, 8.0, ACCENT.gamma_multiply(0.14), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+                }
+                let name = if f == Facet::System { system(v) } else { v };
+                line(&q, r.min + vec2(14.0, 11.0), name, plain(15.0), TEXT, r.width() - 110.0);
+                let n = match f {
+                    Facet::Sort if self.query.sort() == i => "Now".into(),
+                    Facet::Sort => String::new(),
+                    _ => commas(*n as usize),
+                };
+                q.text(r.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, n, plain(13.0), TEXT_3);
+                if ui.interact(r.intersect(list), Id::new(("value", i)), Sense::click()).clicked() {
+                    pick = Some((f, v.clone()));
+                }
+            }
+            if values.is_empty() {
+                q.text(list.center(), Align2::CENTER_CENTER, "Nothing here yet", plain(14.0), TEXT_3);
+            }
+        }
+        self.view = View::Filter { facet, at, top };
+        if let Some(t) = pick {
+            self.tagged(t);
+        } else if shade.clicked() && shade.interact_pointer_pos().is_some_and(|c| !panel.contains(c)) {
+            self.view = View::Grid;
+        }
+    }
+
+    /// Letters to pick with a controller; a keyboard types straight into the search box.
+    fn search(&mut self, ui: &mut Ui, full: Rect) {
+        let View::Search { row, col } = self.view else { return };
+        let p = ui.painter().clone();
+        let (k, gap) = (vec2(54.0, 44.0), 6.0);
+        let size = vec2(10.0 * (k.x + gap) + 26.0, 5.0 * (k.y + gap) + 26.0);
+        let panel = Rect::from_min_size(pos2(full.right() - GUTTER - size.x, full.bottom() - FOOT - 14.0 - size.y), size);
+        p.rect(panel, 14.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
+        let mut keys: Vec<(usize, usize, usize, String)> = Vec::new();
+        for (r, row) in KEYS.iter().enumerate() {
+            keys.extend(row.chars().enumerate().map(|(c, ch)| (r, c, 1, ch.to_string())));
+        }
+        for (c, n, name) in [(0, 4, "Space"), (4, 3, "Delete"), (7, 3, "Done")] {
+            keys.push((4, c, n, name.into()));
+        }
+        let mut hit = None;
+        for (r, c, n, name) in keys {
+            let on = row == r && (c..c + n).contains(&col);
+            let min = panel.min + vec2(16.0 + c as f32 * (k.x + gap), 16.0 + r as f32 * (k.y + gap));
+            let b = Rect::from_min_size(min, vec2(n as f32 * (k.x + gap) - gap, k.y));
+            p.rect_filled(b, 8.0, if on { ACCENT } else { SURFACE_3 });
+            centered(&p, b, &name, bold(16.0), if on { BG } else { TEXT });
+            if ui.interact(b, Id::new(("key", r, c)), Sense::click()).clicked() {
+                hit = Some((r, c));
+            }
+        }
+        if let Some((r, c)) = hit {
+            self.key(r, c);
+        }
+    }
+
+    fn footer(&self, p: &Painter, full: Rect) {
+        let back = match () {
+            _ if !self.at_home() => "Back",
+            _ if self.home.at > 0 => "Top",
+            _ => "Menu",
+        };
+        let jump = if self.by_letter() { "Letter" } else { "Skip" };
+        let all: &[[&str; 3]] = match self.view {
+            View::Grid if self.at_home() => &[
+                ["A", "Enter", "Open"],
+                ["B", "Esc", back],
+                ["Y", "Tab", "Sort and filter"],
+                ["Menu", "F", "Favorite"],
+            ],
+            View::Grid => &[
+                ["A", "Enter", "Open"],
+                ["B", "Esc", back],
+                ["Y", "Tab", "Sort and filter"],
+                ["LT RT", "PgUp PgDn", jump],
+                ["Menu", "F", "Favorite"],
+                ["View", "P", "Power"],
+            ],
+            View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+            View::Game(ref page) if page.over != Over::No => match page.over {
+                Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
+                Over::More(_) | Over::Swap(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+                Over::Read(Some(_), _) => &[["LS", "↑ ↓", "Scroll"], ["LS", "← →", "Next review"], ["B", "Esc", "Close"]],
+                _ => &[["LS", "↑ ↓", "Scroll"], ["B", "Esc", "Close"]],
+            },
+            View::Game(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"], ["Menu", "F", "Favorite"]],
+            View::Filter { .. } => &[["A", "Enter", "Show"], ["B", "Esc", "Close"], ["LB RB", "← →", "Tag"]],
+            View::Search { .. } if self.input.pad => &[["A", "", "Type"], ["B", "", "Clear"], ["Y", "", "Results"]],
+            View::Search { .. } => &[["", "Enter", "Results"], ["", "Esc", "Clear"]],
+        };
+        self.foot(p, full, all);
+        if matches!(self.view, View::Power(_)) {
+            let at = pos2(full.right() - GUTTER, full.bottom() - FOOT / 2.0);
+            p.text(at, Align2::RIGHT_CENTER, crate::update::version(), plain(13.0), TEXT_3);
+        }
+    }
+
+    fn foot(&self, p: &Painter, full: Rect, all: &[[&str; 3]]) {
+        let r = Rect::from_min_max(pos2(full.left(), full.bottom() - FOOT), full.max);
+        p.rect_filled(r, 0.0, BG);
+        p.hline(r.x_range(), r.top(), Stroke::new(1.0, BORDER));
+        hints(p, r.left() + GUTTER, r.center().y, all, self.input.pad);
+        if let Some((n, _)) = self.note.as_ref().filter(|n| n.1.elapsed() < Duration::from_secs(4)) {
+            let g = p.layout_no_wrap(n.clone(), bold(13.0), ACCENT);
+            let at = pos2(r.right() - GUTTER - g.size().x, r.center().y - g.size().y / 2.0);
+            p.rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(16.0, 8.0)), 0.0, BG);
+            p.galley(at, g, ACCENT);
+        }
+    }
+}
+
+/// What a game can be browsed by.
+fn tags(g: &Game) -> Vec<(Facet, String)> {
+    [
+        (Facet::System, Some(g.system.clone())),
+        (Facet::Genre, g.genre.clone()),
+        (Facet::Decade, g.year.filter(|y| *y > 0).map(|y| format!("{}s", y / 10 * 10))),
+        (Facet::Series, g.series.clone().filter(|s| g.developer.as_ref() != Some(s))),
+        (Facet::Developer, g.developer.clone()),
+        (Facet::Publisher, g.publisher.clone().filter(|p| g.developer.as_ref() != Some(p))),
+    ]
+    .into_iter()
+    .filter_map(|(f, v)| Some((f, v?)))
+    .collect()
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.hear();
+        self.art.tick();
+        self.rest(ctx);
+        CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| match self.play {
+            Play::No => self.browse(ui, ctx),
+            _ => self.playing(ui, ctx),
+        });
+        if ctx.input(|i| i.key_pressed(Key::F11)) {
+            let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+        }
+    }
+
+    #[cfg(feature = "script")]
+    fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
+        raw.events.extend(self.script.press.drain(..));
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.play = Play::No;
+        if self.leaving.is_none() {
+            crate::update::settle(&self.data);
+        }
+    }
+}

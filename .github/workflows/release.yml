@@ -1,0 +1,41 @@
+name: release
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "assets/**", "Cargo.*", ".github/**"]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  DECK_BUILD: ${{ github.run_number }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: bash .github/package.sh windows deck.exe
+
+  # Joins the release afterwards, so handhelds never wait for it.
+  macos:
+    needs: windows
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.x" }
+      - run: cargo build --release --locked
+      - run: bash .github/package.sh macos deck

@@ -1,0 +1,615 @@
+//! The catalog. The app never holds games in memory, only their order: four bytes a game. Titles, tags and art are read
+//! for the few cards on screen, so a million games browse like a thousand.
+use anyhow::Result;
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::path::{Path, PathBuf};
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("DECK_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_default().join("Deck"))
+}
+
+pub fn open(dir: &Path) -> Result<Connection> {
+    std::fs::create_dir_all(dir)?;
+    let db = Connection::open(dir.join("deck.db"))?;
+    db.busy_timeout(std::time::Duration::from_secs(20))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-32000; PRAGMA mmap_size=1073741824;
+        CREATE TABLE IF NOT EXISTS game(
+            id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, sort TEXT NOT NULL,
+            system TEXT NOT NULL, edition TEXT, year INTEGER, genre TEXT, developer TEXT, publisher TEXT, series TEXT,
+            players TEXT, summary TEXT, sha1 TEXT, art TEXT, size INTEGER NOT NULL DEFAULT 0,
+            modified INTEGER NOT NULL DEFAULT 0, state INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0,
+            fav INTEGER NOT NULL DEFAULT 0, played INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS g_sort ON game(sort);
+        CREATE INDEX IF NOT EXISTS g_system ON game(system);
+        CREATE INDEX IF NOT EXISTS g_genre ON game(genre);
+        CREATE INDEX IF NOT EXISTS g_year ON game(year);
+        CREATE INDEX IF NOT EXISTS g_developer ON game(developer);
+        CREATE INDEX IF NOT EXISTS g_publisher ON game(publisher);
+        CREATE INDEX IF NOT EXISTS g_series ON game(series) WHERE series IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS g_fav ON game(fav) WHERE fav>0;
+        CREATE INDEX IF NOT EXISTS g_played ON game(played) WHERE played>0;
+        CREATE INDEX IF NOT EXISTS g_todo ON game(id) WHERE state=0;
+        CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(title, series, developer, publisher, genre, content='game',
+            content_rowid='id', prefix='1 2 3', tokenize='unicode61 remove_diacritics 2');
+        CREATE TRIGGER IF NOT EXISTS g_ai AFTER INSERT ON game BEGIN
+            INSERT INTO fts(rowid,title,series,developer,publisher,genre)
+            VALUES(new.id,new.title,new.series,new.developer,new.publisher,new.genre); END;
+        CREATE TRIGGER IF NOT EXISTS g_ad AFTER DELETE ON game BEGIN
+            INSERT INTO fts(fts,rowid,title,series,developer,publisher,genre)
+            VALUES('delete',old.id,old.title,old.series,old.developer,old.publisher,old.genre); END;
+        CREATE TRIGGER IF NOT EXISTS g_au AFTER UPDATE OF title,series,developer,publisher,genre ON game BEGIN
+            INSERT INTO fts(fts,rowid,title,series,developer,publisher,genre)
+            VALUES('delete',old.id,old.title,old.series,old.developer,old.publisher,old.genre);
+            INSERT INTO fts(rowid,title,series,developer,publisher,genre)
+            VALUES(new.id,new.title,new.series,new.developer,new.publisher,new.genre); END;
+        CREATE TABLE IF NOT EXISTS known(
+            sha1 TEXT PRIMARY KEY, system TEXT NOT NULL, name TEXT NOT NULL, genre TEXT, developer TEXT, publisher TEXT,
+            year INTEGER, players TEXT, art TEXT) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS k_name ON known(system, name);",
+    )?;
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE game ADD score INTEGER;
+            ALTER TABLE game ADD rates TEXT;
+            ALTER TABLE game ADD local INTEGER NOT NULL DEFAULT 1;
+            ALTER TABLE game ADD origin TEXT;
+            ALTER TABLE game ADD shots TEXT;
+            ALTER TABLE game ADD pad TEXT;
+            ALTER TABLE game ADD looked INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE known ADD summary TEXT;
+            CREATE INDEX g_score ON game(score) WHERE score IS NOT NULL;
+            CREATE INDEX g_local ON game(local);
+            CREATE INDEX g_origin ON game(origin) WHERE origin IS NOT NULL;
+            PRAGMA user_version=1;
+            COMMIT;",
+        )?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            CREATE INDEX IF NOT EXISTS g_genre_score ON game(genre, score) WHERE score IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS g_system_score ON game(system, score) WHERE score IS NOT NULL;
+            PRAGMA user_version=2;
+            COMMIT;",
+        )?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 3 {
+        // Everything is looked up again when next opened, for its reviews.
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE game ADD rank INTEGER;
+            CREATE TABLE review(game INTEGER PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TRIGGER g_review AFTER DELETE ON game BEGIN DELETE FROM review WHERE game=old.id; END;
+            DROP INDEX g_genre_score;
+            DROP INDEX g_system_score;
+            CREATE INDEX g_rank ON game(rank) WHERE rank IS NOT NULL;
+            CREATE INDEX g_genre_rank ON game(genre, rank) WHERE rank IS NOT NULL;
+            CREATE INDEX g_system_rank ON game(system, rank) WHERE rank IS NOT NULL;
+            UPDATE game SET rank=score*9 WHERE score IS NOT NULL;
+            UPDATE game SET looked=0 WHERE looked>0;
+            PRAGMA user_version=3;
+            COMMIT;",
+        )?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 4 {
+        let tx = db.unchecked_transaction()?;
+        crate::tag::weigh(&tx)?;
+        tx.execute_batch("PRAGMA user_version=4")?;
+        tx.commit()?;
+    }
+    db.execute_batch("CREATE INDEX IF NOT EXISTS g_unseen ON game(rank) WHERE looked<=0")?;
+    borrow_known(&db, dir)?;
+    Ok(db)
+}
+
+/// A new device starts from the `known.db` shipped beside the app, so games are recognised offline.
+fn borrow_known(db: &Connection, dir: &Path) -> Result<()> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM known)", [], |r| r.get(0))? {
+        return Ok(());
+    }
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("known.db")));
+    if let Some(from) = beside.into_iter().chain([dir.join("known.db")]).find(|f| f.exists()) {
+        db.execute("ATTACH ? AS pack", [from.to_string_lossy()])?;
+        db.execute("INSERT OR IGNORE INTO main.known SELECT * FROM pack.known", [])?;
+        db.execute("DETACH pack", [])?;
+    }
+    Ok(())
+}
+
+/// Writes the release database to `to`, for shipping with the app.
+pub fn pack(db: &Connection, to: &Path) -> Result<usize> {
+    let _ = std::fs::remove_file(to);
+    db.execute("ATTACH ? AS pack", [to.to_string_lossy()])?;
+    db.execute(
+        "CREATE TABLE pack.known(sha1 TEXT PRIMARY KEY, system TEXT, name TEXT, genre TEXT, developer TEXT,
+        publisher TEXT, year INTEGER, players TEXT, art TEXT, summary TEXT) WITHOUT ROWID",
+        [],
+    )?;
+    let n = db.execute("INSERT INTO pack.known SELECT sha1,system,name,genre,developer,
+        publisher,year,players,art,NULL FROM main.known", [])?;
+    db.execute("DETACH pack", [])?;
+    Ok(n)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Facet {
+    /// The order games come in, chosen like a tag.
+    Sort,
+    Place,
+    System,
+    Genre,
+    Rating,
+    Decade,
+    Developer,
+    Publisher,
+    Series,
+}
+
+pub const SORTS: [&str; 4] = ["Top rated", "Newest", "Recently added", "A–Z"];
+pub const HERE: &str = "On this device";
+pub const AWAY: &str = "To download";
+/// The rating tiers, with the lowest score out of 100 in each.
+pub const TIERS: [(&str, i64); 4] = [("Acclaimed", 80), ("Favorable", 65), ("Mixed", 50), ("Unfavorable", 0)];
+
+pub fn tier(score: i64) -> usize {
+    TIERS.iter().position(|t| score >= t.1).unwrap_or(3)
+}
+
+/// Where a score out of 100 from `votes` people places a game. Few votes pull it toward the middle, so a handful of
+/// fans can't put a game above one that thousands love.
+pub fn rank(score: i64, votes: i64) -> i64 {
+    (score * votes + 70 * 40) * 10 / (votes + 40)
+}
+
+impl Facet {
+    pub const ALL: [Facet; 9] = [
+        Facet::Sort,
+        Facet::Place,
+        Facet::System,
+        Facet::Genre,
+        Facet::Rating,
+        Facet::Decade,
+        Facet::Developer,
+        Facet::Publisher,
+        Facet::Series,
+    ];
+    pub fn label(self) -> &'static str {
+        ["Sort", "Where", "System", "Genre", "Rating", "Decade", "Developer", "Publisher", "Series"][self as usize]
+    }
+    fn column(self) -> &'static str {
+        ["", "local", "system", "genre", "score", "year", "developer", "publisher", "series"][self as usize]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Shelf {
+    /// Rows of picks rather than one list.
+    #[default]
+    Home,
+    All,
+    Recent,
+    Favorites,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Query {
+    pub shelf: Shelf,
+    pub text: String,
+    pub tags: Vec<(Facet, String)>,
+}
+
+impl Query {
+    /// Which of `SORTS` the list is in; the last played come in their own order.
+    pub fn sort(&self) -> usize {
+        let picked = self.tags.iter().find(|t| t.0 == Facet::Sort).and_then(|t| SORTS.iter().position(|s| *s == t.1));
+        picked.unwrap_or(if self.shelf == Shelf::Favorites { 3 } else { 0 })
+    }
+}
+
+/// A row on the home screen.
+#[derive(Clone, Debug)]
+pub struct Rail {
+    pub title: String,
+    pub ids: Vec<u32>,
+    /// The whole list it's taken from.
+    pub all: Query,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Game {
+    pub id: u32,
+    pub path: String,
+    pub title: String,
+    pub system: String,
+    pub edition: Option<String>,
+    pub year: Option<i64>,
+    pub genre: Option<String>,
+    pub developer: Option<String>,
+    pub publisher: Option<String>,
+    pub series: Option<String>,
+    pub players: Option<String>,
+    pub art: Option<String>,
+    pub fav: bool,
+    pub played: i64,
+    /// Out of 100.
+    pub score: Option<i64>,
+    /// On this device, rather than waiting to be downloaded.
+    pub local: bool,
+}
+
+impl Game {
+    pub fn steam(&self) -> Option<&str> {
+        self.path.strip_prefix("steam:")
+    }
+}
+
+/// What only a game's own page shows, read when it's opened.
+#[derive(Clone, Debug, Default)]
+pub struct Detail {
+    pub summary: Option<String>,
+    pub shots: Vec<String>,
+    pub rates: Option<String>,
+    pub pad: Option<String>,
+    pub origin: Option<String>,
+    pub looked: i64,
+    pub size: i64,
+    /// The overall verdict and how many wrote one.
+    pub verdict: Option<(String, i64)>,
+    pub reviews: Vec<Review>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Review {
+    pub who: String,
+    pub text: String,
+    /// Whether they recommend it, where that's asked.
+    pub good: Option<bool>,
+    /// Out of ten half stars.
+    pub stars: Option<i64>,
+    /// Hours played when it was written.
+    pub hours: Option<i64>,
+    pub year: Option<i64>,
+    pub likes: i64,
+}
+
+pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
+    type Raw = (Detail, Option<String>, Option<String>);
+    let (mut d, shots, sha1): Raw = db.query_row(
+        "SELECT summary,rates,pad,origin,looked,size,shots,sha1 FROM game WHERE id=?",
+        [g.id],
+        |r| {
+            let d = Detail {
+                summary: r.get(0)?,
+                shots: vec![],
+                rates: r.get(1)?,
+                pad: r.get(2)?,
+                origin: r.get(3)?,
+                looked: r.get(4)?,
+                size: r.get(5)?,
+                ..Default::default()
+            };
+            Ok((d, r.get(6)?, r.get(7)?))
+        },
+    )?;
+    let known = |sql: &str, p: &[&dyn rusqlite::ToSql]| {
+        db.prepare_cached(&format!("SELECT system,name,summary FROM known WHERE {sql} LIMIT 1"))?
+            .query_row(p, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))
+            .optional()
+    };
+    if g.steam().is_none() {
+        let stem = Path::new(&g.path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let k = match known("sha1=?", params![sha1])? {
+            None => known("system=? AND name=?", params![g.system, stem])?,
+            k => k,
+        };
+        if let Some((system, name, summary)) = k {
+            d.summary = d.summary.or(summary);
+            if let Some(s) = crate::tag::system(&system) {
+                let name = crate::tag::art_name(&name);
+                d.shots.extend(["Named_Snaps", "Named_Titles"].map(|k| format!("{k}:{}/{name}", s.art)));
+            }
+        }
+    }
+    d.shots.extend(shots.unwrap_or_default().lines().map(str::to_string));
+    let body: Option<String> =
+        db.prepare_cached("SELECT body FROM review WHERE game=?")?.query_row([g.id], |r| r.get(0)).optional()?;
+    if let Some(v) = body.and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()) {
+        d.verdict = v["verdict"].as_str().map(|s| (s.to_string(), v["count"].as_i64().unwrap_or(0)));
+        d.reviews = v["all"].as_array().into_iter().flatten().map(|r| Review {
+            who: r["who"].as_str().unwrap_or("").into(),
+            text: r["text"].as_str().unwrap_or("").into(),
+            good: r["good"].as_bool(),
+            stars: r["stars"].as_i64(),
+            hours: r["hours"].as_i64(),
+            year: r["year"].as_i64(),
+            likes: r["likes"].as_i64().unwrap_or(0),
+        }).collect();
+    }
+    Ok(d)
+}
+
+fn game(r: &Row) -> rusqlite::Result<Game> {
+    Ok(Game {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        title: r.get(2)?,
+        system: r.get(3)?,
+        edition: r.get(4)?,
+        year: r.get(5)?,
+        genre: r.get(6)?,
+        developer: r.get(7)?,
+        publisher: r.get(8)?,
+        series: r.get(9)?,
+        players: r.get(10)?,
+        art: r.get(11)?,
+        fav: r.get(12)?,
+        played: r.get(13)?,
+        score: r.get(14)?,
+        local: r.get(15)?,
+    })
+}
+
+pub fn games(db: &Connection, ids: &[u32]) -> Result<Vec<Game>> {
+    let mut q = db.prepare_cached(
+        "SELECT id,path,title,system,edition,year,genre,developer,publisher,series,players,art,fav,played,score,
+        local FROM game WHERE id=?",
+    )?;
+    Ok(ids.iter().filter_map(|id| q.query_row([id], game).optional().transpose()).collect::<Result<_, _>>()?)
+}
+
+/// A set of game ids, one bit each.
+struct Bits(Vec<u64>);
+impl Bits {
+    fn add(&mut self, id: u32) {
+        let i = id as usize / 64;
+        if i >= self.0.len() {
+            self.0.resize(i + 1, 0);
+        }
+        self.0[i] |= 1 << (id % 64);
+    }
+    fn has(&self, id: u32) -> bool {
+        self.0.get(id as usize / 64).is_some_and(|w| w >> (id % 64) & 1 == 1)
+    }
+}
+
+/// Keeps the whole library's order and answers a view by walking it past the sets its filters match.
+#[derive(Default)]
+pub struct Catalog {
+    /// One for each of `SORTS`, read when first wanted.
+    orders: [Vec<u32>; SORTS.len()],
+}
+
+impl Catalog {
+    pub fn forget(&mut self) {
+        self.orders = Default::default();
+    }
+
+    fn order(&mut self, db: &Connection, sort: usize) -> Result<()> {
+        if !self.orders[sort].is_empty() {
+            return Ok(());
+        }
+        let (first, rest) = match sort {
+            0 => ("SELECT id FROM game WHERE rank IS NOT NULL ORDER BY rank DESC, year DESC", 1),
+            1 => ("SELECT id FROM game WHERE year>0 ORDER BY year DESC", 3),
+            2 => ("SELECT id FROM game ORDER BY id DESC", sort),
+            _ => ("SELECT id FROM game ORDER BY sort", sort),
+        };
+        let mut out = ids(db, first, params![])?;
+        // Games without a score or year follow the ones that have it.
+        if rest != sort {
+            self.order(db, rest)?;
+            let mut have = Bits(Vec::new());
+            out.iter().for_each(|id| have.add(*id));
+            out.extend(self.orders[rest].iter().filter(|id| !have.has(**id)));
+        }
+        self.orders[sort] = out;
+        Ok(())
+    }
+
+    pub fn list(&mut self, db: &Connection, q: &Query) -> Result<Vec<u32>> {
+        self.order(db, q.sort())?;
+        let mut sets = Vec::new();
+        for (f, v) in q.tags.iter().filter(|t| t.0 != Facet::Sort) {
+            let c = f.column();
+            sets.push(match f {
+                Facet::Decade => {
+                    let from: i64 = v.trim_end_matches('s').parse()?;
+                    set(db, "SELECT id FROM game WHERE year>=? AND year<?", params![from, from + 10])?
+                }
+                Facet::Rating => {
+                    let i = TIERS.iter().position(|t| t.0 == v).unwrap_or(0);
+                    let below = if i == 0 { 101 } else { TIERS[i - 1].1 };
+                    set(db, "SELECT id FROM game WHERE score>=? AND score<?", params![TIERS[i].1, below])?
+                }
+                Facet::Place => set(db, "SELECT id FROM game WHERE local=?", params![v == HERE])?,
+                _ => set(db, &format!("SELECT id FROM game WHERE {c}=?"), params![v])?,
+            });
+        }
+        let text = sort_key(&q.text);
+        let words: Vec<_> = words(&q.text).map(|w| format!("\"{w}\"*")).collect();
+        if !words.is_empty() {
+            sets.push(set(db, "SELECT rowid FROM fts WHERE fts MATCH ?", params![words.join(" ")])?);
+        }
+        let base = match q.shelf {
+            Shelf::Home | Shelf::All => None,
+            Shelf::Recent => {
+                Some(ids(db, "SELECT id FROM game WHERE played>0 ORDER BY played DESC LIMIT 200", params![])?)
+            }
+            Shelf::Favorites => {
+                sets.push(set(db, "SELECT id FROM game WHERE fav>0", params![])?);
+                None
+            }
+        };
+        let keep = |id: &u32| sets.iter().all(|s| s.has(*id));
+        let out: Vec<u32> = base.as_ref().unwrap_or(&self.orders[q.sort()]).iter().copied().filter(keep).collect();
+        if words.is_empty() || text.is_empty() {
+            return Ok(out);
+        }
+        // Titles that start with what was typed come first.
+        let first = ids(
+            db,
+            "SELECT id FROM game WHERE sort>=? AND sort<? ORDER BY sort",
+            params![text, format!("{text}\u{10ffff}")],
+        )?;
+        let first: Vec<u32> = first.into_iter().filter(keep).collect();
+        let mut lead = Bits(Vec::new());
+        first.iter().for_each(|id| lead.add(*id));
+        let rest = out.iter().copied().filter(|id| !lead.has(*id));
+        Ok(if base.is_some() { out } else { first.iter().copied().chain(rest).collect() })
+    }
+}
+
+const ROW: usize = 24;
+
+/// Takes the first games of a query for a row, skipping other editions of one already in it.
+fn row(
+    db: &Connection,
+    into: &mut Vec<u32>,
+    seen: &mut Vec<String>,
+    sql: &str,
+    p: &[&dyn rusqlite::ToSql],
+    most: usize,
+) -> Result<()> {
+    let mut q = db.prepare_cached(sql)?;
+    let mut rows = q.query(p)?;
+    while let Some(r) = rows.next()? {
+        let sort: String = r.get(1)?;
+        if into.len() < most && !seen.contains(&sort) {
+            into.push(r.get(0)?);
+            seen.push(sort);
+        }
+    }
+    Ok(())
+}
+
+/// Half a row of the best with a tag, then other good ones that change each day. Each is one index lookup, whatever the size.
+fn picks(db: &Connection, f: Facet, v: &str, day: u64, seen: &mut Vec<String>) -> Result<Vec<u32>> {
+    let c = f.column();
+    let mut out = Vec::new();
+    let mut n = day.wrapping_mul(0x9e3779b97f4a7c15) ^ v.bytes().fold(7, |a, b| a * 31 + b as u64);
+    let best = format!("SELECT id,sort FROM game WHERE {c}=?1 AND rank IS NOT NULL ORDER BY rank DESC LIMIT 200");
+    row(db, &mut out, seen, &best, params![v], ROW / 2)?;
+    let mixed = format!("SELECT id,sort FROM ({best}) ORDER BY (id*2654435761+?2)*2654435761%1000003");
+    row(db, &mut out, seen, &mixed, params![v, (n % 1000003) as i64], ROW)?;
+    let last: i64 = db.query_row(&format!("SELECT COALESCE(max(id),0) FROM game WHERE {c}=?"), [v], |r| r.get(0))?;
+    let any = format!("SELECT id,sort FROM game WHERE {c}=? AND id>=? AND art IS NOT NULL LIMIT 1");
+    for _ in 0..ROW * 2 {
+        if out.len() >= ROW {
+            break;
+        }
+        n ^= n << 13;
+        n ^= n >> 7;
+        n ^= n << 17;
+        row(db, &mut out, seen, &any, params![v, (n % (last.max(0) as u64 + 1)) as i64], ROW)?;
+    }
+    Ok(out)
+}
+
+/// The home screen: what you're playing, then the best, the new and a way into the rest.
+pub fn home(db: &Connection, day: u64) -> Result<Vec<Rail>> {
+    let mut out: Vec<Rail> = Vec::new();
+    let query = |shelf, tags| Query { shelf, tags, text: String::new() };
+    let sorted = |i: usize| query(Shelf::All, vec![(Facet::Sort, SORTS[i].to_string())]);
+    let list = |sql: &str| -> Result<Vec<u32>> {
+        let mut ids = Vec::new();
+        row(db, &mut ids, &mut Vec::new(), &format!("SELECT id,sort FROM game WHERE {sql} LIMIT 72"), params![], ROW)?;
+        Ok(ids)
+    };
+    // The best overall aren't repeated further down.
+    let top = list("rank IS NOT NULL AND score IS NOT NULL ORDER BY rank DESC, year DESC")?;
+    let mut seen: Vec<String> = games(db, &top)?.iter().map(|g| sort_key(&g.title)).collect();
+    let best = seen.clone();
+    let playing = list("played>0 ORDER BY played DESC")?;
+    let last = games(db, &playing[..playing.len().min(1)])?.pop();
+    out.push(Rail { title: "Continue playing".into(), ids: playing, all: query(Shelf::Recent, vec![]) });
+    if let Some((g, genre)) = last.as_ref().and_then(|g| Some((g, g.genre.clone()?))) {
+        seen.push(sort_key(&g.title));
+        let ids = picks(db, Facet::Genre, &genre, day + 1, &mut seen)?;
+        let all = query(Shelf::All, vec![(Facet::Genre, genre)]);
+        out.push(Rail { title: format!("Because you played {}", g.title), ids, all });
+    }
+    out.push(Rail { title: "Top rated".into(), ids: top, all: sorted(0) });
+    for (title, sql, sort) in [
+        ("New releases", "year>0 ORDER BY year DESC", 1),
+        ("Recently added", "1 ORDER BY id DESC", 2),
+    ] {
+        out.push(Rail { title: title.into(), ids: list(sql)?, all: sorted(sort) });
+    }
+    let genres = facet(db, Facet::Genre)?.into_iter().take(5).map(|v| (Facet::Genre, v.0));
+    let systems = facet(db, Facet::System)?.into_iter().map(|v| (Facet::System, v.0));
+    for (f, v) in genres.chain(systems) {
+        let title = crate::tag::named(&v).to_string();
+        // A system shows its own best, even ones a genre has shown.
+        let mut fresh = best.clone();
+        let ids = picks(db, f, &v, day, if f == Facet::System { &mut fresh } else { &mut seen })?;
+        out.push(Rail { title: if f == Facet::System { title } else { v.clone() }, ids, all: query(Shelf::All, vec![(f, v)]) });
+    }
+    out.retain(|r| !r.ids.is_empty());
+    Ok(out)
+}
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+}
+
+fn ids(db: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Result<Vec<u32>> {
+    let mut q = db.prepare_cached(sql)?;
+    let out = q.query_map(p, |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(out)
+}
+
+fn set(db: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Result<Bits> {
+    let mut bits = Bits(Vec::new());
+    let mut q = db.prepare_cached(sql)?;
+    let mut rows = q.query(p)?;
+    while let Some(r) = rows.next()? {
+        bits.add(r.get(0)?);
+    }
+    Ok(bits)
+}
+
+/// A tag's values with how many games have each, most first (decades and systems in their own order).
+pub fn facet(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
+    if f == Facet::Sort {
+        return Ok(SORTS.map(|s| (s.to_string(), 0)).to_vec());
+    }
+    if matches!(f, Facet::Rating | Facet::Place) {
+        let mut out: Vec<(String, u32)> = match f {
+            Facet::Rating => TIERS.iter().map(|t| (t.0.to_string(), 0)).collect(),
+            _ => [HERE, AWAY].map(|v| (v.to_string(), 0)).to_vec(),
+        };
+        let c = f.column();
+        let mut q = db.prepare_cached(&format!("SELECT {c}, count(*) FROM game WHERE {c} IS NOT NULL GROUP BY {c}"))?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            let v: i64 = r.get(0)?;
+            let i = if f == Facet::Rating { tier(v) } else { (v == 0) as usize };
+            out[i].1 += r.get::<_, u32>(1)?;
+        }
+        out.retain(|v| v.1 > 0);
+        return Ok(out);
+    }
+    let sql = match f {
+        Facet::Decade => "SELECT (year/10*10)||'s', count(*) FROM game WHERE year>0 GROUP BY 1 ORDER BY 1 DESC".into(),
+        _ => {
+            let c = f.column();
+            let by = if f == Facet::System { "1" } else { "2 DESC, 1" };
+            format!("SELECT {c}, count(*) FROM game WHERE {c} IS NOT NULL GROUP BY {c} ORDER BY {by} LIMIT 500")
+        }
+    };
+    let mut q = db.prepare_cached(&sql)?;
+    let out = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    Ok(out)
+}
+
+/// What a title sorts under: lowercase, without a leading article or punctuation.
+pub fn sort_key(title: &str) -> String {
+    let t = title.to_lowercase();
+    let t = ["the ", "a ", "an "].iter().find_map(|a| t.strip_prefix(a)).unwrap_or(&t);
+    let t: String = t.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}

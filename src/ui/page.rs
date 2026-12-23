@@ -1,0 +1,842 @@
+//! A game's own page and the power menu.
+use super::*;
+use crate::device::{self, Power};
+use crate::{look, tag};
+
+#[derive(Clone, PartialEq)]
+pub enum Over {
+    No,
+    Shot(usize),
+    /// The whole description, or one of the reviews, scrolled this far.
+    Read(Option<usize>, f32),
+    /// What's seldom done with a game.
+    More(usize),
+    /// Another game is running: quit it for this one, or go back to it.
+    Swap(usize),
+}
+
+#[derive(Clone)]
+pub struct Page {
+    pub g: Game,
+    saved: bool,
+    more: Detail,
+    /// Row and place in it.
+    at: (usize, usize),
+    pub over: Over,
+    running: bool,
+    /// Deleting the save, or quitting, was asked for once.
+    sure: bool,
+    /// How far down the page is, and how far along its reviews and pictures are.
+    y: f32,
+    x: [f32; 2],
+    follow: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum Spot {
+    Main,
+    Fav,
+    More,
+    /// Closes the game, which is running.
+    Quit,
+    Remove,
+    /// Takes it out of Continue; its save stays.
+    Forget,
+    Erase,
+    Text,
+    Review(usize),
+    Shot(usize),
+    Tag(Facet, String),
+}
+
+impl Page {
+    /// Keeps the focus on something that's still there.
+    fn clamp(&mut self) {
+        let rows = self.spots();
+        let row = self.at.0.min(rows.len() - 1);
+        self.at = (row, self.at.1.min(rows[row].len() - 1));
+    }
+
+    fn spots(&self) -> Vec<Vec<Spot>> {
+        let mut top = vec![Spot::Main, Spot::Fav];
+        if !self.extras().is_empty() {
+            top.push(Spot::More);
+        }
+        let text = self.more.summary.iter().map(|_| Spot::Text).collect();
+        let reviews = (0..self.more.reviews.len()).map(Spot::Review).collect();
+        let shots = (0..self.more.shots.len()).map(Spot::Shot).collect();
+        let tags = tags(&self.g).into_iter().map(|(f, v)| Spot::Tag(f, v)).collect();
+        [top, text, reviews, shots, tags].into_iter().filter(|r: &Vec<Spot>| !r.is_empty()).collect()
+    }
+
+    fn extras(&self) -> Vec<Spot> {
+        let gone = self.g.steam().is_some() || self.more.origin.is_some();
+        [
+            (self.running, Spot::Quit),
+            (self.g.played > 0 && !self.running, Spot::Forget),
+            (self.g.local && !self.running && gone, Spot::Remove),
+            (self.saved, Spot::Erase),
+        ]
+        .into_iter()
+        .filter_map(|(has, s)| has.then_some(s))
+        .collect()
+    }
+
+    fn spot(&self) -> Option<Spot> {
+        self.spots().get(self.at.0)?.get(self.at.1).cloned()
+    }
+}
+
+fn size(bytes: i64) -> String {
+    let mb = bytes as f64 / 1048576.0;
+    match mb {
+        _ if mb >= 1024.0 => format!("{:.1} GB", mb / 1024.0),
+        _ if mb >= 10.0 => format!("{mb:.0} MB"),
+        _ if mb >= 1.0 => format!("{mb:.1} MB"),
+        _ => format!("{} KB", (bytes / 1024).max(1)),
+    }
+}
+
+/// The part of a picture that fills `r` without stretching.
+pub(super) fn crop(size: Vec2, r: Rect) -> Rect {
+    let k = (r.width() / size.x).max(r.height() / size.y);
+    Rect::from_center_size(pos2(0.5, 0.5), vec2(r.width() / (size.x * k), r.height() / (size.y * k)))
+}
+
+const UPDATE: &str = "Restart Deck to update";
+
+const RESUME: &str = "Resume game";
+const QUIT: &str = "Quit game";
+
+fn power_menu(updated: bool, running: bool) -> Vec<&'static str> {
+    let mut v = if running { vec![RESUME, QUIT] } else { vec![] };
+    if updated {
+        v.push(UPDATE);
+    }
+    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Look for new games", "Close Deck"]);
+    if device::CAN_BOOT {
+        v.push("Start with this device");
+    }
+    v
+}
+
+impl App {
+    fn has_save(&self, id: u32) -> bool {
+        let at = self.save_path(id);
+        ["srm", "state"].iter().any(|e| at.with_extension(e).exists())
+    }
+
+    /// Reads a game again after it changed.
+    pub(super) fn refresh(&mut self, id: u32) {
+        self.rows.remove(&id);
+        let (saved, running) = (self.has_save(id), self.is_running(id));
+        let View::Game(page) = &mut self.view else { return };
+        if page.g.id != id {
+            return;
+        }
+        if let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) {
+            let on = page.spot();
+            page.more = db::detail(&self.db, &g).unwrap_or_default();
+            page.saved = saved;
+            if std::mem::replace(&mut page.running, running) != running && matches!(page.over, Over::More(_) | Over::Swap(_)) {
+                page.over = Over::No;
+            }
+            page.sure = false;
+            page.g = g;
+            // What was just found can push rows down; the selection goes with its own.
+            let rows = page.spots();
+            let place = |r: usize, on: &Spot| Some((r, rows[r].iter().position(|s| s == on)?));
+            if let Some(at) = on.and_then(|on| (0..rows.len()).find_map(|r| place(r, &on))) {
+                page.at = at;
+            }
+            page.clamp();
+        }
+    }
+
+    pub(super) fn open(&mut self, g: Game) {
+        self.on = Some(g.id);
+        let more = db::detail(&self.db, &g).unwrap_or_default();
+        if look::due(more.looked) {
+            let _ = self.find.send(g.id);
+        }
+        self.view = View::Game(Box::new(Page { saved: self.has_save(g.id), running: self.is_running(g.id), g, more, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
+    }
+
+    /// Plays a game that's here, and downloads one that isn't.
+    fn main(&mut self, g: Game, ctx: &Context) {
+        if let Some(app) = g.steam() {
+            if self.closing() {
+                return;
+            }
+            if self.is_running(g.id) {
+                return self.back_to();
+            }
+            if g.local && self.running.is_some() {
+                if let View::Game(page) = &mut self.view {
+                    page.over = Over::Swap(0);
+                }
+                return;
+            }
+            if g.local {
+                return self.start(&g);
+            }
+            match device::open(&format!("steam://install/{app}")) {
+                Ok(()) => self.say("Steam is opening to install it"),
+                Err(_) => self.say("Steam couldn't be opened"),
+            }
+        } else if g.local {
+            self.launch(g, ctx);
+        } else if self.getting.contains_key(&g.id) {
+            self.stop.lock().unwrap().insert(g.id);
+        } else {
+            self.stop.lock().unwrap().remove(&g.id);
+            self.getting.insert(g.id, 0.0);
+            let _ = self.get.send(g.id);
+        }
+    }
+
+    fn take_off(&mut self, g: &Game) {
+        if let Some(app) = g.steam() {
+            if device::open(&format!("steam://uninstall/{app}")).is_err() {
+                self.say("Steam couldn't be opened");
+            }
+            return;
+        }
+        match tag::remove(&self.db, g.id) {
+            Ok(()) => self.say("Removed. Your save is kept."),
+            Err(e) => self.say(e.to_string()),
+        }
+        self.refresh(g.id);
+        self.facets.remove(&Facet::Place);
+        self.relist();
+    }
+
+    pub(super) fn act_game(&mut self, a: Act, mut page: Box<Page>, ctx: &Context) {
+        let (shots, reviews) = (page.more.shots.len(), page.more.reviews.len());
+        page.follow = true;
+        if let Over::More(at) = page.over {
+            let all = page.extras();
+            match a {
+                Act::Up => page.over = Over::More(at.saturating_sub(1)),
+                Act::Down => page.over = Over::More((at + 1).min(all.len().saturating_sub(1))),
+                Act::Ok => return self.press(all[at].clone(), page, ctx),
+                Act::Back => page.over = Over::No,
+                _ => {}
+            }
+            if a != Act::Ok {
+                page.sure = false;
+            }
+            self.view = View::Game(page);
+            return;
+        }
+        if let Over::Swap(at) = page.over {
+            page.over = match a {
+                Act::Up => Over::Swap(0),
+                Act::Down => Over::Swap(1),
+                Act::Ok | Act::Back => Over::No,
+                _ => Over::Swap(at),
+            };
+            let g = page.g.clone();
+            self.view = View::Game(page);
+            if a == Act::Ok {
+                self.swap(at, g);
+            }
+            return;
+        }
+        if page.over != Over::No {
+            match (&mut page.over, a) {
+                (_, Act::Back | Act::Ok) => page.over = Over::No,
+                (Over::Shot(i), Act::Left) => *i = (*i + shots - 1) % shots,
+                (Over::Shot(i), Act::Right) => *i = (*i + 1) % shots,
+                (Over::Read(Some(i), y), Act::Left) => (*i, *y) = ((*i + reviews - 1) % reviews, 0.0),
+                (Over::Read(Some(i), y), Act::Right) => (*i, *y) = ((*i + 1) % reviews, 0.0),
+                (Over::Read(_, y), Act::Up) => *y -= 90.0,
+                (Over::Read(_, y), Act::Down) => *y += 90.0,
+                _ => {}
+            }
+            if let Over::Shot(i) | Over::Read(Some(i), _) = page.over {
+                page.at.1 = i;
+            }
+            self.view = View::Game(page);
+            return;
+        }
+        let rows = page.spots();
+        let (row, col) = page.at;
+        match a {
+            Act::Left => page.at.1 = col.saturating_sub(1),
+            Act::Right => page.at.1 = (col + 1).min(rows[row].len() - 1),
+            Act::Up if row > 0 => page.at = (row - 1, 0),
+            Act::Down if row + 1 < rows.len() => page.at = (row + 1, 0),
+            Act::Ok => return self.press(rows[row][col].clone(), page, ctx),
+            Act::Favorite => return self.press(Spot::Fav, page, ctx),
+            Act::Back => return self.view = View::Grid,
+            _ => {}
+        }
+        self.view = View::Game(page);
+    }
+
+    fn swap(&mut self, at: usize, g: Game) {
+        if at == 0 {
+            self.quit(Some(g));
+        } else {
+            self.back_to();
+        }
+    }
+
+    fn press(&mut self, spot: Spot, mut page: Box<Page>, ctx: &Context) {
+        let g = page.g.clone();
+        if matches!(spot, Spot::Remove | Spot::Forget) || matches!(spot, Spot::Erase | Spot::Quit) && page.sure {
+            page.over = Over::No;
+            self.view = View::Game(page.clone());
+        }
+        match spot {
+            Spot::More => {
+                page.over = Over::More(0);
+                self.view = View::Game(page);
+            }
+            Spot::Main => self.main(g, ctx),
+            Spot::Fav => {
+                self.favorite(&g);
+                self.refresh(g.id);
+            }
+            Spot::Remove => self.take_off(&g),
+            Spot::Forget => {
+                let _ = self.db.execute("UPDATE game SET played=0 WHERE id=?", [g.id]);
+                self.say("Removed from Continue. Your save is kept.");
+                self.refresh(g.id);
+                self.relist();
+            }
+            Spot::Quit if page.sure => self.quit(None),
+            Spot::Erase | Spot::Quit if !page.sure => {
+                page.sure = true;
+                self.view = View::Game(page);
+            }
+            Spot::Quit | Spot::Erase => {
+                match play::erase(&self.save_path(g.id)) {
+                    Ok(()) => {
+                        self.say("Save deleted");
+                        let _ = self.db.execute("UPDATE game SET played=0 WHERE id=?", [g.id]);
+                    }
+                    Err(e) => self.say(format!("Couldn't delete the save: {e}")),
+                }
+                self.refresh(g.id);
+                self.relist();
+            }
+            Spot::Tag(f, v) => self.tagged((f, v)),
+            Spot::Text => {
+                page.over = Over::Read(None, 0.0);
+                self.view = View::Game(page);
+            }
+            Spot::Review(i) => {
+                page.over = Over::Read(Some(i), 0.0);
+                self.view = View::Game(page);
+            }
+            Spot::Shot(i) => {
+                page.over = Over::Shot(i);
+                self.view = View::Game(page);
+            }
+        }
+    }
+
+    pub(super) fn game(&mut self, ui: &mut Ui, full: Rect, ctx: &Context) {
+        const COVER: Vec2 = vec2(250.0, 330.0);
+        const CARD: Vec2 = vec2(392.0, 172.0);
+        const SHOT: Vec2 = vec2(272.0, 153.0);
+        let View::Game(page) = &mut self.view else { return };
+        if page.over == Over::No && page.more.shots.iter().any(|s| self.art.missing(s)) {
+            page.more.shots.retain(|s| !self.art.missing(s));
+            page.clamp();
+        }
+        let mut page = page.clone();
+        let g = page.g.clone();
+        let rows = page.spots();
+        let on = page.spot().filter(|_| page.over == Over::No);
+        let mut hit = None;
+        let view = Rect::from_min_max(full.min, full.max - vec2(0.0, FOOT));
+        let p = ui.painter().with_clip_rect(view);
+        let touch = ui.interact(view, Id::new("page"), Sense::click_and_drag());
+        if page.over == Over::No {
+            let by = ui.input(|i| i.smooth_scroll_delta.y) + if touch.dragged() { touch.drag_delta().y } else { 0.0 };
+            if by != 0.0 {
+                (page.follow, page.y) = (false, (page.y - by).max(0.0));
+            }
+        }
+        p.rect_filled(full, 0.0, BG);
+        let top = view.top() - page.y;
+        // A picture from the game, faded into the page.
+        if let Some(t) = page.more.shots.first().and_then(|s| self.art.get(s, true)) {
+            let r = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), 430.0));
+            let shape = epaint::RectShape::filled(r, 0.0, Color32::from_gray(48));
+            p.add(shape.with_texture(t.id(), crop(t.size_vec2(), r)));
+            let mut fade = Mesh::default();
+            for (y, c) in [(r.top(), Color32::TRANSPARENT), (r.bottom() + 1.0, BG)] {
+                fade.colored_vertex(pos2(r.left(), y), c);
+                fade.colored_vertex(pos2(r.right(), y), c);
+            }
+            fade.add_triangle(0, 1, 2);
+            fade.add_triangle(1, 2, 3);
+            p.add(fade);
+        }
+        let cover = Rect::from_min_size(pos2(full.left() + GUTTER, top + 40.0), COVER);
+        let small = g.art.as_deref().and_then(|a| self.art.get(a, false));
+        let art = if let Some(t) = g.art.as_deref().and_then(|a| self.art.get(a, true)).or(small) {
+            let r = fit(cover, t.size_vec2());
+            let r = r.translate(cover.min - r.min);
+            image(&p, &t, r, 10.0);
+            r
+        } else {
+            let r = Rect::from_min_size(cover.min, Vec2::splat(COVER.x));
+            p.rect(r, 10.0, SURFACE_2, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
+            wrapped(&p, r.min + vec2(24.0, 24.0), &g.title, bold(22.0), TEXT_3, r.width() - 48.0, 5);
+            r
+        };
+        let left = art.right() + 36.0;
+        let w = (full.right() - GUTTER - left).min(820.0);
+        let mut y = wrapped(&p, pos2(left, cover.top() + 4.0), &g.title, bold(36.0), TEXT, w, 2).bottom() + 12.0;
+
+        let mut x = left;
+        if let Some(s) = g.score {
+            x = chip(&p, pos2(x, y - 2.0), s, 15.0).right() + 10.0;
+            let said = page.more.verdict.as_ref().map(|v| v.0.as_str()).filter(|v| *v != "Few reviews");
+            x = line(&p, pos2(x, y + 1.0), said.unwrap_or(db::TIERS[db::tier(s)].0), bold(14.0), TEXT, w).right() + 14.0;
+        }
+        let players = g.players.as_ref().map(|n| match n.as_str() {
+            "1" => "1 player".to_string(),
+            _ => format!("1–{n} players"),
+        });
+        let year = g.year.filter(|y| *y > 0).map(|y| y.to_string());
+        let facts = [Some(system(&g.system).to_string()), g.edition.clone(), year, players, page.more.pad.clone()];
+        let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        y = line(&p, pos2(x, y + 1.0), &facts, plain(14.0), TEXT_2, left + w - x).bottom() + 24.0;
+
+        let get = self.getting.get(&g.id);
+        let main = match (get, g.steam(), g.local) {
+            (Some(f), ..) if *f > 0.0 => format!("Downloading {:.0}%", f * 100.0),
+            (Some(_), ..) => "Waiting to download".into(),
+            _ if page.running && self.closing() => "Closing…".into(),
+            _ if page.running => "Resume".into(),
+            (_, Some(_), false) => "Install".into(),
+            (_, None, false) => format!("Download · {}", size(page.more.size)),
+            (_, None, true) if g.played > 0 => "Continue".into(),
+            _ => "Play".into(),
+        };
+        let mut x = left;
+        for (i, s) in rows[0].iter().enumerate() {
+            let (name, text, fill) = match s {
+                Spot::Main => (main.as_str(), BG, ACCENT),
+                Spot::Fav if g.fav => ("In favorites", STAR, SURFACE_3),
+                Spot::Fav => ("Favorite", TEXT, SURFACE_3),
+                _ => ("More", TEXT, SURFACE_3),
+            };
+            let t = p.layout_no_wrap(name.to_string(), bold(15.0), text);
+            let wide = (t.size().x + 44.0).max(if *s == Spot::Main { 170.0 } else { 100.0 });
+            let r = Rect::from_min_size(pos2(x, y), vec2(wide, 46.0));
+            p.rect_filled(r, 10.0, fill);
+            if let (Spot::Main, Some(f)) = (s, get) {
+                let bar = Rect::from_min_size(r.left_bottom() + vec2(12.0, -8.0), vec2((r.width() - 24.0) * f, 3.0));
+                p.rect_filled(bar, 1.5, BG);
+            }
+            p.galley(r.center() - t.size() / 2.0, t, text);
+            if on.as_ref() == Some(s) {
+                ring(&p, r, 10.0);
+            }
+            if ui.interact(r, Id::new(("do", i)), Sense::click()).clicked() {
+                hit = Some(s.clone());
+            }
+            x = r.right() + 12.0;
+        }
+        y += 46.0 + 24.0;
+        if let Some(s) = &page.more.summary {
+            let short = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let lines = ((cover.bottom() - y) / 20.0).clamp(3.0, 5.0) as usize;
+            let r = wrapped(&p, pos2(left, y), &short, plain(15.0), TEXT_2, w, lines);
+            let r = Rect::from_min_size(r.min, vec2(w, r.height()));
+            if on == Some(Spot::Text) {
+                ring(&p, r.expand(6.0), 8.0);
+            }
+            if ui.interact(r, Id::new("text"), Sense::click()).clicked() {
+                hit = Some(Spot::Text);
+            }
+            y = r.bottom();
+        }
+        y = y.max(art.bottom()) + 30.0;
+
+        // Where the selected row is, down the page.
+        let mut focus = (0.0, 0.0);
+        let edge = full.left() + GUTTER;
+        let across = full.width() - GUTTER * 2.0;
+        let titled = |y: f32, name: &str, note: &str| {
+            let r = line(&p, pos2(edge, y), name, bold(17.0), TEXT, 300.0);
+            line(&p, pos2(r.right() + 12.0, y + 3.0), note, plain(14.0), TEXT_3, across - r.width() - 12.0);
+            y + 34.0
+        };
+        let count = page.more.reviews.len();
+        if count > 0 {
+            let from = y;
+            let note = match &page.more.verdict {
+                Some((_, n)) => format!("{} on Steam", commas(*n as usize)),
+                None => page.more.rates.clone().unwrap_or_else(|| "From Backloggd".into()),
+            };
+            y = titled(y, "Reviews", &note);
+            let at = if let Some(Spot::Review(i)) = on { Some(i) } else { None };
+            let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), CARD.y));
+            for (i, r) in self.strip(ui, strip, count, CARD.x, at.filter(|_| page.follow), &mut page.x[0]) {
+                self.review(&p, r, &page.more.reviews[i]);
+                if at == Some(i) {
+                    ring(&p, r, 12.0);
+                }
+                if ui.interact(r, Id::new(("review", i)), Sense::click()).clicked() {
+                    hit = Some(Spot::Review(i));
+                }
+            }
+            y = strip.bottom();
+            if at.is_some() {
+                focus = (from, y);
+            }
+            y += 30.0;
+        } else {
+            let note = if page.more.looked > 0 { "No written reviews found" } else { "None yet. They're found while Deck is online." };
+            y = titled(y, "Reviews", note) + 10.0;
+        }
+        let count = page.more.shots.len();
+        if count > 0 {
+            let from = y;
+            y = titled(y, "Screenshots", "");
+            let at = if let Some(Spot::Shot(i)) = on { Some(i) } else { None };
+            let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), SHOT.y));
+            for (i, r) in self.strip(ui, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
+                p.rect_filled(r, 8.0, SURFACE_2);
+                if let Some(t) = self.art.get(&page.more.shots[i], false) {
+                    let shape = epaint::RectShape::filled(r, 8.0, Color32::WHITE);
+                    p.add(shape.with_texture(t.id(), crop(t.size_vec2(), r)));
+                }
+                if at == Some(i) {
+                    ring(&p, r, 8.0);
+                }
+                if ui.interact(r, Id::new(("shot", i)), Sense::click()).clicked() {
+                    hit = Some(Spot::Shot(i));
+                }
+            }
+            y = strip.bottom();
+            if at.is_some() {
+                focus = (from, y);
+            }
+            y += 30.0;
+        }
+        let from = y;
+        y = titled(y, "More like this", "");
+        let mut x = edge;
+        for (i, (f, v)) in tags(&g).into_iter().enumerate() {
+            let name = if f == Facet::System { system(&v).to_string() } else { v.clone() };
+            let t = p.layout_no_wrap(name, plain(14.0), TEXT);
+            let size = t.size() + vec2(28.0, 16.0);
+            if x + size.x > edge + across && x > edge {
+                (x, y) = (edge, y + 44.0);
+            }
+            let r = Rect::from_min_size(pos2(x, y), size);
+            p.rect_filled(r, r.height() / 2.0, SURFACE_3);
+            p.galley(r.center() - t.size() / 2.0, t, TEXT);
+            let s = Spot::Tag(f, v);
+            if on.as_ref() == Some(&s) {
+                ring(&p, r, r.height() / 2.0);
+            }
+            if ui.interact(r, Id::new(("tagged", i)), Sense::click()).clicked() {
+                hit = Some(s);
+            }
+            x = r.right() + 10.0;
+        }
+        y += 34.0;
+        if matches!(on, Some(Spot::Tag(..))) {
+            focus = (from, y);
+        }
+
+        let end = (y + 28.0 - top - view.height()).max(0.0);
+        if page.follow && page.over == Over::No {
+            let (from, to) = (focus.0 - top - 24.0, focus.1 - top + 28.0);
+            let to = if focus.1 == 0.0 { 0.0 } else { page.y.max(to - view.height()).min(from.max(0.0)) };
+            home::glide(&mut page.y, to.clamp(0.0, end), ui);
+        }
+        page.y = page.y.clamp(0.0, end);
+        if let View::Game(p) = &mut self.view {
+            (p.y, p.x, p.follow) = (page.y, page.x, page.follow);
+        }
+        if page.over != Over::No {
+            hit = None;
+            self.over(ui, full, &page, ctx);
+        }
+        if let Some(s) = hit {
+            self.press(s, page, ctx);
+        }
+    }
+
+    /// The places of a row's cards that are in sight, keeping card `at` there.
+    fn strip(&self, ui: &Ui, r: Rect, count: usize, w: f32, at: Option<usize>, x: &mut f32) -> Vec<(usize, Rect)> {
+        const GAP: f32 = 16.0;
+        let width = r.width() - GUTTER * 2.0;
+        let end = (count as f32 * (w + GAP) - GAP - width).max(0.0);
+        if ui.rect_contains_pointer(r) {
+            *x -= ui.input(|i| i.smooth_scroll_delta.x);
+        }
+        if let Some(i) = at {
+            let from = i as f32 * (w + GAP);
+            home::glide(x, x.max(from + w - width).min(from).clamp(0.0, end), ui);
+        }
+        *x = x.clamp(0.0, end);
+        let place = |i: usize| Rect::from_min_size(pos2(r.left() + GUTTER + i as f32 * (w + GAP) - *x, r.top()), vec2(w, r.height()));
+        (0..count).map(|i| (i, place(i))).filter(|(_, c)| c.right() > r.left() && c.left() < r.right()).collect()
+    }
+
+    /// Whether a review is for or against; returns its right edge.
+    fn mark(&self, p: &Painter, at: Pos2, r: &Review) -> f32 {
+        if let Some(n) = r.stars {
+            for i in 0..5 {
+                let c = at + vec2(8.0 + i as f32 * 18.0, 9.0);
+                star(p, c, 8.0, 1.0, SURFACE_3);
+                star(p, c, 8.0, ((n - i * 2) as f32 / 2.0).clamp(0.0, 1.0), STAR);
+            }
+            return at.x + 90.0;
+        }
+        let Some(good) = r.good else { return at.x };
+        let (name, color) = if good { ("Recommended", TIER[0]) } else { ("Not recommended", TIER[3]) };
+        let c = at + vec2(9.0, 9.0);
+        p.circle_filled(c, 9.0, color);
+        let pen = Stroke::new(1.8, Color32::WHITE);
+        if good {
+            p.line(vec![c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0), c + vec2(4.0, -3.0)], pen);
+        } else {
+            p.line_segment([c - vec2(3.0, 3.0), c + vec2(3.0, 3.0)], pen);
+            p.line_segment([c + vec2(-3.0, 3.0), c + vec2(3.0, -3.0)], pen);
+        }
+        line(p, at + vec2(26.0, 0.0), name, bold(14.0), TEXT, 200.0).right()
+    }
+
+    fn review(&self, p: &Painter, r: Rect, said: &Review) {
+        p.rect_filled(r, 12.0, SURFACE_2);
+        let inner = r.shrink(18.0);
+        self.mark(p, inner.min, said);
+        if let Some(y) = said.year {
+            p.text(inner.right_top() + vec2(0.0, 9.0), Align2::RIGHT_CENTER, y.to_string(), plain(12.0), TEXT_3);
+        }
+        let text = said.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        wrapped(p, inner.min + vec2(0.0, 30.0), &text, plain(14.0), TEXT_2, inner.width(), 4);
+        line(p, inner.left_bottom() - vec2(0.0, 13.0), &by(said), plain(12.0), TEXT_3, inner.width());
+    }
+
+    /// What's open over the page.
+    fn over(&mut self, ui: &mut Ui, full: Rect, page: &Page, ctx: &Context) {
+        if let Over::More(at) = page.over {
+            let all = page.extras();
+            let names: Vec<&str> = all
+                .iter()
+                .map(|s| match s {
+                    Spot::Quit if page.sure => "Quit without saving?",
+                    Spot::Quit => "Quit game",
+                    Spot::Forget => "Remove from Continue",
+                    Spot::Erase if page.sure => "Delete it for good?",
+                    Spot::Erase => "Delete save",
+                    _ => "Remove from device",
+                })
+                .collect();
+            match menu(ui, full, &names, at) {
+                Picked::One(i) => self.press(all[i].clone(), Box::new(page.clone()), ctx),
+                Picked::Close => {
+                    if let View::Game(p) = &mut self.view {
+                        p.over = Over::No;
+                    }
+                }
+                Picked::No => {}
+            }
+            return;
+        }
+        if let (Over::Swap(at), Some(r)) = (&page.over, &self.running) {
+            let quit = if r.title.chars().count() > 22 { "Quit the running game first".into() } else { format!("Quit {} first", r.title) };
+            let picked = menu(ui, full, &[&quit, "Go back to it"], *at);
+            if !matches!(picked, Picked::No) {
+                if let View::Game(p) = &mut self.view {
+                    p.over = Over::No;
+                }
+            }
+            if let Picked::One(i) = picked {
+                self.swap(i, page.g.clone());
+            }
+            return;
+        }
+        let p = ui.painter().clone();
+        let mut over = page.over.clone();
+        let tap = ui.interact(full, Id::new("over"), Sense::click_and_drag());
+        p.rect_filled(full, 0.0, if matches!(over, Over::Shot(_)) { Color32::from_black_alpha(245) } else { BG });
+        match &mut over {
+            Over::Shot(i) => {
+                let small = self.art.get(&page.more.shots[*i], false);
+                if let Some(t) = self.art.get(&page.more.shots[*i], true).or(small) {
+                    let area = Rect::from_min_max(full.min + vec2(20.0, 20.0), full.max - vec2(20.0, FOOT + 14.0));
+                    image(&p, &t, fit(area, t.size_vec2()), 6.0);
+                }
+            }
+            Over::Read(which, y) => {
+                let size = vec2((full.width() - 160.0).min(760.0), full.height() - FOOT - 150.0);
+                let area = Rect::from_min_size(pos2(full.center().x - size.x / 2.0, full.top() + 110.0), size);
+                let head = area.min - vec2(0.0, 64.0);
+                let text = match which.and_then(|i| page.more.reviews.get(i)) {
+                    Some(r) => {
+                        self.mark(&p, head, r);
+                        line(&p, head + vec2(0.0, 28.0), &by(r), plain(14.0), TEXT_3, size.x);
+                        r.text.clone()
+                    }
+                    None => {
+                        line(&p, head + vec2(0.0, 8.0), &page.g.title, bold(24.0), TEXT, size.x);
+                        page.more.summary.clone().unwrap_or_default()
+                    }
+                };
+                let g = p.layout(text, plain(17.0), TEXT, size.x);
+                *y -= ui.input(|i| i.smooth_scroll_delta.y) + if tap.dragged() { tap.drag_delta().y } else { 0.0 };
+                *y = y.clamp(0.0, (g.size().y - size.y).max(0.0));
+                p.with_clip_rect(area).galley(area.min - vec2(0.0, *y), g, TEXT);
+            }
+            _ => {}
+        }
+        if tap.clicked() {
+            over = Over::No;
+        }
+        if let View::Game(p) = &mut self.view {
+            p.over = over;
+        }
+    }
+
+    pub(super) fn act_power(&mut self, a: Act, at: usize, ctx: &Context) {
+        match a {
+            Act::Up => self.view = View::Power(at.saturating_sub(1)),
+            Act::Down => self.view = View::Power((at + 1).min(self.powers().len() - 1)),
+            Act::Ok => self.do_power(at, ctx),
+            Act::Back | Act::Power => self.view = View::Grid,
+            _ => {}
+        }
+    }
+
+    fn powers(&self) -> Vec<&'static str> {
+        power_menu(self.updated.is_some(), self.running.is_some())
+    }
+
+    fn do_power(&mut self, i: usize, ctx: &Context) {
+        self.view = View::Grid;
+        let done = match self.powers()[i] {
+            RESUME => {
+                self.back_to();
+                Ok(())
+            }
+            QUIT => {
+                let id = self.running.as_ref().map(|r| r.id);
+                if let Some(g) = id.and_then(|id| db::games(&self.db, &[id]).ok()?.pop()) {
+                    self.open(g);
+                    if let View::Game(page) = &mut self.view {
+                        page.over = Over::More(0);
+                    }
+                }
+                Ok(())
+            }
+            UPDATE => {
+                self.restart(ctx);
+                Ok(())
+            }
+            "Sleep" => device::power(Power::Sleep),
+            "Restart" => device::power(Power::Restart),
+            "Shut down" => device::power(Power::Off),
+            "Desktop" => {
+                device::desktop();
+                if cfg!(target_os = "macos") {
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+                }
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                Ok(())
+            }
+            "Look for new games" => {
+                let _ = self.check.send(Check::Files);
+                self.say("Looking for new games");
+                Ok(())
+            }
+            "Close Deck" => {
+                device::desktop();
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                Ok(())
+            }
+            _ => {
+                let on = !device::boots();
+                self.say(if on { "Deck will open when you sign in" } else { "Deck won't open by itself" });
+                device::boot(if on { "on" } else { "off" })
+            }
+        };
+        if let Err(e) = done {
+            self.say(e.to_string());
+        }
+    }
+
+    pub(super) fn power(&mut self, ui: &mut Ui, full: Rect, at: usize, ctx: &Context) {
+        let items = self.powers();
+        let picked = menu(ui, full, &items, at);
+        match picked {
+            Picked::One(i) => self.do_power(i, ctx),
+            Picked::Close => self.view = View::Grid,
+            Picked::No => {}
+        }
+    }
+}
+
+enum Picked {
+    No,
+    One(usize),
+    Close,
+}
+
+/// A short list of things to do, in the middle of the screen.
+fn menu(ui: &mut Ui, full: Rect, items: &[&str], at: usize) -> Picked {
+    let p = ui.painter().clone();
+    let shade = ui.interact(full, Id::new("shade"), Sense::click());
+    p.rect_filled(full, 0.0, Color32::from_black_alpha(170));
+    let panel = Rect::from_center_size(full.center(), vec2(360.0, items.len() as f32 * 56.0 + 36.0));
+    p.rect(panel, 16.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
+    let mut hit = Picked::No;
+    for (i, name) in items.iter().enumerate() {
+        let r = Rect::from_min_size(panel.min + vec2(22.0, 22.0 + i as f32 * 56.0), vec2(316.0, 48.0));
+        p.rect_filled(r, 10.0, if i == at { ACCENT } else { SURFACE_3 });
+        centered(&p, r, name, bold(15.0), if i == at { BG } else { TEXT });
+        if ui.interact(r, Id::new(("item", i)), Sense::click()).clicked() {
+            hit = Picked::One(i);
+        }
+    }
+    if shade.clicked() && shade.interact_pointer_pos().is_some_and(|c| !panel.contains(c)) {
+        return Picked::Close;
+    }
+    hit
+}
+
+/// Who wrote a review, and what they and others make of it.
+fn by(r: &Review) -> String {
+    let hours = r.hours.map(|h| match h {
+        0 => "under an hour played".to_string(),
+        1 => "1 hour played".into(),
+        _ => format!("{} hours played", commas(h as usize)),
+    });
+    let likes = (r.likes > 0).then(|| match r.good {
+        Some(_) => format!("{} found it helpful", commas(r.likes as usize)),
+        None if r.likes == 1 => "1 like".into(),
+        None => format!("{} likes", commas(r.likes as usize)),
+    });
+    [Some(r.who.clone()), hours, likes].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+/// A star filled from the left as far as `part`.
+fn star(p: &Painter, c: Pos2, size: f32, part: f32, color: Color32) {
+    if part <= 0.0 {
+        return;
+    }
+    let r = Rect::from_min_max(c - Vec2::splat(size), pos2(c.x - size + size * 2.0 * part, c.y + size));
+    let mut m = Mesh::default();
+    m.colored_vertex(c, color);
+    for i in 0..10u32 {
+        let (s, k) = (std::f32::consts::PI / 5.0 * i as f32).sin_cos();
+        let far = if i % 2 == 0 { size } else { size * 0.45 };
+        m.colored_vertex(c + vec2(s, -k) * far, color);
+        m.add_triangle(0, i + 1, (i + 1) % 10 + 1);
+    }
+    p.with_clip_rect(r.intersect(p.clip_rect())).add(m);
+}

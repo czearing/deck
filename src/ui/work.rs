@@ -1,0 +1,167 @@
+//! What happens off the drawing thread. Each of these sleeps until it's asked for something.
+use super::*;
+use crate::{look, steam, tag, update};
+
+/// Answers lists and tag counts.
+pub fn lists(data: PathBuf, asks: Receiver<Ask>, tell: Sender<Told>, ctx: Context) {
+    std::thread::spawn(move || {
+        let Ok(db) = db::open(&data) else { return };
+        let mut cat = Catalog::default();
+        let mut version = -1i64;
+        while let Ok(first) = asks.recv() {
+            // Only the newest list matters when typing outruns it.
+            let mut todo = vec![first];
+            todo.extend(asks.try_iter());
+            let newest = todo.iter().rposition(|a| matches!(a, Ask::List(..) | Ask::Home(_)));
+            for (i, a) in todo.into_iter().enumerate() {
+                let told = match a {
+                    Ask::List(..) | Ask::Home(_) if Some(i) != newest => continue,
+                    Ask::List(n, q) => {
+                        let now = db.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(0);
+                        if now != version {
+                            cat.forget();
+                            version = now;
+                        }
+                        Told::List(n, cat.list(&db, &q).unwrap_or_default())
+                    }
+                    Ask::Home(day) => Told::Home(db::home(&db, day).unwrap_or_default()),
+                    Ask::Facet(f) => Told::Facet(f, db::facet(&db, f).unwrap_or_default()),
+                };
+                if tell.send(told).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+/// Looks for new games at launch and when asked, then tags what's waiting. Steam is looked at again on return to Deck.
+pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Context) {
+    std::thread::spawn(move || {
+        let say = |t| {
+            let _ = tell.send(t);
+            ctx.request_repaint();
+        };
+        let mut steam_was = Vec::new();
+        let mut run = |c: Check| -> anyhow::Result<()> {
+            let mut db = db::open(&data)?;
+            let now = steam::stamp();
+            if now != steam_was {
+                if steam::sync(&mut db)? > 0 {
+                    say(Told::Changed);
+                }
+                steam_was = now;
+            }
+            if matches!(c, Check::Steam) {
+                return Ok(());
+            }
+            if tag::scan(&mut db, &tag::roots(&data), &tag::sources(&data))? > 0 {
+                say(Told::Changed);
+            }
+            let mut told = Instant::now();
+            let mut left: u32 = db.query_row("SELECT count(*) FROM game WHERE state=0", [], |r| r.get(0))?;
+            while left > 0 {
+                say(Told::Tagging(left));
+                let done = tag::tag(&mut db, 128, None)? as u32;
+                left = if done == 0 { 0 } else { left.saturating_sub(done) };
+                if left == 0 || told.elapsed() > Duration::from_secs(5) {
+                    say(Told::Changed);
+                    told = Instant::now();
+                }
+            }
+            Ok(())
+        };
+        let mut next = Some(Check::Files);
+        while let Some(c) = next {
+            if let Err(e) = run(c) {
+                eprintln!("scan: {e:#}");
+            }
+            say(Told::Tagging(0));
+            next = checks.recv().ok();
+        }
+    });
+}
+
+/// Downloads games one after another.
+pub fn downloads(data: PathBuf, gets: Receiver<u32>, stop: Stop, tell: Sender<Told>, ctx: Context) {
+    std::thread::spawn(move || {
+        while let Ok(id) = gets.recv() {
+            let mut told: Option<Instant> = None;
+            let how = db::open(&data).and_then(|mut db| {
+                let root = tag::roots(&data).remove(0);
+                tag::download(&mut db, id, &root, |f| {
+                    if told.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+                        told = Some(Instant::now());
+                        let _ = tell.send(Told::Getting(id, f));
+                        ctx.request_repaint();
+                    }
+                    !stop.lock().unwrap().contains(&id)
+                })
+            });
+            stop.lock().unwrap().remove(&id);
+            let _ = tell.send(Told::Got(id, how.map_err(|e| e.to_string())));
+            ctx.request_repaint();
+        }
+    });
+}
+
+/// Looks opened games up online, newest first. Ones passed over wait until they're opened again.
+pub fn finder(data: PathBuf, finds: Receiver<u32>, tell: Sender<Told>, ctx: Context) {
+    std::thread::spawn(move || {
+        let Ok(db) = db::open(&data) else { return };
+        while let Ok(id) = finds.recv() {
+            let id = finds.try_iter().last().unwrap_or(id);
+            match look::up(&db, id) {
+                Ok(true) => {
+                    let _ = tell.send(Told::Looked(id));
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(e) => eprintln!("look up: {e:#}"),
+            }
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    });
+}
+
+/// Looks the rest of the library up while `calm` is set.
+pub fn filler(data: PathBuf, calm: Calm, tell: Sender<Told>) {
+    std::thread::spawn(move || {
+        let Ok(db) = db::open(&data) else { return };
+        let ready = || drop(calm.1.wait_while(calm.0.lock().unwrap(), |on| !*on));
+        loop {
+            // Heard at the next frame, so it never wakes the screen.
+            let got = |id, _| drop(tell.send(Told::Looked(id)));
+            if let Err(e) = look::fill(&db, ready, got) {
+                eprintln!("look up: {e:#}");
+            }
+            std::thread::sleep(Duration::from_secs(600));
+            ready();
+        }
+    });
+}
+
+/// Puts newer builds in place when nudged.
+pub fn updates(data: PathBuf, nudges: Receiver<()>, tell: Sender<Told>, ctx: Context) {
+    let Some(mut have) = update::build() else { return };
+    std::thread::spawn({
+        let data = data.clone();
+        move || {
+            std::thread::sleep(Duration::from_secs(8));
+            update::settle(&data);
+        }
+    });
+    std::thread::spawn(move || {
+        while nudges.recv().is_ok() {
+            nudges.try_iter().for_each(drop);
+            if let Some(n) = update::patiently(&data, have) {
+                have = n;
+                if tell.send(Told::Updated(n)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        }
+    });
+}

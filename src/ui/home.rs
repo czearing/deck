@@ -1,0 +1,238 @@
+//! The home screen: rows of picks under the selected game's picture and description.
+use super::*;
+
+const TOP: f32 = 78.0;
+const HERO: f32 = 188.0;
+const TILE: f32 = 172.0;
+const ROW: f32 = TILE + 62.0;
+
+#[derive(Default)]
+pub struct Home {
+    rows: Vec<Row>,
+    pub at: usize,
+    y: f32,
+    follow: bool,
+    heard: bool,
+    /// The selected game's details, and when it was selected.
+    pub more: Option<(u32, Detail, Instant)>,
+    /// The last game looked up online, so each is asked for once.
+    sought: Option<u32>,
+}
+
+struct Row {
+    rail: Rail,
+    at: usize,
+    x: f32,
+}
+
+pub fn glide(from: &mut f32, to: f32, ui: &Ui) {
+    let d = to - *from;
+    if d.abs() < 0.5 {
+        *from = to;
+    } else {
+        *from += d * (1.0 - (-ui.input(|i| i.stable_dt).min(0.05) * 18.0).exp());
+        ui.ctx().request_repaint();
+    }
+}
+
+impl Home {
+    /// Takes new rows, leaving the selection where it was.
+    pub fn hear(&mut self, rails: Vec<Rail>) {
+        let was = std::mem::take(&mut self.rows);
+        let title = was.get(self.at).filter(|_| self.at > 0).map(|r| r.rail.title.clone());
+        self.rows = rails
+            .into_iter()
+            .map(|rail| {
+                let old = was.iter().find(|r| r.rail.title == rail.title);
+                Row { at: old.map_or(0, |r| r.at.min(rail.ids.len())), x: old.map_or(0.0, |r| r.x), rail }
+            })
+            .collect();
+        self.at = title.and_then(|t| self.rows.iter().position(|r| r.rail.title == t)).unwrap_or(0);
+        (self.heard, self.follow) = (true, true);
+    }
+}
+
+impl App {
+    pub(super) fn at_home(&self) -> bool {
+        self.query.shelf == Shelf::Home
+    }
+
+    pub(super) fn home_game(&mut self) -> Option<Game> {
+        let r = self.home.rows.get(self.home.at)?;
+        let id = *r.rail.ids.get(r.at)?;
+        self.need(&[id]);
+        self.rows.get(&id).cloned()
+    }
+
+    pub(super) fn act_home(&mut self, a: Act) {
+        self.home.follow = true;
+        let last = self.home.rows.len().saturating_sub(1);
+        match a {
+            Act::Up => self.home.at = self.home.at.saturating_sub(1),
+            Act::Down => self.home.at = (self.home.at + 1).min(last),
+            Act::Left | Act::Right | Act::PrevLetter | Act::NextLetter => {
+                if let Some(r) = self.home.rows.get_mut(self.home.at) {
+                    let by = if matches!(a, Act::Left | Act::Right) { 1 } else { 5 };
+                    let back = matches!(a, Act::Left | Act::PrevLetter);
+                    r.at = if back { r.at.saturating_sub(by) } else { (r.at + by).min(r.rail.ids.len()) };
+                }
+            }
+            Act::Ok => {
+                if let Some(g) = self.home_game() {
+                    self.open(g);
+                } else if let Some(r) = self.home.rows.get(self.home.at) {
+                    let all = r.rail.all.clone();
+                    self.show(all);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn home(&mut self, ui: &mut Ui, full: Rect) {
+        let area = Rect::from_min_max(full.min + vec2(0.0, TOP + HERO), full.max - vec2(0.0, FOOT));
+        if self.home.rows.is_empty() {
+            if self.home.heard {
+                self.empty(ui.painter(), Rect::from_min_max(full.min + vec2(0.0, TOP), area.max));
+            }
+            return;
+        }
+        self.hero(ui, Rect::from_min_size(full.min + vec2(0.0, TOP), vec2(full.width(), HERO)));
+
+        let p = ui.painter().with_clip_rect(area);
+        let step = TILE + GAP;
+        let width = area.width() - GUTTER * 2.0;
+        let touch = ui.interact(area, Id::new("home"), Sense::click_and_drag());
+        let pointer = touch.hover_pos().or(touch.interact_pointer_pos());
+        let mut by = if touch.hovered() { ui.input(|i| i.smooth_scroll_delta) } else { Vec2::ZERO };
+        if touch.dragged() {
+            by += touch.drag_delta();
+        }
+        if by != Vec2::ZERO {
+            self.home.follow = false;
+            if by.y.abs() >= by.x.abs() {
+                self.home.y -= by.y;
+            } else if let Some(at) = pointer {
+                let i = ((at.y - area.top() + self.home.y) / ROW) as usize;
+                if let Some(r) = self.home.rows.get_mut(i) {
+                    r.x -= by.x;
+                }
+            }
+        }
+        let max = (self.home.rows.len() as f32 * ROW - area.height()).max(0.0);
+        if self.home.follow {
+            let to = (self.home.at as f32 * ROW).min(max);
+            glide(&mut self.home.y, to, ui);
+        }
+        self.home.y = self.home.y.clamp(0.0, max);
+
+        let first = (self.home.y / ROW) as usize;
+        let last = (((self.home.y + area.height()) / ROW) as usize + 1).min(self.home.rows.len());
+        let browsing = matches!(self.view, View::Grid);
+        let mut hit = None;
+        for i in first..last {
+            let on = i == self.home.at;
+            let follow = self.home.follow;
+            let r = &mut self.home.rows[i];
+            let all = r.rail.ids.len();
+            let end = ((all + 1) as f32 * step - GAP - width).max(0.0);
+            if follow && on {
+                let x = r.at as f32 * step;
+                let to = r.x.max(x + step + 40.0 - width).min(x).clamp(0.0, end);
+                glide(&mut r.x, to, ui);
+            }
+            r.x = r.x.clamp(0.0, end);
+            let (x, at) = (r.x, r.at);
+            let from = ((x - GUTTER).max(0.0) / step) as usize;
+            let to = ((x + width + GUTTER) / step) as usize + 1;
+            let ids: Vec<u32> = r.rail.ids.iter().copied().skip(from).take(to - from).collect();
+            let y = area.top() + i as f32 * ROW - self.home.y;
+            let color = if on { TEXT } else { TEXT_2 };
+            line(&p, pos2(area.left() + GUTTER, y + 4.0), &r.rail.title, bold(17.0), color, width);
+            self.need(&ids);
+            let place = |n: usize| pos2(area.left() + GUTTER + n as f32 * step - x, y + 36.0);
+            for (n, id) in ids.iter().enumerate() {
+                if let Some(g) = self.rows.get(id).cloned() {
+                    self.tile(&p, &g, place(from + n), TILE, on && browsing && at == from + n, false);
+                }
+            }
+            if to > all {
+                let r = Rect::from_min_size(place(all), vec2(TILE, TILE));
+                p.rect(r, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+                centered(&p, r, "See all", bold(15.0), TEXT_2);
+                if on && browsing && at == all {
+                    ring(&p, r, 8.0);
+                }
+            }
+            if let (true, Some(c)) = (touch.clicked(), touch.interact_pointer_pos()) {
+                let n = ((c.x - area.left() - GUTTER + x) / step).floor();
+                if (y..y + ROW).contains(&c.y) && n >= 0.0 && n as usize <= all {
+                    hit = Some((i, n as usize));
+                }
+            }
+        }
+        if let Some((i, n)) = hit {
+            self.home.at = i;
+            self.home.rows[i].at = n;
+            self.act_home(Act::Ok);
+        }
+    }
+
+    fn hero(&mut self, ui: &mut Ui, r: Rect) {
+        const REST: Duration = Duration::from_millis(250);
+        const SEEK: Duration = Duration::from_millis(900);
+        let Some(g) = self.home_game() else { return };
+        if self.home.more.as_ref().is_none_or(|m| m.0 != g.id) {
+            let more = db::detail(&self.db, &g).unwrap_or_default();
+            self.home.more = Some((g.id, more, Instant::now()));
+        }
+        let Some((_, more, since)) = &self.home.more else { return };
+        let waited = since.elapsed();
+        if self.home.sought != Some(g.id) && crate::look::due(more.looked) {
+            if waited < SEEK {
+                ui.ctx().request_repaint_after(SEEK - waited);
+            } else {
+                self.home.sought = Some(g.id);
+                let _ = self.find.send(g.id);
+            }
+        }
+        let p = ui.painter().with_clip_rect(r);
+        // Moving along a row doesn't fetch every game's picture, only the one it stops on.
+        if waited < REST {
+            ui.ctx().request_repaint_after(REST - waited);
+        } else if let Some(t) = more.shots.iter().find(|s| !self.art.missing(s)).and_then(|s| self.art.get(s, false)) {
+            let b = Rect::from_min_max(pos2(r.left() + r.width() * 0.45, r.top()), r.max);
+            let shape = epaint::RectShape::filled(b, 0.0, Color32::from_gray(150));
+            p.add(shape.with_texture(t.id(), page::crop(t.size_vec2(), b)));
+            const NONE: Color32 = Color32::TRANSPARENT;
+            let left = Rect::from_min_max(b.min, pos2(b.left() + b.width() * 0.6, b.bottom()));
+            let low = Rect::from_min_max(pos2(b.left(), b.center().y), b.max);
+            for (r, colors) in [(left, [BG, NONE, BG, NONE]), (low, [NONE, NONE, BG, BG])] {
+                let mut m = Mesh::default();
+                for (at, c) in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()].into_iter().zip(colors) {
+                    m.colored_vertex(at, c);
+                }
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(1, 2, 3);
+                p.add(m);
+            }
+        }
+        let w = (r.width() * 0.56).min(760.0);
+        let left = r.left() + GUTTER;
+        let mut y = line(&p, pos2(left, r.top() + 14.0), &g.title, bold(30.0), TEXT, w).bottom() + 8.0;
+        let mut x = left;
+        if let Some(s) = g.score {
+            x = chip(&p, pos2(x, y), s, 13.0).right() + 10.0;
+            x = line(&p, pos2(x, y + 2.0), db::TIERS[db::tier(s)].0, bold(14.0), TEXT, w).right() + 14.0;
+        }
+        let year = g.year.filter(|y| *y > 0).map(|y| y.to_string());
+        let place = if g.local { None } else { Some("To download".to_string()) };
+        let facts = [Some(system(&g.system).to_string()), year, g.genre.clone(), g.developer.clone(), place];
+        let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        y = line(&p, pos2(x, y + 2.0), &facts, plain(14.0), TEXT_2, left + w - x).bottom() + 12.0;
+        if let Some(s) = &more.summary {
+            let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            wrapped(&p, pos2(left, y), &s, plain(15.0), TEXT_2, w, 3);
+        }
+    }
+}
