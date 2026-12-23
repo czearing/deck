@@ -111,7 +111,10 @@ fn borrow_known(db: &Connection, dir: &Path) -> Result<()> {
     if db.query_row("SELECT EXISTS(SELECT 1 FROM known)", [], |r| r.get(0))? {
         return Ok(());
     }
-    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("known.db")));
+    let beside = match crate::update::bundle() {
+        Some(app) => Some(app.join("Contents/Resources/known.db")),
+        None => std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("known.db"))),
+    };
     if let Some(from) = beside.into_iter().chain([dir.join("known.db")]).find(|f| f.exists()) {
         db.execute("ATTACH ? AS pack", [from.to_string_lossy()])?;
         db.execute("INSERT OR IGNORE INTO main.known SELECT * FROM pack.known", [])?;

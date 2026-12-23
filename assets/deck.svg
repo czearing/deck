@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 0 512 512" width="1024" height="1024" role="img" aria-labelledby="title">
+  <title id="title">Deck</title>
+  <defs>
+    <linearGradient id="face" x1=".15" y1="0" x2=".75" y2="1">
+      <stop stop-color="#e4dfff"/>
+      <stop offset=".55" stop-color="#c2b7ff"/>
+      <stop offset="1" stop-color="#a99cf5"/>
+    </linearGradient>
+    <linearGradient id="edge">
+      <stop stop-color="#8976e0"/>
+      <stop offset=".15" stop-color="#b5a8ff"/>
+      <stop offset=".7" stop-color="#846bdb"/>
+      <stop offset=".93" stop-color="#6955cf"/>
+      <stop offset="1" stop-color="#9585ee"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".1" y2="1">
+      <stop stop-color="#fff" stop-opacity=".9"/>
+      <stop offset=".65" stop-color="#efeaff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".25"/>
+    </linearGradient>
+    <linearGradient id="violet" x1=".2" y1=".15" x2=".85" y2="1">
+      <stop stop-color="#bc9fff"/>
+      <stop offset=".55" stop-color="#8965ff"/>
+      <stop offset="1" stop-color="#5634ed"/>
+    </linearGradient>
+    <linearGradient id="ink" x1=".3" y1="0" x2=".6" y2="1">
+      <stop stop-color="#343055"/>
+      <stop offset="1" stop-color="#17132f"/>
+    </linearGradient>
+    <filter id="shadow" x="-.3" y="-.3" width="1.6" height="1.6">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <path id="card" d="M-208 -82 Q-208 -148 -142 -148 H60 A148 148 0 0 1 60 148 H-142 Q-208 148 -208 82Z"/>
+    <clipPath id="back">
+      <use xlink:href="#card" transform="translate(285 302) rotate(9) scale(.98)"/>
+    </clipPath>
+    <g id="controls">
+      <path transform="translate(-96 0)" d="M-13 -62 H13 Q22 -62 22 -53 V-26 Q22 -22 26 -22 H53
+        Q62 -22 62 -13 V13 Q62 22 53 22 H26 Q22 22 22 26 V53 Q22 62 13 62 H-13
+        Q-22 62 -22 53 V26 Q-22 22 -26 22 H-53 Q-62 22 -62 13 V-13 Q-62 -22 -53 -22 H-26 Q-22 -22 -22 -26 V-53 Q-22 -62 -13 -62Z"/>
+      <circle cx="45" cy="23" r="31"/>
+      <circle cx="114" cy="-23" r="31"/>
+    </g>
+  </defs>
+  <g transform="translate(285 302) rotate(9) scale(.98)">
+    <use xlink:href="#card" y="10" fill="#4126bc"/>
+    <use xlink:href="#card" fill="url(#violet)" stroke="url(#rim)" stroke-width="3"/>
+  </g>
+  <g clip-path="url(#back)">
+    <use xlink:href="#card" transform="translate(240 234) rotate(-11)" fill="#270595" opacity=".55" filter="url(#shadow)"/>
+  </g>
+  <g transform="translate(240 204) rotate(-11)">
+    <use xlink:href="#card" y="12" fill="url(#edge)"/>
+    <use xlink:href="#card" fill="url(#face)" stroke="url(#rim)" stroke-width="3"/>
+    <use xlink:href="#controls" y="4" fill="#f3efff" opacity=".8"/>
+    <use xlink:href="#controls" y="-3" fill="#100e28"/>
+    <use xlink:href="#controls" fill="url(#ink)"/>
+  </g>
+</svg>

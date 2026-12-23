@@ -16,6 +16,7 @@ mod update;
 
 use anyhow::Result;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 fn main() -> Result<()> {
@@ -38,12 +39,14 @@ fn main() -> Result<()> {
             if update::begin(&data).unwrap_or(false) {
                 return Ok(());
             }
+            let icon = Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/deck.png"))?);
             let view = eframe::egui::ViewportBuilder::default()
                 .with_title("Deck")
+                .with_icon(icon.clone())
                 .with_inner_size([1280.0, 720.0])
                 .with_fullscreen(!args.iter().any(|a| a == "--window"));
             let options = eframe::NativeOptions { viewport: view, ..Default::default() };
-            eframe::run_native("deck", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, data)?))))
+            eframe::run_native("deck", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, data, &icon)?))))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     }
