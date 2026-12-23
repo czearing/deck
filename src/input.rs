@@ -80,6 +80,9 @@ struct Pads {
     since: Option<Instant>,
 }
 
+/// Windows only shares controllers with those who keep asking, over a hundred times a second.
+const POLLS: bool = cfg!(windows);
+
 /// How long presses are ignored for after that: they were meant for the game that just closed.
 const QUIET: Duration = Duration::from_millis(350);
 
@@ -95,6 +98,7 @@ pub struct Held {
 pub struct Input {
     pads: Arc<Mutex<Pads>>,
     focused: Arc<AtomicBool>,
+    thread: std::thread::Thread,
     next: Option<(Act, Instant)>,
     /// How many times the held direction has repeated, so a long hold can speed up.
     pub run: u32,
@@ -140,12 +144,31 @@ impl Input {
         let pads: Arc<Mutex<Pads>> = Default::default();
         let focused = Arc::new(AtomicBool::new(true));
         let (share, awake, ctx) = (pads.clone(), focused.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let Some(mut g) = Gilrs::new().ok() else { return };
+        let thread = std::thread::spawn(move || {
+            let mut g = Gilrs::new();
             loop {
-                let mut new = look(&g);
+                // Nothing is looked at while another app is in front.
+                if POLLS && !awake.load(Relaxed) {
+                    drop(g);
+                    share.lock().unwrap().held.clear();
+                    while !awake.load(Relaxed) {
+                        std::thread::park();
+                    }
+                    g = Gilrs::new();
+                }
+                let Result::Ok(g) = &mut g else {
+                    if !POLLS {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                    g = Gilrs::new();
+                    continue;
+                };
+                let mut new = look(g);
                 let mut p = share.lock().unwrap();
                 let moved = new.held != p.held || new.game != p.game || new.connected != p.connected;
+                // Controllers can take a moment to be found again.
+                new.connected |= p.connected && p.since.is_some_and(|t| t.elapsed() <= QUIET);
                 new.taps = std::mem::take(&mut p.taps);
                 new.since = p.since;
                 let pressed: Vec<Act> = new.held.iter().copied().filter(|a| !p.held.contains(a)).collect();
@@ -158,10 +181,11 @@ impl Input {
                 if moved && awake.load(Relaxed) {
                     ctx.request_repaint();
                 }
-                g.next_event_blocking(None);
+                g.next_event_blocking(POLLS.then_some(Duration::from_secs(1)));
             }
         });
-        Input { pads, focused, next: None, run: 0, was_menu: false, pad: false, was_connected: false, stale: (0, 0) }
+        let thread = thread.thread().clone();
+        Input { pads, focused, thread, next: None, run: 0, was_menu: false, pad: false, was_connected: false, stale: (0, 0) }
     }
 
     pub fn focus(&mut self, on: bool) {
@@ -169,6 +193,7 @@ impl Input {
             self.swallow();
             if on {
                 self.pads.lock().unwrap().since = Some(Instant::now());
+                self.thread.unpark();
             }
         }
     }

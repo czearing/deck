@@ -200,7 +200,7 @@ impl App {
         // Moving along a row doesn't fetch every game's picture, only the one it stops on.
         if waited < REST {
             ui.ctx().request_repaint_after(REST - waited);
-        } else if let Some(t) = more.shots.iter().find(|s| !self.art.missing(s)).and_then(|s| self.art.get(s, false)) {
+        } else if let Some(t) = more.shots.iter().find(|s| !self.art.missing(s)).and_then(|s| self.art.get(s, Size::Shot)) {
             let b = Rect::from_min_max(pos2(r.left() + r.width() * 0.45, r.top()), r.max);
             let shape = epaint::RectShape::filled(b, 0.0, Color32::from_gray(150));
             p.add(shape.with_texture(t.id(), page::crop(t.size_vec2(), b)));

@@ -1,23 +1,40 @@
 //! Box art, loaded for what's on screen by a few threads, newest request first. Textures and downloaded files are both
 //! capped, so neither memory nor disk grows with the library.
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
-const TEXTURES: usize = 220;
+const MEMORY: usize = 40 << 20;
 const DISK: u64 = 512 << 20;
-const CARD: u32 = 384;
-const LARGE: u32 = 1600;
 
-type Key = (String, bool);
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Size {
+    Card,
+    Shot,
+    Full,
+}
+
+impl Size {
+    /// The longest side in pixels, no more than the screen can show.
+    fn pixels(self, ctx: &Context) -> u32 {
+        let points = match self {
+            Size::Card => 192.0,
+            Size::Shot => 352.0,
+            Size::Full => return 1600,
+        };
+        ((points * ctx.pixels_per_point() / 64.0).ceil() as u32 * 64).clamp(256, 1024)
+    }
+}
+
+type Key = (String, Size);
 type Queue = Arc<(Mutex<Vec<Key>>, Condvar)>;
 
 pub struct Art {
     queue: Queue,
     done: mpsc::Receiver<(Key, Option<TextureHandle>)>,
     held: HashMap<Key, (Option<TextureHandle>, u64)>,
-    asked: HashMap<Key, ()>,
+    asked: HashSet<Key>,
     frame: u64,
 }
 
@@ -41,7 +58,7 @@ impl Art {
                         }
                     }
                 };
-                let tex = load(&data, &key.0, if key.1 { LARGE } else { CARD })
+                let tex = load(&data, &key.0, key.1, key.1.pixels(&ctx))
                     .map(|img| ctx.load_texture(&key.0, img, TextureOptions::LINEAR));
                 if tx.send((key, tex)).is_err() {
                     return;
@@ -49,7 +66,7 @@ impl Art {
                 ctx.request_repaint();
             });
         }
-        Art { queue, done, held: HashMap::new(), asked: HashMap::new(), frame: 0 }
+        Art { queue, done, held: HashMap::new(), asked: HashSet::new(), frame: 0 }
     }
 
     /// Takes in what has loaded and drops art long off screen. Called once a frame.
@@ -59,10 +76,19 @@ impl Art {
             self.asked.remove(&key);
             self.held.insert(key, (tex, self.frame));
         }
-        if self.held.len() > TEXTURES {
-            let mut ages: Vec<_> = self.held.values().map(|v| v.1).collect();
+        let size = |t: &Option<TextureHandle>| t.as_ref().map_or(1024, |t| t.byte_size());
+        let mut total: usize = self.held.values().map(|v| size(&v.0)).sum();
+        if total > MEMORY {
+            let mut ages: Vec<_> = self.held.values().map(|v| (v.1, size(&v.0))).collect();
             ages.sort_unstable();
-            let old = ages[ages.len() - TEXTURES * 3 / 4].min(self.frame - 1);
+            let mut old = 0;
+            for (age, size) in ages {
+                if total <= MEMORY * 3 / 4 || age + 1 >= self.frame {
+                    break;
+                }
+                old = age;
+                total -= size;
+            }
             self.held.retain(|_, v| v.1 > old);
         }
         // Requests scrolled past before they were started are dropped.
@@ -75,18 +101,28 @@ impl Art {
         }
     }
 
-    /// Whether this was looked for and isn't there.
-    pub fn missing(&self, art: &str) -> bool {
-        self.held.get(&(art.to_string(), false)).is_some_and(|v| v.0.is_none())
+    /// Keeps only what was just on screen, leaving the memory to the app in front.
+    pub fn rest(&mut self) {
+        let last = self.frame.saturating_sub(1);
+        self.held.retain(|_, v| v.0.is_none() || v.1 >= last);
+        for k in self.queue.0.lock().unwrap().drain(..) {
+            self.asked.remove(&k);
+        }
     }
 
-    pub fn get(&mut self, art: &str, large: bool) -> Option<TextureHandle> {
-        let key = (art.to_string(), large);
+    /// Whether this was looked for and isn't there.
+    pub fn missing(&self, art: &str) -> bool {
+        let gone = |size| self.held.get(&(art.to_string(), size)).is_some_and(|v| v.0.is_none());
+        gone(Size::Shot) || gone(Size::Full)
+    }
+
+    pub fn get(&mut self, art: &str, size: Size) -> Option<TextureHandle> {
+        let key = (art.to_string(), size);
         if let Some(v) = self.held.get_mut(&key) {
             v.1 = self.frame;
             return v.0.clone();
         }
-        if self.asked.insert(key.clone(), ()).is_none() {
+        if self.asked.insert(key.clone()) {
             self.queue.0.lock().unwrap().push(key);
             self.queue.1.notify_one();
         }
@@ -94,13 +130,45 @@ impl Art {
     }
 }
 
+/// A picture at the size it's shown. Shrunk ones are kept, so the original is only worked through once.
+fn load(data: &Path, art: &str, size: Size, max: u32) -> Option<ColorImage> {
+    let small = data.join("cache").join(format!("{}.{max}.jpg", plain(art)));
+    let made = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    if let Some(at) = made(&small).filter(|_| size != Size::Full) {
+        let stale = here(data, art).and_then(|p| made(&p)).is_some_and(|from| from > at);
+        if let Some(img) = std::fs::read(&small).ok().filter(|_| !stale).and_then(|b| image::load_from_memory(&b).ok()) {
+            let img = img.to_rgb8();
+            return Some(ColorImage::from_rgb([img.width() as usize, img.height() as usize], &img));
+        }
+    }
+    let img = image::load_from_memory(&read(data, art)?).ok()?;
+    let shrink = img.width().max(img.height()) > max;
+    let img = if shrink { img.thumbnail(max, max) } else { img }.to_rgba8();
+    if shrink && size != Size::Full && img.pixels().all(|p| p.0[3] == 255) {
+        let mut out = Vec::new();
+        let rgb = image::DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&rgb).is_ok() {
+            let _ = std::fs::write(&small, out);
+        }
+    }
+    Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img))
+}
+
+/// Where a picture already on this device is.
+fn here(data: &Path, art: &str) -> Option<PathBuf> {
+    match art.strip_prefix("file:") {
+        Some(f) => Some(data.join("art").join(f)),
+        None => crate::steam::picture(art.strip_prefix("steam:")?),
+    }
+}
+
 /// Reads art by its key: `file:` in the data folder, `steam:<app>/<file>`, a web address, or a libretro
 /// `<system>/<name>`, which is box art unless `Named_Snaps:` or `Named_Titles:` comes first.
-fn load(data: &Path, art: &str, max: u32) -> Option<ColorImage> {
-    let bytes = if let Some(f) = art.strip_prefix("file:") {
-        std::fs::read(data.join("art").join(f)).ok()?
+fn read(data: &Path, art: &str) -> Option<Vec<u8>> {
+    let bytes = if art.starts_with("file:") {
+        std::fs::read(here(data, art)?).ok()?
     } else if let Some(s) = art.strip_prefix("steam:") {
-        match crate::steam::picture(s) {
+        match here(data, art) {
             Some(p) => std::fs::read(p).ok()?,
             None => {
                 let base = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps";
@@ -129,14 +197,15 @@ fn load(data: &Path, art: &str, max: u32) -> Option<ColorImage> {
             None => b,
         }
     };
-    let img = image::load_from_memory(&bytes).ok()?;
-    let img = if img.width().max(img.height()) > max { img.thumbnail(max, max) } else { img }.to_rgba8();
-    Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img))
+    Some(bytes)
+}
+
+fn plain(key: &str) -> String {
+    key.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
 }
 
 fn cached(data: &Path, key: &str, url: &str) -> Option<Vec<u8>> {
-    let name: String = key.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect();
-    let file: PathBuf = data.join("cache").join(name + ".png");
+    let file: PathBuf = data.join("cache").join(plain(key) + ".png");
     std::fs::read(&file).ok().or_else(|| {
         let b = crate::play::fetch(url).ok()?;
         let _ = std::fs::write(&file, &b);

@@ -378,7 +378,7 @@ impl App {
         p.rect_filled(full, 0.0, BG);
         let top = view.top() - page.y;
         // A picture from the game, faded into the page.
-        if let Some(t) = page.more.shots.first().and_then(|s| self.art.get(s, true)) {
+        if let Some(t) = page.more.shots.first().and_then(|s| self.art.get(s, Size::Full)) {
             let r = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), 430.0));
             let shape = epaint::RectShape::filled(r, 0.0, Color32::from_gray(48));
             p.add(shape.with_texture(t.id(), crop(t.size_vec2(), r)));
@@ -392,8 +392,8 @@ impl App {
             p.add(fade);
         }
         let cover = Rect::from_min_size(pos2(full.left() + GUTTER, top + 40.0), COVER);
-        let small = g.art.as_deref().and_then(|a| self.art.get(a, false));
-        let art = if let Some(t) = g.art.as_deref().and_then(|a| self.art.get(a, true)).or(small) {
+        let small = g.art.as_deref().and_then(|a| self.art.get(a, Size::Card));
+        let art = if let Some(t) = g.art.as_deref().and_then(|a| self.art.get(a, Size::Full)).or(small) {
             let r = fit(cover, t.size_vec2());
             let r = r.translate(cover.min - r.min);
             image(&p, &t, r, 10.0);
@@ -520,7 +520,7 @@ impl App {
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), SHOT.y));
             for (i, r) in self.strip(ui, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
                 p.rect_filled(r, 8.0, SURFACE_2);
-                if let Some(t) = self.art.get(&page.more.shots[i], false) {
+                if let Some(t) = self.art.get(&page.more.shots[i], Size::Shot) {
                     let shape = epaint::RectShape::filled(r, 8.0, Color32::WHITE);
                     p.add(shape.with_texture(t.id(), crop(t.size_vec2(), r)));
                 }
@@ -683,8 +683,8 @@ impl App {
         p.rect_filled(full, 0.0, if matches!(over, Over::Shot(_)) { Color32::from_black_alpha(245) } else { BG });
         match &mut over {
             Over::Shot(i) => {
-                let small = self.art.get(&page.more.shots[*i], false);
-                if let Some(t) = self.art.get(&page.more.shots[*i], true).or(small) {
+                let small = self.art.get(&page.more.shots[*i], Size::Shot);
+                if let Some(t) = self.art.get(&page.more.shots[*i], Size::Full).or(small) {
                     let area = Rect::from_min_max(full.min + vec2(20.0, 20.0), full.max - vec2(20.0, FOOT + 14.0));
                     image(&p, &t, fit(area, t.size_vec2()), 6.0);
                 }

@@ -8,6 +8,8 @@ pub struct Script {
     next: Instant,
     shot: Option<String>,
     frames: Vec<f32>,
+    /// Seconds each frame took to work out and draw, without waiting for the screen.
+    pub work: Vec<f32>,
     pub press: Vec<Event>,
 }
 
@@ -15,7 +17,7 @@ impl Default for Script {
     fn default() -> Self {
         let s = std::env::var("DECK_SCRIPT").unwrap_or_default();
         let steps: Vec<String> = s.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-        Script { steps: steps.into_iter(), next: Instant::now() + Duration::from_secs(2), shot: None, frames: vec![], press: vec![] }
+        Script { steps: steps.into_iter(), next: Instant::now() + Duration::from_secs(2), shot: None, frames: vec![], work: vec![], press: vec![] }
     }
 }
 
@@ -53,6 +55,10 @@ impl Script {
             let at = |q: f32| self.frames.get((self.frames.len() as f32 * q) as usize).map_or(0.0, |v| v * 1000.0);
             println!("frames {} median {:.1}ms p99 {:.1}ms", self.frames.len(), at(0.5), at(0.99));
             self.frames.clear();
+            self.work.sort_by(f32::total_cmp);
+            let at = |q: f32| self.work.get((self.work.len() as f32 * q) as usize).map_or(0.0, |v| v * 1000.0);
+            println!("work median {:.2}ms p99 {:.2}ms worst {:.2}ms", at(0.5), at(0.99), self.work.last().unwrap_or(&0.0) * 1000.0);
+            self.work.clear();
         }
         use Act::*;
         [Up, Down, Left, Right, Ok, Back, Search, Filter, PrevShelf, NextShelf, PrevLetter, NextLetter, Favorite, Power]

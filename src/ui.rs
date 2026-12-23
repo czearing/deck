@@ -4,7 +4,7 @@ mod player;
 mod running;
 mod work;
 
-use crate::art::Art;
+use crate::art::{Art, Size};
 use crate::db::{self, Catalog, Detail, Facet, Game, Query, Rail, Review, Shelf};
 use crate::device;
 use crate::input::{Act, Input};
@@ -376,6 +376,7 @@ impl App {
                 self.read = None;
             } else {
                 let _ = self.watch.send(crate::running::Watch::Away);
+                self.art.rest();
             }
             if let (false, Play::On(s)) = (focused, &mut self.play) {
                 s.menu.get_or_insert(Menu::Main(0));
@@ -1011,7 +1012,7 @@ impl App {
         // What's visible is asked for last, so it loads soonest.
         for i in ahead {
             if let Some(a) = self.rows.get(&self.ids[i]).and_then(|g| g.art.as_deref()) {
-                self.art.get(a, false);
+                self.art.get(a, Size::Card);
             }
         }
         for i in range.rev() {
@@ -1039,7 +1040,7 @@ impl App {
     fn tile(&mut self, p: &Painter, g: &Game, min: Pos2, w: f32, on: bool, named: bool) {
         let cover = Rect::from_min_size(min, vec2(w, w));
         p.rect(cover, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        match g.art.as_deref().and_then(|a| self.art.get(a, false)) {
+        match g.art.as_deref().and_then(|a| self.art.get(a, Size::Card)) {
             Some(t) => image(p, &t, fit(cover.shrink(1.0), t.size_vec2()), 7.0),
             None => {
                 wrapped(p, cover.min + vec2(14.0, 14.0), &g.title, bold(15.0), TEXT_3, w - 28.0, 4);
@@ -1248,7 +1249,9 @@ fn tags(g: &Game) -> Vec<(Facet, String)> {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "script")]
+        self.script.work.extend(_frame.info().cpu_usage);
         self.hear();
         self.art.tick();
         self.rest(ctx);
