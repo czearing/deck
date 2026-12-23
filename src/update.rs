@@ -12,6 +12,7 @@ use std::time::Duration;
 
 const FEED: &str = "https://github.com/czearing/deck/releases/latest/download/latest-";
 const NAME: &str = if cfg!(windows) { "deck.exe" } else { "deck" };
+const APP_EXE: &str = "Contents/MacOS/deck";
 
 /// The release's number. Builds made by hand have none and never replace themselves.
 pub fn build() -> Option<u64> {
@@ -43,6 +44,24 @@ pub fn exe() -> Result<&'static Path> {
     EXE.get_or_init(|| std::env::current_exe().ok()).as_deref().context("Deck can't find itself")
 }
 
+/// A Mac app's signature covers its icon, catalog and executable. Never swap files inside it.
+pub fn bundle() -> Option<&'static Path> {
+    let bin = exe().ok()?;
+    if !cfg!(target_os = "macos") || !bin.ends_with(APP_EXE) {
+        return None;
+    }
+    bin.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app"))
+}
+
+fn sibling(kind: &str) -> Result<PathBuf> {
+    if let Some(app) = bundle() {
+        let name = app.file_name().context("Missing app name")?.to_string_lossy();
+        Ok(app.with_file_name(format!(".{name}.{kind}")))
+    } else {
+        Ok(exe()?.with_extension(kind))
+    }
+}
+
 /// Fetches and puts in place a newer build than `have`; returns its number.
 pub fn get(data: &Path, have: u64) -> Result<Option<u64>> {
     let v: Value = serde_json::from_slice(&fetch(&feed())?)?;
@@ -51,31 +70,55 @@ pub fn get(data: &Path, have: u64) -> Result<Option<u64>> {
     if n <= have || bad == Some(n) {
         return Ok(None);
     }
-    let zip = fetch(v["url"].as_str().context("no address")?)?;
+    let asset = if bundle().is_some() { &v["app"] } else { &v };
+    let zip = fetch(asset["url"].as_str().context("no address")?)?;
     let sum: String = Sha256::digest(&zip).iter().map(|b| format!("{b:02x}")).collect();
-    ensure!(v["sha256"] == sum.as_str(), "build {n} didn't arrive whole");
-    let mut new = Vec::new();
-    zip::ZipArchive::new(std::io::Cursor::new(zip))?.by_name(NAME)?.read_to_end(&mut new)?;
-    put(&new)?;
+    ensure!(asset["sha256"] == sum.as_str(), "build {n} didn't arrive whole");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
+    let fresh = sibling("new")?;
+    if bundle().is_some() {
+        clear_bundle(&fresh)?;
+        std::fs::create_dir(&fresh)?;
+        let unpacked = zip.extract_unwrapped_root_dir(&fresh, zip::read::root_dir_common_filter);
+        if unpacked.is_err() || !fresh.join(APP_EXE).is_file() {
+            let _ = std::fs::remove_dir_all(&fresh);
+            unpacked?;
+            anyhow::bail!("Missing Deck executable");
+        }
+    } else {
+        let mut new = Vec::new();
+        zip.by_name(NAME)?.read_to_end(&mut new)?;
+        std::fs::write(&fresh, new)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&fresh, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    }
+    swap(&fresh, &sibling("old")?)?;
     Ok(Some(n))
 }
 
-/// Swaps the program's file. A running one can't be overwritten on Windows, but it can be moved aside.
-fn put(new: &[u8]) -> Result<()> {
-    let exe = exe()?;
-    let (fresh, old) = (exe.with_extension("new"), exe.with_extension("old"));
-    std::fs::write(&fresh, new)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&fresh, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    // After a second update in one run, `old` is the program still running and can only be moved.
-    let spare = exe.with_extension("older");
-    let _ = std::fs::remove_file(&spare);
-    if old.exists() && std::fs::remove_file(&old).is_err() {
-        std::fs::rename(&old, &spare)?;
+fn clear_bundle(path: &Path) -> Result<()> {
+    if path.exists() {
+        ensure!(path.join(APP_EXE).is_file(), "Not a Deck backup: {}", path.display());
+        std::fs::remove_dir_all(path)?;
     }
-    std::fs::rename(exe, &old)?;
-    if let Err(e) = std::fs::rename(&fresh, exe) {
-        std::fs::rename(&old, exe)?;
+    Ok(())
+}
+
+fn swap(fresh: &Path, old: &Path) -> Result<()> {
+    let program = bundle().unwrap_or(exe()?);
+    if bundle().is_some() {
+        clear_bundle(old)?;
+    } else {
+        // After a second update in one run, `old` may still be running on Windows.
+        let spare = sibling("older")?;
+        let _ = std::fs::remove_file(&spare);
+        if old.exists() && std::fs::remove_file(old).is_err() {
+            std::fs::rename(old, spare)?;
+        }
+    }
+    std::fs::rename(program, old)?;
+    if let Err(e) = std::fs::rename(fresh, program) {
+        std::fs::rename(old, program)?;
         return Err(e.into());
     }
     Ok(())
@@ -88,12 +131,8 @@ pub fn restart() -> Result<Child> {
 
 /// Puts the build before this one back, and passes over build `n` from now on.
 pub fn undo(data: &Path, n: u64) -> Result<()> {
-    let exe = exe()?;
     std::fs::write(data.join("bad-build"), n.to_string())?;
-    let broken = exe.with_extension("broken");
-    let _ = std::fs::remove_file(&broken);
-    std::fs::rename(exe, &broken)?;
-    std::fs::rename(exe.with_extension("old"), exe)?;
+    swap(&sibling("old")?, &sibling("broken")?)?;
     settle(data);
     Ok(())
 }
@@ -105,13 +144,11 @@ fn mark(data: &Path) -> PathBuf {
 /// Notes that Deck is starting. After two starts of a build that never got going, the one before it takes over, and
 /// this returns true.
 pub fn begin(data: &Path) -> Result<bool> {
-    let exe = exe()?;
     let Some(n) = build() else { return Ok(false) };
     let was = std::fs::read_to_string(mark(data)).unwrap_or_default();
     let tries: u32 =
         was.split_once(' ').filter(|w| w.0 == n.to_string()).and_then(|w| w.1.parse().ok()).unwrap_or(0);
-    let old = exe.with_extension("old");
-    if tries >= 2 && old.exists() {
+    if tries >= 2 && sibling("old")?.exists() {
         undo(data, n)?;
         restart()?;
         return Ok(true);

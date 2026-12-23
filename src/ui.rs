@@ -128,6 +128,7 @@ pub struct App {
     getting: HashMap<u32, f32>,
     told: Receiver<Told>,
     art: Art,
+    icon: TextureHandle,
     input: Input,
     query: Query,
     asked: u64,
@@ -264,7 +265,7 @@ fn hints(p: &Painter, mut x: f32, y: f32, all: &[[&str; 3]], pad: bool) {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, data: PathBuf) -> anyhow::Result<Self> {
+    pub fn new(cc: &eframe::CreationContext, data: PathBuf, icon: &IconData) -> anyhow::Result<Self> {
         let mut fonts = FontDefinitions::empty();
         for (name, bytes) in [
             ("inter", &include_bytes!("../assets/Inter-Regular.ttf")[..]),
@@ -281,6 +282,10 @@ impl App {
         }
         cc.egui_ctx.set_fonts(fonts);
         cc.egui_ctx.set_visuals(Visuals { panel_fill: BG, ..Visuals::dark() });
+        let size = [icon.width as usize, icon.height as usize];
+        let mark = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+        let filter = TextureOptions::LINEAR.with_mipmap_mode(Some(TextureFilter::Linear));
+        let icon = cc.egui_ctx.load_texture("Deck", mark, filter);
 
         let db = db::open(&data)?;
         let (ask, asks) = channel();
@@ -306,6 +311,7 @@ impl App {
         work::updates(data.clone(), nudges, tell, cc.egui_ctx.clone());
         let mut app = App {
             art: Art::new(&cc.egui_ctx, &data),
+            icon,
             db,
             settings: play::Settings::read(&data),
             data,
@@ -846,8 +852,15 @@ impl App {
         let h = if self.at_home() { 78.0 } else { HEAD };
         p.rect_filled(Rect::from_min_size(full.min, vec2(full.width(), h)), 0.0, BG);
         let left = full.left() + GUTTER;
-        let mut at = pos2(left, full.top() + 24.0);
+        let size = (full.width() / 48.0).round().clamp(16.0, 24.0);
+        let gap = size + 4.0;
+        let mut at = pos2(left, full.top() + 36.0 - size / 2.0);
         let (pad, browsing) = (self.input.pad, matches!(self.view, View::Grid));
+        if full.width() >= 960.0 {
+            let mark = Rect::from_min_size(pos2(left, full.top() + 22.0), Vec2::splat(36.0));
+            image(&p, &self.icon, mark, 0.0);
+            at.x += 56.0;
+        }
         if browsing {
             at.x = button(&p, at.x, full.top() + 40.0, if pad { "LB" } else { "[" }, pad) + 16.0;
         }
@@ -858,7 +871,7 @@ impl App {
             (Shelf::Favorites, "Favorites"),
         ] {
             let on = self.query.shelf == s;
-            let t = line(&p, at, name, bold(24.0), if on { TEXT } else { TEXT_3 }, 300.0);
+            let t = line(&p, at, name, bold(size), if on { TEXT } else { TEXT_3 }, 300.0);
             if on {
                 let under = Rect::from_min_size(t.left_bottom() + vec2(0.0, 5.0), vec2(t.width(), 3.0));
                 p.rect_filled(under, 2.0, ACCENT);
@@ -868,17 +881,20 @@ impl App {
                 self.view = View::Grid;
                 self.show(Query { shelf: s, ..Default::default() });
             }
-            at.x = t.right() + 28.0;
+            at.x = t.right() + gap;
         }
+        let mut nav_end = at.x - gap;
         if browsing {
-            button(&p, at.x - 12.0, full.top() + 40.0, if pad { "RB" } else { "]" }, pad);
+            nav_end = button(&p, nav_end + 16.0, full.top() + 40.0, if pad { "RB" } else { "]" }, pad);
         }
         let end = pos2(full.right() - GUTTER, full.top() + 40.0);
         let status = p.text(end, Align2::RIGHT_CENTER, &self.status, bold(14.0), TEXT_2);
         if ui.interact(status.expand(12.0), Id::new("status"), Sense::click()).clicked() {
             self.view = View::Power(0);
         }
-        let find = Rect::from_min_size(pos2(status.left() - 24.0 - 260.0, full.top() + 22.0), vec2(260.0, 36.0));
+        let right = status.left() - 24.0;
+        let width = (right - nav_end - 24.0).clamp(110.0, 260.0);
+        let find = Rect::from_min_size(pos2(right - width, full.top() + 22.0), vec2(width, 36.0));
         let typing = matches!(self.view, View::Search { .. });
         p.rect(find, 8.0, SURFACE, Stroke::new(1.0, if typing { ACCENT } else { BORDER }), StrokeKind::Inside);
         let (text, color) = if self.query.text.is_empty() && !typing {
@@ -886,7 +902,7 @@ impl App {
         } else {
             (format!("{}{}", self.query.text, if typing { "|" } else { "" }), TEXT)
         };
-        line(&p, find.min + vec2(14.0, 9.0), &text, plain(14.0), color, 200.0);
+        line(&p, find.min + vec2(14.0, 9.0), &text, plain(14.0), color, width - 60.0);
         if browsing {
             button(&p, find.right() - 30.0, find.center().y, if pad { "X" } else { "/" }, pad);
         }
