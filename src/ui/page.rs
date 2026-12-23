@@ -167,11 +167,12 @@ impl App {
     pub(super) fn refresh(&mut self, id: u32) {
         self.rows.remove(&id);
         let running = self.is_running(id);
+        let game = matches!(&self.view, View::Game(p) if p.g.id == id).then(|| self.games(&[id]).pop()).flatten();
         let View::Game(page) = &mut self.view else { return };
         if page.g.id != id {
             return;
         }
-        if let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) {
+        if let Some(g) = game {
             let on = page.spot();
             page.more = db::detail(&self.db, &g).unwrap_or_default();
             page.versions = versions::of(&self.db, id).unwrap_or_default().into();
@@ -244,10 +245,10 @@ impl App {
     /// Plays this game and the rest of its system with what was picked, or opens where to get it.
     fn take(&mut self, does: Does, g: Game) {
         match does {
-            Does::Play(key) => match emu::choose(&self.db, &g.system, &key) {
-                Ok(()) => self.main(g),
-                Err(e) => self.say(format!("Couldn't keep that: {e}")),
-            },
+            Does::Play(key) => {
+                let system = g.system.clone();
+                self.write(move |db| emu::choose(db, &system, &key), |app, ()| app.main(g));
+            }
             Does::Get(site) if device::open(&site).is_err() => self.say("Your browser couldn't be opened"),
             Does::Get(_) => {}
         }
@@ -260,13 +261,13 @@ impl App {
             }
             return;
         }
-        match tag::remove(&self.db, g.id) {
-            Ok(()) => self.say("Removed. Your save is kept."),
-            Err(e) => self.say(e.to_string()),
-        }
-        self.refresh(g.id);
-        self.facets.remove(&Facet::Place);
-        self.relist();
+        let id = g.id;
+        self.write(move |db| tag::remove(db, id), move |app, ()| {
+            app.say("Removed. Your save is kept.");
+            app.refresh(id);
+            app.facets.remove(&Facet::Place);
+            app.relist();
+        });
     }
 
     pub(super) fn act_game(&mut self, a: Act, mut page: Box<Page>) {
@@ -388,16 +389,15 @@ impl App {
         if id == was {
             return;
         }
-        if let Err(e) = versions::pick(&self.db, id) {
-            return self.say(e.to_string());
-        }
-        self.rows.remove(&was);
-        self.rows.remove(&id);
-        if let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) {
+        if let Some(g) = self.games(&[id]).pop() {
             self.open(g);
         }
-        self.facets.clear();
-        self.relist();
+        self.write(move |db| versions::pick(db, id), move |app, ()| {
+            app.rows.remove(&was);
+            app.refresh(id);
+            app.facets.clear();
+            app.relist();
+        });
     }
 
     fn swap(&mut self, at: usize, g: Game) {
@@ -426,23 +426,27 @@ impl App {
             }
             Spot::Fav => {
                 self.favorite(&g);
-                self.refresh(g.id);
+                page.g.fav = !g.fav;
+                self.view = View::Game(page);
             }
             Spot::With => self.play_with(g),
             Spot::Remove => self.take_off(&g),
             Spot::Forget => {
-                let _ = self.db.execute("UPDATE game SET played=0 WHERE id=?", [g.id]);
                 self.say("Removed from Continue. Your save is kept.");
-                self.refresh(g.id);
-                self.relist();
+                self.write(move |db| Ok(db.execute("UPDATE game SET played=0 WHERE id=?", [g.id])?), move |app, _| {
+                    app.refresh(g.id);
+                    app.relist();
+                });
             }
             Spot::Hide => {
                 let hide = !page.more.hidden;
-                let _ = self.db.execute("UPDATE game SET hidden=? WHERE id=?", rusqlite::params![hide, g.id]);
                 self.say(if hide { "Hidden. It's in Sort and filter, under Where." } else { "Back in your games" });
-                self.facets.clear();
                 self.view = View::Grid;
-                self.relist();
+                let sql = "UPDATE game SET hidden=? WHERE id=?";
+                self.write(move |db| Ok(db.execute(sql, rusqlite::params![hide, g.id])?), |app, _| {
+                    app.facets.clear();
+                    app.relist();
+                });
             }
             Spot::Awake => {
                 page.awake = !page.awake;

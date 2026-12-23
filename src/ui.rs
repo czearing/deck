@@ -87,6 +87,8 @@ type Calm = std::sync::Arc<(std::sync::Mutex<Ease>, std::sync::Condvar)>;
 type Stop = Arc<Mutex<HashSet<u32>>>;
 
 enum Told {
+    /// A change the user made is in the library, and this follows it.
+    Wrote(Box<dyn FnOnce(&mut App) + Send>),
     List(u64, Vec<u32>),
     Home(Vec<Rail>),
     Facet(Facet, Vec<(String, u32)>),
@@ -129,6 +131,11 @@ pub struct App {
     data: PathBuf,
     ask: Sender<Ask>,
     check: Sender<Check>,
+    /// Changes the user makes, written apart since a scan may be holding the library.
+    write: Option<Sender<work::Write>>,
+    writer: Option<std::thread::JoinHandle<()>>,
+    /// Favorites on their way there.
+    favs: HashMap<u32, bool>,
     get: Sender<u32>,
     find: Sender<u32>,
     nudge: Sender<()>,
@@ -317,6 +324,8 @@ impl App {
         let (find, finds) = channel();
         let (nudge, nudges) = channel();
         let stop = Stop::default();
+        let (write, writes) = channel();
+        let writer = work::writes(data.clone(), writes, tell.clone(), cc.egui_ctx.clone());
         work::lists(data.clone(), asks, tell.clone(), cc.egui_ctx.clone());
         work::watch(data.clone(), checks, tell.clone(), cc.egui_ctx.clone());
         work::downloads(data.clone(), gets, stop.clone(), tell.clone(), cc.egui_ctx.clone());
@@ -340,6 +349,9 @@ impl App {
             data,
             ask,
             check,
+            write: Some(write),
+            writer: Some(writer),
+            favs: HashMap::new(),
             get,
             find,
             nudge,
@@ -537,6 +549,7 @@ impl App {
                     self.listed = true;
                 }
                 Told::List(..) => {}
+                Told::Wrote(then) => then(self),
                 Told::Home(rails) => self.home.hear(rails),
                 Told::Facet(f, v) => {
                     self.facets.insert(f, v);
@@ -601,7 +614,7 @@ impl App {
         }
         let want: Vec<u32> = ids.iter().copied().filter(|id| !self.rows.contains_key(id)).collect();
         if !want.is_empty() {
-            for g in db::games(&self.db, &want).unwrap_or_default() {
+            for g in self.games(&want) {
                 self.rows.insert(g.id, g);
             }
         }
@@ -667,12 +680,46 @@ impl App {
     }
 
     fn favorite(&mut self, g: &Game) {
-        let _ = self.db.execute("UPDATE game SET fav=1-fav WHERE id=?", [g.id]);
-        self.rows.remove(&g.id);
-        self.say(if g.fav { "Removed from favorites" } else { "Added to favorites" });
-        if self.query.shelf == Shelf::Favorites {
-            self.relist();
+        let (id, fav) = (g.id, !g.fav);
+        self.favs.insert(id, fav);
+        if let Some(g) = self.rows.get_mut(&id) {
+            g.fav = fav;
         }
+        self.say(if fav { "Added to favorites" } else { "Removed from favorites" });
+        let sql = move |db: &Connection| Ok(db.execute("UPDATE game SET fav=? WHERE id=?", rusqlite::params![fav, id])?);
+        self.write(sql, move |app, _| {
+            // It may have been pressed again since.
+            if app.favs.get(&id) == Some(&fav) {
+                app.favs.remove(&id);
+            }
+            if app.query.shelf == Shelf::Favorites {
+                app.relist();
+            }
+        });
+    }
+
+    /// Changes the library without waiting for it. `then` follows, unless it failed, which is said.
+    fn write<T: Send + 'static>(
+        &mut self,
+        what: impl FnOnce(&Connection) -> anyhow::Result<T> + Send + 'static,
+        then: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        let job: work::Write = Box::new(move |db| {
+            let how = what(db);
+            Box::new(move |app| match how {
+                Ok(v) => then(app, v),
+                Err(e) => app.say(e.to_string()),
+            })
+        });
+        if let Some(w) = &self.write {
+            let _ = w.send(job);
+        }
+    }
+
+    fn games(&self, ids: &[u32]) -> Vec<Game> {
+        let mut all = db::games(&self.db, ids).unwrap_or_default();
+        all.iter_mut().for_each(|g| g.fav = self.favs.get(&g.id).copied().unwrap_or(g.fav));
+        all
     }
 
     /// What's selected, to tell whether a press moved anything.
@@ -1333,6 +1380,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         crate::running::holds(false);
+        self.write = None;
+        self.writer.take().map(std::thread::JoinHandle::join);
         if self.leaving.is_none() {
             crate::update::settle(&self.data);
         }

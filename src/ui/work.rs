@@ -190,3 +190,18 @@ pub fn updates(data: PathBuf, nudges: Receiver<()>, tell: Sender<Told>, ctx: Con
         }
     });
 }
+
+/// Changes the library, and returns what follows on screen.
+pub(super) type Write = Box<dyn FnOnce(&rusqlite::Connection) -> Box<dyn FnOnce(&mut App) + Send> + Send>;
+
+/// Makes the user's changes in order, waiting as long as it takes for whatever else is writing.
+pub(super) fn writes(data: PathBuf, jobs: Receiver<Write>, tell: Sender<Told>, ctx: Context) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let Ok(db) = db::open(&data) else { return };
+        let _ = db.busy_timeout(Duration::from_secs(600));
+        for job in jobs {
+            let _ = tell.send(Told::Wrote(job(&db)));
+            ctx.request_repaint();
+        }
+    })
+}

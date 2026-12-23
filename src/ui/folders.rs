@@ -94,7 +94,7 @@ impl App {
 
     fn pick_folder(&mut self, i: usize) {
         let View::Folders(place, _) = &self.view else { return };
-        let done = match place {
+        let (how, p, said) = match place {
             List(all) => match all.get(i) {
                 Some((p, local)) => return self.view = View::Folders(One(p.clone(), *local), 0),
                 None => return self.seek(None),
@@ -116,19 +116,23 @@ impl App {
                 }
                 return self.view = View::Folders(Kind(p), 0);
             }
-            Kind(p) => tag::add_folder(&self.db, p, i == 0).map(|()| "Added. Looking for games there"),
-            One(p, true) if i == 0 => tag::prefer_folder(&self.db, p).map(|()| "Downloads go there from now on"),
-            One(p, _) => tag::remove_folder(&self.db, p).map(|()| "Removed from Deck. Its files are untouched"),
+            Kind(p) => (0, p.clone(), "Added. Looking for games there"),
+            One(p, true) if i == 0 => (1, p.clone(), "Downloads go there from now on"),
+            One(p, _) => (2, p.clone(), "Removed from Deck. Its files are untouched"),
         };
-        match done {
-            Ok(what) => {
-                self.say(what);
-                let _ = self.check.send(Check::Files);
-                let _ = self.tell.send(Told::Changed);
-                self.folders();
+        let what = move |db: &rusqlite::Connection| match how {
+            0 => tag::add_folder(db, &p, i == 0),
+            1 => tag::prefer_folder(db, &p),
+            _ => tag::remove_folder(db, &p),
+        };
+        self.write(what, move |app, ()| {
+            app.say(said);
+            let _ = app.check.send(Check::Files);
+            let _ = app.tell.send(Told::Changed);
+            if matches!(app.view, View::Folders(..)) {
+                app.folders();
             }
-            Err(e) => self.say(e.to_string()),
-        }
+        });
     }
 
     pub(super) fn draw_folders(&mut self, ui: &mut Ui, full: Rect) {

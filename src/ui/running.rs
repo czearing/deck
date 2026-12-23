@@ -115,7 +115,8 @@ impl App {
                 let _ = self.watch.send(Watch::Ours(g.id));
                 // Its saves are in this one now, so installing another later changes nothing by itself.
                 if !program {
-                    let _ = emu::choose(&self.db, &g.system, &ready.key);
+                    let (system, key) = (g.system.clone(), ready.key.clone());
+                    self.write(move |db| emu::choose(db, &system, &key), |_, ()| {});
                 }
             }
             Err(e) => {
@@ -238,9 +239,12 @@ impl App {
         self.running = id.and_then(|id| {
             self.db.query_row("SELECT title FROM game WHERE id=?", [id], |r| Ok(Running { id, title: r.get(0)? })).ok()
         });
-        for r in was.iter().chain(&self.running) {
-            let _ = self.db.execute("UPDATE game SET played=unixepoch() WHERE id=?", [r.id]);
-            self.rows.remove(&r.id);
+        let ids: Vec<u32> = was.iter().chain(&self.running).map(|r| r.id).collect();
+        for id in ids {
+            self.write(move |db| Ok(db.execute("UPDATE game SET played=unixepoch() WHERE id=?", [id])?), move |app, _| {
+                app.refresh(id);
+                app.relist();
+            });
         }
         if let Some(r) = was.filter(|r| Some(r.id) != id) {
             self.send_save(r.id);
