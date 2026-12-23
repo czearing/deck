@@ -36,6 +36,11 @@ pub fn glide(from: &mut f32, to: f32, ui: &Ui) {
 }
 
 impl Home {
+    /// The row and place in it that's selected.
+    pub fn place(&self) -> (usize, usize) {
+        (self.at, self.rows.get(self.at).map_or(0, |r| r.at))
+    }
+
     /// Takes new rows, leaving the selection where it was.
     pub fn hear(&mut self, rails: Vec<Rail>) {
         let was = std::mem::take(&mut self.rows);

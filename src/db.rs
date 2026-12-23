@@ -2,6 +2,7 @@
 //! for the few cards on screen, so a million games browse like a thousand.
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
@@ -128,6 +129,20 @@ pub fn open(dir: &Path) -> Result<Connection> {
         tx.execute_batch("PRAGMA user_version=6")?;
         tx.commit()?;
     }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 7 {
+        // Games nothing was found for are looked up again, now that more of them can be.
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE game ADD tags TEXT;
+            CREATE INDEX g_tags ON game(id) WHERE tags<>'';
+            CREATE INDEX g_untagged ON game(id) WHERE system='STEAM' AND tags IS NULL;
+            CREATE INDEX g_missed ON game(looked) WHERE score IS NULL AND looked>0 AND system<>'STEAM' AND hidden=0;
+            UPDATE game SET looked=0 WHERE score IS NULL AND looked>0 AND system<>'STEAM';
+            UPDATE game SET summary=replace(summary,'\\[','[') WHERE looked<>0 AND summary LIKE '%\\[%';
+            PRAGMA user_version=7;
+            COMMIT;",
+        )?;
+    }
     db.execute_batch("CREATE INDEX IF NOT EXISTS g_unseen ON game(rank) WHERE looked<=0")?;
     borrow_known(&db, dir)?;
     Ok(db)
@@ -225,6 +240,8 @@ pub enum Shelf {
     All,
     Recent,
     Favorites,
+    /// Games like one of them.
+    Like(u32),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -486,6 +503,7 @@ impl Catalog {
             Shelf::Recent => {
                 Some(ids(db, "SELECT id FROM game WHERE played>0 ORDER BY played DESC LIMIT 200", params![])?)
             }
+            Shelf::Like(id) => Some(alike(db, id, 200)?),
             Shelf::Favorites => {
                 sets.push(set(db, "SELECT id FROM game WHERE fav>0", params![])?);
                 None
@@ -556,6 +574,70 @@ fn picks(db: &Connection, f: Facet, v: &str, day: u64, seen: &mut Vec<String>) -
     Ok(out)
 }
 
+/// Games like this one, closest first.
+pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
+    let sql = "SELECT sort,COALESCE(tags,''),system,genre,developer,series,year FROM game WHERE id=?";
+    type One = (String, String, String, Option<String>, Option<String>, Option<String>, Option<i64>);
+    let (sort, tags, system, genre, developer, series, year): One = db.query_row(sql, [id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+    })?;
+    let mut near: Vec<(f64, u32, String)> = Vec::new();
+    if !tags.is_empty() {
+        near = by_tags(db, id, &tags)?;
+    } else {
+        // Without players' tags: its series, its makers' other games, and its genre on the same system around that time.
+        let sql = "SELECT id,sort,rank,series=?1 AND ?1<>'',developer=?2 AND ?2<>'',genre=?3 AND ?3<>'',abs(year-?4) FROM game
+            WHERE hidden=0 AND id<>?6 AND id IN (
+                SELECT * FROM (SELECT id FROM game WHERE series=?1 AND hidden=0 LIMIT 200)
+                UNION SELECT * FROM (SELECT id FROM game WHERE developer=?2 AND hidden=0 LIMIT 500)
+                UNION SELECT * FROM (SELECT id FROM game WHERE system=?5 AND rank IS NOT NULL AND hidden=0 ORDER BY rank DESC LIMIT 1500))";
+        let mut q = db.prepare_cached(sql)?;
+        let mut rows = q.query(params![series, developer, genre, year, system, id])?;
+        while let Some(r) = rows.next()? {
+            let on = |i| -> Result<f64> { Ok(r.get::<_, Option<bool>>(i)?.unwrap_or(false) as u8 as f64) };
+            let (series, maker, genre) = (on(3)?, on(4)?, on(5)?);
+            let years = r.get::<_, Option<i64>>(6)?.unwrap_or(10).min(10) as f64;
+            let close = series * 3.0 + maker + genre * 2.0 - years * 0.1;
+            if series > 0.0 || genre > 0.0 {
+                near.push((close + r.get::<_, Option<i64>>(2)?.unwrap_or(500) as f64 / 400.0, r.get(0)?, r.get(1)?));
+            }
+        }
+    }
+    near.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut seen = HashSet::from([sort]);
+    Ok(near.into_iter().filter(|n| seen.insert(n.2.clone())).take(most).map(|n| n.1).collect())
+}
+
+/// Compares what players on Steam say each game is. A tag few games have says more than one most do.
+fn by_tags(db: &Connection, id: u32, own: &str) -> Result<Vec<(f64, u32, String)>> {
+    const FLOOR: f64 = 0.25;
+    let read = |tags: &str| -> Vec<(u32, f64)> {
+        let all = tags.split(',').filter_map(|t| t.split_once(':'));
+        let all: Vec<(u32, f64)> = all.filter_map(|(t, w)| Some((t.parse().ok()?, w.parse().ok()?))).collect();
+        let top = all.iter().map(|t| t.1).fold(1.0, f64::max);
+        all.into_iter().map(|(t, w)| (t, (w / top).sqrt())).collect()
+    };
+    let mut q = db.prepare_cached("SELECT id,sort,tags FROM game WHERE tags<>'' AND hidden=0")?;
+    let all: Vec<(u32, String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let mut all: Vec<_> = all.into_iter().map(|(id, sort, tags)| (id, sort, read(&tags))).collect();
+    let mut count: HashMap<u32, f64> = HashMap::new();
+    all.iter().flat_map(|g| &g.2).for_each(|t| *count.entry(t.0).or_default() += 1.0);
+    let n = all.len() as f64 + 1.0;
+    let weigh = |tags: &mut Vec<(u32, f64)>| {
+        tags.iter_mut().for_each(|t| t.1 *= (n / count.get(&t.0).unwrap_or(&1.0)).ln());
+        let long = tags.iter().map(|t| t.1 * t.1).sum::<f64>().sqrt().max(1e-9);
+        tags.iter_mut().for_each(|t| t.1 /= long);
+    };
+    let mut own = read(own);
+    weigh(&mut own);
+    let own: HashMap<u32, f64> = own.into_iter().collect();
+    all.iter_mut().for_each(|g| weigh(&mut g.2));
+    let near = all.into_iter().filter(|g| g.0 != id).map(|(id, sort, tags)| {
+        (tags.iter().map(|t| t.1 * own.get(&t.0).unwrap_or(&0.0)).sum::<f64>(), id, sort)
+    });
+    Ok(near.filter(|g| g.0 >= FLOOR).collect())
+}
+
 /// The home screen: what you're playing, then the best, the new and a way into the rest.
 pub fn home(db: &Connection, day: u64) -> Result<Vec<Rail>> {
     let mut out: Vec<Rail> = Vec::new();
@@ -571,13 +653,17 @@ pub fn home(db: &Connection, day: u64) -> Result<Vec<Rail>> {
     let mut seen: Vec<String> = games(db, &top)?.iter().map(|g| sort_key(&g.title)).collect();
     let best = seen.clone();
     let playing = list("played>0 ORDER BY played DESC")?;
-    let last = games(db, &playing[..playing.len().min(1)])?.pop();
+    let recent = games(db, &playing[..playing.len().min(6)])?;
     out.push(Rail { title: "Continue playing".into(), ids: playing, all: query(Shelf::Recent, vec![]) });
-    if let Some((g, genre)) = last.as_ref().and_then(|g| Some((g, g.genre.clone()?))) {
-        seen.push(sort_key(&g.title));
-        let ids = picks(db, Facet::Genre, &genre, day + 1, &mut seen)?;
-        let all = query(Shelf::All, vec![(Facet::Genre, genre)]);
-        out.push(Rail { title: format!("Because you played {}", g.title), ids, all });
+    // The last game with enough like it.
+    for g in recent {
+        let ids = alike(db, g.id, ROW)?;
+        if ids.len() >= 5 {
+            seen.push(sort_key(&g.title));
+            seen.extend(games(db, &ids)?.iter().map(|g| sort_key(&g.title)));
+            out.push(Rail { title: format!("Because you played {}", g.title), ids, all: query(Shelf::Like(g.id), vec![]) });
+            break;
+        }
     }
     out.push(Rail { title: "Top rated".into(), ids: top, all: sorted(0) });
     for (title, sql, sort) in [

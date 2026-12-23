@@ -63,6 +63,20 @@ enum Spot {
 }
 
 impl Page {
+    /// What's selected here, or in what's open over it.
+    pub fn place(&self) -> [usize; 4] {
+        let (over, at) = match &self.over {
+            Over::No => return [1, 0, self.at.0, self.at.1],
+            Over::Shot(at) => (1, *at),
+            Over::Read(_, y) => (2, *y as usize),
+            Over::More(at) => (3, *at),
+            Over::Swap(at) => (4, *at),
+            Over::Need(at, _) => (5, *at),
+            Over::Versions(at) => (6, *at),
+        };
+        [1, over, 0, at]
+    }
+
     /// Keeps the focus on something that's still there.
     fn clamp(&mut self) {
         let rows = self.spots();
@@ -125,12 +139,15 @@ const UPDATE: &str = "Restart Deck to update";
 const RESUME: &str = "Resume game";
 const QUIT: &str = "Quit game";
 
-fn power_menu(updated: bool, running: bool) -> Vec<&'static str> {
+const SOUND: &str = "Turn sounds on";
+const QUIET: &str = "Turn sounds off";
+
+fn power_menu(updated: bool, running: bool, sounds: bool) -> Vec<&'static str> {
     let mut v = if running { vec![RESUME, QUIT] } else { vec![] };
     if updated {
         v.push(UPDATE);
     }
-    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Look for new games", "Close Deck"]);
+    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Look for new games", if sounds { QUIET } else { SOUND }, "Close Deck"]);
     if device::CAN_BOOT {
         v.push("Start with this device");
     }
@@ -820,7 +837,7 @@ impl App {
     }
 
     fn powers(&self) -> Vec<&'static str> {
-        power_menu(self.updated.is_some(), self.running.is_some())
+        power_menu(self.updated.is_some(), self.running.is_some(), self.sounds.on)
     }
 
     fn do_power(&mut self, i: usize, ctx: &Context) {
@@ -860,6 +877,7 @@ impl App {
                 self.say("Looking for new games");
                 Ok(())
             }
+            SOUND | QUIET => self.sounds.turn().map_err(Into::into),
             "Close Deck" => {
                 device::desktop();
                 ctx.send_viewport_cmd(ViewportCommand::Close);

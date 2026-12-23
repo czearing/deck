@@ -4,6 +4,7 @@ mod running;
 mod work;
 
 use crate::art::{Art, Size};
+use crate::sound::{Sound, Sounds};
 use crate::db::{self, Catalog, Detail, Facet, Game, Query, Rail, Review, Shelf};
 use crate::device;
 use crate::input::{Act, Input};
@@ -87,6 +88,8 @@ enum Told {
     Updated(u64),
 }
 
+const SHELVES: [Shelf; 4] = [Shelf::Home, Shelf::All, Shelf::Recent, Shelf::Favorites];
+
 enum View {
     Grid,
     Game(Box<Page>),
@@ -124,6 +127,7 @@ pub struct App {
     art: Art,
     icon: TextureHandle,
     input: Input,
+    sounds: Sounds,
     query: Query,
     asked: u64,
     ids: Vec<u32>,
@@ -305,6 +309,7 @@ impl App {
             art: Art::new(&cc.egui_ctx, &data),
             icon,
             db,
+            sounds: Sounds::new(&data),
             data,
             ask,
             check,
@@ -605,7 +610,7 @@ impl App {
 
     /// Letters only follow each other when the list is A–Z.
     fn by_letter(&self) -> bool {
-        self.query.sort() == 3 && !matches!(self.query.shelf, Shelf::Home | Shelf::Recent) && self.query.text.is_empty()
+        self.query.sort() == 3 && !matches!(self.query.shelf, Shelf::Home | Shelf::Recent | Shelf::Like(_)) && self.query.text.is_empty()
     }
 
     fn letter(&mut self, forward: bool) {
@@ -635,7 +640,35 @@ impl App {
         }
     }
 
+    /// What's selected, to tell whether a press moved anything.
+    fn place(&self) -> [usize; 4] {
+        match &self.view {
+            View::Grid => {
+                let shelf = SHELVES.iter().position(|s| *s == self.query.shelf).unwrap_or(SHELVES.len());
+                let (row, at) = if self.at_home() { self.home.place() } else { (0, self.at) };
+                [0, shelf, row, at]
+            }
+            View::Game(p) => p.place(),
+            View::Filter { facet, at, .. } => [2, 0, *facet, *at],
+            View::Search { row, col } => [3, 0, *row, *col],
+            View::Power(at) => [4, 0, 0, *at],
+        }
+    }
+
     fn act(&mut self, a: Act, ctx: &Context) {
+        let was = self.place();
+        self.react(a, ctx);
+        let sound = match a {
+            Act::Ok | Act::Search | Act::Filter | Act::Power | Act::Favorite => Sound::Ok,
+            Act::Back => Sound::Back,
+            _ if self.place() == was => return,
+            _ if self.input.run > 0 => Sound::Glide,
+            _ => Sound::Move,
+        };
+        self.sounds.play(sound);
+    }
+
+    fn react(&mut self, a: Act, ctx: &Context) {
         match self.view {
             View::Search { row, col } => self.act_search(a, row, col),
             _ if a == Act::Search && !matches!(self.view, View::Power(_)) => self.view = View::Search { row: 1, col: 0 },
@@ -745,9 +778,8 @@ impl App {
                 self.want_facet(0);
             }
             Act::PrevShelf | Act::NextShelf => {
-                let all = [Shelf::Home, Shelf::All, Shelf::Recent, Shelf::Favorites];
-                let i = all.iter().position(|s| *s == self.query.shelf).unwrap_or(0);
-                let shelf = all[(i + if a == Act::NextShelf { 1 } else { 3 }) % 4];
+                let i = SHELVES.iter().position(|s| *s == self.query.shelf).unwrap_or(0);
+                let shelf = SHELVES[(i + if a == Act::NextShelf { 1 } else { 3 }) % 4];
                 self.trail.clear();
                 self.show(Query { shelf, ..Default::default() });
             }
@@ -892,6 +924,12 @@ impl App {
             n => format!("{} games", commas(n)),
         };
         let mut x = line(&p, pos2(left, full.top() + 78.0), &count, plain(14.0), TEXT_2, 300.0).right() + 14.0;
+        if let Shelf::Like(id) = self.query.shelf {
+            self.need(&[id]);
+            if let Some(g) = self.rows.get(&id) {
+                x = line(&p, pos2(x, full.top() + 78.0), &format!("Like {}", g.title), plain(14.0), TEXT_2, 400.0).right() + 14.0;
+            }
+        }
         for (f, v) in self.query.tags.clone() {
             let name = if f == Facet::System { system(&v).to_string() } else { v };
             let g = p.layout_no_wrap(name, plain(13.0), ACCENT);
@@ -929,7 +967,7 @@ impl App {
             }
             Shelf::Recent => ("Nothing played yet", "Games you play wait here, where you left them.".into()),
             Shelf::Favorites => ("No favorites yet", format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
-            Shelf::Home | Shelf::All => {
+            Shelf::Home | Shelf::All | Shelf::Like(_) => {
                 let at: Vec<_> = tag::roots(&self.data).iter().map(|r| r.display().to_string()).collect();
                 ("No games yet", format!("Put games in {}, or sign in to Steam.", at.join(" or ")))
             }

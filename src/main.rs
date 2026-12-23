@@ -9,6 +9,7 @@ mod look;
 mod running;
 #[cfg(feature = "script")]
 mod script;
+mod sound;
 mod steam;
 mod tag;
 mod ui;

@@ -48,6 +48,8 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 **One game, every version** — languages, revisions, translations and hacks with the same title show up as one game.
 **Versions** on its page picks which one to play, and Deck remembers.
 
+**Sounds** — soft ticks as you move around. **Power → Turn sounds off** silences them.
+
 **Retro** — Put unzipped games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac, and install the emulators you like.
 Deck finds them, starts each game full screen in the right one, and pauses, resumes, and quits it like any other game.
 [RetroArch](https://www.retroarch.com/?page=platforms) alone covers most systems, and Deck adds the cores it needs.

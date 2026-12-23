@@ -5,9 +5,12 @@ use crate::web::fetch;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::time::Duration;
 
 const MONTH: i64 = 30 * 86_400;
+/// How long until a game nothing was found for is tried again.
+const AGAIN: i64 = 3 * MONTH;
 const DESCRIBED: i64 = -1;
 /// Between requests, to go easy on the sites.
 const GAP: Duration = Duration::from_millis(1500);
@@ -46,11 +49,13 @@ pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, b
     const PLAYED: &str = "SELECT id FROM game WHERE id IN (SELECT id FROM game WHERE played>0 UNION SELECT id FROM game
         WHERE fav>0) AND looked<=0 AND state<>0 AND hidden=0 ORDER BY played DESC LIMIT 1";
     const REST: &str = "SELECT id FROM game WHERE looked<=0 AND state<>0 AND hidden=0 ORDER BY rank DESC LIMIT 1";
+    const MISSED: &str = "SELECT id FROM game WHERE score IS NULL AND looked>0 AND looked<unixepoch()-?1 AND system<>'STEAM'
+        AND hidden=0 ORDER BY looked LIMIT 1";
     let mut tries = 0;
     loop {
         ready();
         let bare: Vec<(u32, String)> = db
-            .prepare_cached("SELECT id,substr(path,7) FROM game WHERE system='STEAM' AND looked=0 LIMIT 100")?
+            .prepare_cached("SELECT id,substr(path,7) FROM game WHERE system='STEAM' AND tags IS NULL LIMIT 100")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut next: Option<u32> = None;
@@ -59,7 +64,10 @@ pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, b
                 next = db.prepare_cached(sql)?.query_row([], |r| r.get(0)).optional()?;
             }
         }
-        let Some(id) = next else { return Ok(()) };
+        if next.is_none() {
+            next = db.prepare_cached(MISSED)?.query_row([AGAIN], |r| r.get(0)).optional()?;
+        }
+        let Some(id) = next.or(bare.first().map(|b| b.0)) else { return Ok(()) };
         let how = if bare.is_empty() { up(db, id).map(Some) } else { describe(db, &bare).map(|_| None) };
         match how {
             Ok(found) => {
@@ -78,7 +86,7 @@ pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, b
                 );
                 // One the site can't answer mustn't hold up the rest. Opening it tries again.
                 if !away && tries >= 3 && bare.is_empty() {
-                    db.execute("UPDATE game SET looked=1 WHERE id=?", [id])?;
+                    db.execute("UPDATE game SET looked=? WHERE id=?", params![now() - MONTH - 1, id])?;
                     tries = 0;
                 }
                 std::thread::sleep(Duration::from_secs(if away { 60 << tries.min(5) } else { 10 }));
@@ -87,20 +95,24 @@ pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, b
     }
 }
 
-/// Steam's descriptions and screenshots, for up to a hundred games in one request.
+/// Steam's descriptions, screenshots and players' tags, for up to a hundred games in one request.
 fn describe(db: &Connection, games: &[(u32, String)]) -> Result<()> {
     let ids: Vec<Value> = games.iter().filter_map(|g| Some(json!({ "appid": g.1.parse::<u32>().ok()? }))).collect();
     let ask = json!({
         "ids": ids,
         "context": { "language": "english", "country_code": "US" },
-        "data_request": { "include_basic_info": true, "include_screenshots": true, "include_full_description": true },
+        "data_request": { "include_basic_info": true, "include_screenshots": true, "include_full_description": true, "include_tag_count": 20 },
     });
     let url = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=";
     let v: Value = serde_json::from_slice(&fetch(&format!("{url}{}", crate::art::escape(&ask.to_string())))?)?;
     let items = v["response"]["store_items"].as_array().context("no games in Steam's answer")?;
     let tx = db.unchecked_transaction()?;
     for (id, app) in games {
+        let mut tags = String::new();
         if let Some(d) = items.iter().find(|d| d["appid"].as_u64().is_some_and(|n| n.to_string() == *app)) {
+            let all = d["tags"].as_array().into_iter().flatten();
+            let all = all.filter_map(|t| Some(format!("{}:{}", t["tagid"].as_u64()?, t["weight"].as_u64()?)));
+            tags = all.collect::<Vec<_>>().join(",");
             let s = |v: &Value| plain(&unmark(v.as_str().unwrap_or("")));
             // The long description often opens with the short one.
             let (short, long) = (s(&d["basic_info"]["short_description"]), s(&d["full_description_bbcode"]));
@@ -122,7 +134,10 @@ fn describe(db: &Connection, games: &[(u32, String)]) -> Result<()> {
                 params![(!said.is_empty()).then(|| said.join("\n\n")), shots.join("\n"), id],
             )?;
         }
-        tx.execute("UPDATE game SET looked=? WHERE id=?", params![DESCRIBED, id])?;
+        tx.execute(
+            "UPDATE game SET tags=?, looked=CASE WHEN looked>0 THEN looked ELSE ? END WHERE id=?",
+            params![tags, DESCRIBED, id],
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -322,10 +337,64 @@ fn key(title: &str) -> String {
     title.to_lowercase().replace('é', "e").replace('&', "and").chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// `key` without the owner's name some lists put in front.
-fn bare(title: &str) -> String {
-    let k = key(title);
-    ["waltdisneys", "disneys", "the"].iter().find_map(|p| k.strip_prefix(p)).unwrap_or(&k).to_string()
+/// A title as its words, with numbers all written one way and without the owner's name some lists put in front.
+fn terms(title: &str) -> Vec<String> {
+    const ROMAN: [&str; 9] = ["ii", "iii", "iv", "", "vi", "vii", "viii", "ix", ""];
+    let t = title.to_lowercase().replace(['é', 'è'], "e").replace(['ō', 'ô'], "o").replace('ū', "u").replace('&', " and ");
+    let t = t.replace(['\'', '’', '.'], "");
+    let t = ["walt disneys ", "disneys "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(&t);
+    let words = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && *w != "the");
+    words.map(|w| ROMAN.iter().position(|r| *r == w).map_or(w.to_string(), |n| (n + 2).to_string())).collect()
+}
+
+/// A title and its subtitle.
+fn halves(title: &str) -> (&str, &str) {
+    title.split_once(':').or_else(|| title.split_once(" - ")).map_or((title, ""), |(a, b)| (a.trim(), b.trim()))
+}
+
+/// How far apart two titles are, when they could be of one game: 0 is the same, and anything else needs the year to agree.
+fn apart(ours: &str, theirs: &str) -> Option<i64> {
+    let (a, b) = (terms(ours), terms(theirs));
+    if a.concat() == b.concat() {
+        return Some(0);
+    }
+    let digits = |v: &[String]| v.iter().filter(|w| w.starts_with(|c: char| c.is_ascii_digit())).cloned().collect::<Vec<_>>();
+    if digits(&a) != digits(&b) {
+        return None;
+    }
+    let ((h, t), (h2, t2)) = (halves(ours), halves(theirs));
+    let same = |x: &str, y: &str| !x.is_empty() && terms(x).concat() == terms(y).concat();
+    if (t2.is_empty() && same(h, theirs)) || (t.is_empty() && same(ours, h2)) {
+        return Some(1);
+    }
+    let shared = a.iter().filter(|w| b.contains(w)).count();
+    let all = a.len() + b.len() - shared;
+    if shared >= 3 && shared * 10 >= all * 7 {
+        return Some(2);
+    }
+    if same(t, theirs) || same(ours, t2) || (same(t, t2) && shared >= 3) {
+        return Some(3);
+    }
+    // A numbered game goes by different subtitles in different countries.
+    (same(h, h2) && !digits(&terms(h)).is_empty()).then_some(4)
+}
+
+/// The ways to ask for a title, likeliest first: the site finds nothing when a word is off.
+fn wordings(title: &str) -> Vec<String> {
+    let tidy = |s: &str| {
+        let s = s.replace(['é', 'É'], "e").replace(" '", " ").replace([':', '!', '?', ','], " ");
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (head, tail) = halves(title);
+    let mut out = vec![title.replace(':', "").replace(['é', 'É'], "e")];
+    let swap = if title.contains(" and ") { title.replace(" and ", " & ") } else { title.replace(" & ", " and ") };
+    for s in [title, head, tail, &swap] {
+        let s = tidy(s);
+        if s.len() > 3 && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 /// What follows each `mark`, up to `end`.
@@ -333,21 +402,11 @@ fn after<'a>(s: &'a str, mark: &'a str, end: char) -> impl Iterator<Item = &'a s
     s.split(mark).skip(1).filter_map(move |p| Some(p.split_once(end)?.0))
 }
 
+const SITE: &str = "https://backloggd.com";
+/// How many ratings make a score. `rank` already gives few of them little say.
+const FEWEST: u64 = 5;
+
 fn players(db: &Connection, id: u32, title: &str, system: &str, year: Option<i64>) -> Result<bool> {
-    const SITE: &str = "https://backloggd.com";
-    let query: String = title.replace(':', "").replace(['é', 'É'], "e");
-    let v: Value = serde_json::from_slice(&fetch(&format!("{SITE}/autocomplete.json?query={}", crate::art::escape(&query)))?)?;
-    let mut hits: Vec<(i64, &str, i64)> = v["suggestions"].as_array().context("no suggestions")?.iter()
-        .map(|s| &s["data"])
-        .filter(|d| bare(d["title"].as_str().unwrap_or("")) == bare(title))
-        .filter_map(|d| {
-            let of: Option<i64> = d["year"].as_str().and_then(|y| y.parse().ok());
-            // With no year to go by, the oldest is likeliest to be the original.
-            let off = year.map_or(of.unwrap_or(9999), |y| of.map_or(5, |o| (y - o).abs()));
-            Some((off, d["slug"].as_str()?, d["id"].as_i64()?))
-        })
-        .collect();
-    hits.sort();
     let near: &[&str] = match system {
         "GB" => &["gb", "gbc"],
         "GBC" => &["gbc", "gb"],
@@ -355,33 +414,70 @@ fn players(db: &Connection, id: u32, title: &str, system: &str, year: Option<i64
         "SNES" => &["snes", "sfam"],
         _ => &[slug(system)],
     };
-    for (_, game, number) in hits.into_iter().take(3) {
+    let mut tried: HashSet<String> = HashSet::new();
+    for query in wordings(title) {
+        for (game, number) in search(&query, title, year)? {
+            // A name shared by dozens of games isn't worth reading them all.
+            if tried.len() >= 12 {
+                return Ok(false);
+            }
+            if tried.insert(game.clone()) {
+                if let Some(found) = page(db, id, title, system, near, &game, number)? {
+                    return Ok(found);
+                }
+            }
+        }
         std::thread::sleep(GAP);
-        let page = String::from_utf8_lossy(&fetch(&format!("{SITE}/games/{game}/"))?).into_owned();
-        if !after(&page, "release_platform:", '/').any(|p| near.contains(&p)) {
-            continue;
-        }
-        let (mut n, mut sum) = (0u64, 0.0);
-        // Its ratings chart is drawn twice, for desktop and mobile.
-        let bars = after(&page, "data-tippy-content=\"", '"').filter_map(|b| b.split_once(" ★")?.0.split_once(" | "));
-        for (count, stars) in bars.take(10) {
-            let count: u64 = count.replace(',', "").parse().unwrap_or(0);
-            n += count;
-            sum += count as f64 * stars.parse::<f64>().unwrap_or(0.0);
-        }
-        std::thread::sleep(GAP);
-        let said = player_reviews(db, id, number)?;
-        fill_in(db, id, &page)?;
-        if n < 20 {
-            return Ok(said);
-        }
-        let score = (sum / n as f64 * 20.0).round() as i64;
-        let rates = format!("{n} players on Backloggd");
-        let rank = crate::tag::rank(system, title, Some((score, n as i64)));
-        db.execute("UPDATE game SET score=?, rates=?, rank=? WHERE id=?", params![score, rates, rank, id])?;
-        return Ok(true);
     }
     Ok(false)
+}
+
+/// Games on Backloggd that could be this one, likeliest first: its address and number.
+fn search(query: &str, title: &str, year: Option<i64>) -> Result<Vec<(String, i64)>> {
+    let v: Value = serde_json::from_slice(&fetch(&format!("{SITE}/autocomplete.json?query={}", crate::art::escape(query)))?)?;
+    let mut hits: Vec<(i64, i64, &str, i64)> = v["suggestions"].as_array().context("no suggestions")?.iter()
+        .map(|s| &s["data"])
+        .filter_map(|d| {
+            let apart = apart(title, d["title"].as_str()?)?;
+            let of: Option<i64> = d["year"].as_str().and_then(|y| y.parse().ok());
+            // With no year to go by, the oldest is likeliest to be the original.
+            let off = year.map_or(of.unwrap_or(9999), |y| of.map_or(5, |o| (y - o).abs()));
+            // The site may only have the year of the first of many ports, which a numbered title is safe without.
+            let numbered = terms(title).iter().skip(1).any(|w| w.parse::<u32>().is_ok());
+            let sure = apart == 0 || (apart == 1 && numbered) || year.is_none() || off <= 1;
+            sure.then_some((apart, off, d["slug"].as_str()?, d["id"].as_i64()?))
+        })
+        .collect();
+    hits.sort();
+    Ok(hits.into_iter().map(|h| (h.2.to_string(), h.3)).collect())
+}
+
+/// Takes what one of the site's pages says, unless that game was never on this system.
+fn page(db: &Connection, id: u32, title: &str, system: &str, near: &[&str], game: &str, number: i64) -> Result<Option<bool>> {
+    std::thread::sleep(GAP);
+    let page = String::from_utf8_lossy(&fetch(&format!("{SITE}/games/{game}/"))?).into_owned();
+    if !after(&page, "release_platform:", '/').any(|p| near.contains(&p)) {
+        return Ok(None);
+    }
+    let (mut n, mut sum) = (0u64, 0.0);
+    // Its ratings chart is drawn twice, for desktop and mobile.
+    let bars = after(&page, "data-tippy-content=\"", '"').filter_map(|b| b.split_once(" ★")?.0.split_once(" | "));
+    for (count, stars) in bars.take(10) {
+        let count: u64 = count.replace(',', "").parse().unwrap_or(0);
+        n += count;
+        sum += count as f64 * stars.parse::<f64>().unwrap_or(0.0);
+    }
+    std::thread::sleep(GAP);
+    let said = player_reviews(db, id, number)?;
+    fill_in(db, id, &page)?;
+    if n < FEWEST {
+        return Ok(Some(said));
+    }
+    let score = (sum / n as f64 * 20.0).round() as i64;
+    let rates = format!("{n} players on Backloggd");
+    let rank = crate::tag::rank(system, title, Some((score, n as i64)));
+    db.execute("UPDATE game SET score=?, rates=?, rank=? WHERE id=?", params![score, rates, rank, id])?;
+    Ok(Some(true))
 }
 
 /// Details the release database didn't have, from the game's page.
@@ -391,13 +487,15 @@ fn fill_in(db: &Connection, id: u32, page: &str) -> Result<()> {
     let link = |mark| after(page, mark, '<').next().and_then(|l| some(plain(l.split_once('>')?.1)));
     db.execute(
         "UPDATE game SET summary=COALESCE(summary,?1), genre=COALESCE(genre,?2), developer=COALESCE(developer,?3),
-        year=COALESCE(year,?4) WHERE id=?5 AND (summary IS NULL OR genre IS NULL OR developer IS NULL OR year IS NULL)",
+        year=COALESCE(year,?4), art=COALESCE(art,?6)
+        WHERE id=?5 AND (summary IS NULL OR genre IS NULL OR developer IS NULL OR year IS NULL OR art IS NULL)",
         params![
             summary.and_then(|s| some(plain(s.0))),
             link("/games/lib/popular/genre:").map(|g| crate::tag::genre(&g)),
             link("href=\"/company/"),
             after(page, "release_year:", '/').next().and_then(|y| y.parse::<i64>().ok()),
-            id
+            id,
+            page.split_once("card-img").and_then(|p| after(p.1, "data-src=\"", '"').next()).filter(|u| u.contains("/co")),
         ],
     )?;
     Ok(())
