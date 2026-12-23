@@ -54,6 +54,8 @@ impl App {
     /// Closes the running game, then starts `next` if there is one.
     pub(super) fn quit(&mut self, next: Option<Game>) {
         let Some(r) = &self.running else { return };
+        // It has to be moving to close, so it's no longer held still.
+        let _ = self.watch.send(Watch::Ours(r.app));
         running::quit(r.app);
         self.quitting = Some(Instant::now());
         self.next = next;

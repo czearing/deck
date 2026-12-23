@@ -24,6 +24,7 @@ pub struct Page {
     at: (usize, usize),
     pub over: Over,
     running: bool,
+    awake: bool,
     /// Deleting the save, or quitting, was asked for once.
     sure: bool,
     /// How far down the page is, and how far along its reviews and pictures are.
@@ -43,6 +44,8 @@ enum Spot {
     /// Takes it out of Continue; its save stays.
     Forget,
     Erase,
+    /// Whether it stands still while Deck is in front.
+    Awake,
     Text,
     Review(usize),
     Shot(usize),
@@ -73,6 +76,7 @@ impl Page {
         let gone = self.g.steam().is_some() || self.more.origin.is_some();
         [
             (self.running, Spot::Quit),
+            (self.g.steam().is_some() && self.g.local, Spot::Awake),
             (self.g.played > 0 && !self.running, Spot::Forget),
             (self.g.local && !self.running && gone, Spot::Remove),
             (self.saved, Spot::Erase),
@@ -159,7 +163,8 @@ impl App {
         if look::due(more.looked) {
             let _ = self.find.send(g.id);
         }
-        self.view = View::Game(Box::new(Page { saved: self.has_save(g.id), running: self.is_running(g.id), g, more, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
+        let awake = g.steam().and_then(|a| a.parse().ok()).is_some_and(|a| crate::running::awake(&self.data, a));
+        self.view = View::Game(Box::new(Page { saved: self.has_save(g.id), running: self.is_running(g.id), awake, g, more, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
     }
 
     /// Plays a game that's here, and downloads one that isn't.
@@ -305,6 +310,15 @@ impl App {
                 self.say("Removed from Continue. Your save is kept.");
                 self.refresh(g.id);
                 self.relist();
+            }
+            Spot::Awake => {
+                if let Some(app) = g.steam().and_then(|a| a.parse().ok()) {
+                    page.awake = !page.awake;
+                    if let Err(e) = crate::running::set_awake(&self.data, app, page.awake) {
+                        self.say(format!("Couldn't keep that: {e}"));
+                    }
+                }
+                self.view = View::Game(page);
             }
             Spot::Quit if page.sure => self.quit(None),
             Spot::Erase | Spot::Quit if !page.sure => {
@@ -631,6 +645,8 @@ impl App {
                 .map(|s| match s {
                     Spot::Quit if page.sure => "Quit without saving?",
                     Spot::Quit => "Quit game",
+                    Spot::Awake if page.awake => "Behind Deck: keeps running",
+                    Spot::Awake => "Behind Deck: paused",
                     Spot::Forget => "Remove from Continue",
                     Spot::Erase if page.sure => "Delete it for good?",
                     Spot::Erase => "Delete save",

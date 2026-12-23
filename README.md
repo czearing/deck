@@ -53,7 +53,8 @@ In a game, **View + Menu** (Esc) pauses, and holding **RT** (Tab) fast forwards.
 and each system's controls. Your place is also kept every minute and whenever you pause.
 
 Deck comes back when a Steam game it started ends, however it was closed, unless you've moved on to something else. Switch to
-Deck while a game is running and it offers **Resume** and **Quit**, even for games started in Steam. Starting another game asks
+Deck while a game is running and it offers **Resume** and **Quit**, even for games started in Steam. The game stands still
+until you go back, so it doesn't hear the controller or use the battery; **More → Behind Deck** keeps an online one running. Starting another game asks
 about the first one, and opening Deck twice brings back the one already open.
 
 ## Building

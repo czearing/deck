@@ -368,7 +368,10 @@ impl App {
                 let _ = self.check.send(Check::Steam);
                 let _ = self.watch.send(crate::running::Watch::Look);
                 self.read = None;
-            } else if let Play::On(s) = &mut self.play {
+            } else {
+                let _ = self.watch.send(crate::running::Watch::Away);
+            }
+            if let (false, Play::On(s)) = (focused, &mut self.play) {
                 s.menu.get_or_insert(Menu::Main(0));
                 let _ = s.player.store();
             }
@@ -432,7 +435,11 @@ impl App {
 
     fn restart(&mut self, ctx: &Context) {
         match crate::update::restart() {
-            Ok(new) => self.leaving = Some((new, Instant::now())),
+            Ok(new) => {
+                // The new one holds the game from here.
+                crate::running::holds(false);
+                self.leaving = Some((new, Instant::now()));
+            }
             Err(e) => {
                 self.updated = None;
                 self.say(format!("Couldn't restart: {e}"));
@@ -447,6 +454,7 @@ impl App {
         let Some((new, since)) = &mut self.leaving else { return };
         if matches!(new.try_wait(), Ok(Some(_))) {
             self.leaving = None;
+            crate::running::holds(true);
             if let Some(n) = self.updated.take() {
                 if let Err(e) = crate::update::undo(&self.data, n) {
                     eprintln!("undo: {e:#}");
@@ -1245,6 +1253,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.play = Play::No;
+        crate::running::holds(false);
         if self.leaving.is_none() {
             crate::update::settle(&self.data);
         }

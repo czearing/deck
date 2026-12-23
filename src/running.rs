@@ -3,12 +3,16 @@
 use crate::{db, steam};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub enum Watch {
     /// Deck came to the front, so see what's running.
     Look,
+    /// Deck left the front.
+    Away,
     /// Deck started this game, or went back to it, and takes over again when it ends.
     Ours(u32),
     /// The one being started isn't wanted any more.
@@ -75,11 +79,72 @@ fn homes(data: &Path) -> Vec<(u32, PathBuf)> {
     steam::homes().into_iter().filter(|h| ids.contains(&h.0)).collect()
 }
 
+/// Games read the controller whatever is in front, so the running one stands still while Deck is.
+static FROZEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static DONE: AtomicBool = AtomicBool::new(false);
+
+fn freeze(data: &Path, pids: Vec<u32>) {
+    let mut all = FROZEN.lock().unwrap();
+    if all.is_empty() && !pids.is_empty() && !DONE.load(Relaxed) {
+        // Written first, so the next start can undo it if this Deck never gets to.
+        let list: Vec<String> = pids.iter().map(u32::to_string).collect();
+        if std::fs::write(data.join("frozen"), list.join("\n")).is_ok() {
+            pids.iter().for_each(|p| os::freeze(*p, true));
+            *all = pids;
+        }
+    }
+}
+
+/// Whether Deck may freeze games. Not once it's closing, as nothing would free them.
+pub fn holds(on: bool) {
+    let all = FROZEN.lock().unwrap();
+    DONE.store(!on, Relaxed);
+    drop(all);
+    if !on {
+        thaw();
+    }
+}
+
+pub fn thaw() {
+    FROZEN.lock().unwrap().drain(..).for_each(|p| os::freeze(p, false));
+}
+
+/// Frees what a Deck that crashed left standing still.
+fn recover(data: &Path) {
+    let note = data.join("frozen");
+    let list = std::fs::read_to_string(&note).unwrap_or_default();
+    list.lines().filter_map(|l| l.parse().ok()).for_each(|p| os::freeze(p, false));
+    let _ = std::fs::remove_file(note);
+}
+
+/// Whether a game carries on behind Deck, as online ones may need to.
+pub fn awake(data: &Path, app: u32) -> bool {
+    std::fs::read_to_string(data.join("awake.txt")).unwrap_or_default().lines().any(|l| l.trim().parse() == Ok(app))
+}
+
+pub fn set_awake(data: &Path, app: u32, on: bool) -> std::io::Result<()> {
+    let file = data.join("awake.txt");
+    let was = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut all: Vec<String> = was.lines().filter(|l| l.trim().parse() != Ok(app)).map(str::to_string).collect();
+    if on {
+        all.push(app.to_string());
+        thaw();
+    }
+    std::fs::write(file, all.join("\n"))
+}
+
 /// Tells of each change in what's running. Sleeps until asked while nothing is.
 pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + Send + 'static) {
     const STARTS: Duration = Duration::from_secs(180);
     const AWAY: u32 = 5;
+    // Time for a full-screen game to get out of the way first.
+    const LEAVES: Duration = Duration::from_millis(400);
     std::thread::spawn(move || {
+        recover(&data);
+        let me = std::process::id();
+        // The game has been in front, or was running before Deck looked: it isn't still opening.
+        let mut met = false;
+        let mut front: Option<Instant> = None;
         let mut now: Option<Found> = None;
         let mut ours: Option<u32> = None;
         let mut until: Option<Instant> = None;
@@ -89,12 +154,19 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
         loop {
             let ask = match (&now, until) {
                 (None, None) => asks.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                _ if front.is_some_and(|t| t.elapsed() < LEAVES * 2) => asks.recv_timeout(Duration::from_millis(250)),
                 _ => asks.recv_timeout(Duration::from_millis(if until.is_some() { 500 } else { 1000 })),
             };
             match ask {
                 Ok(Watch::Look) => {}
+                Ok(Watch::Away) => {
+                    thaw();
+                    (met, front) = (true, None);
+                    continue;
+                }
                 Ok(Watch::Ours(app)) => {
-                    (ours, away) = (Some(app), 0);
+                    thaw();
+                    (ours, away, met, front) = (Some(app), 0, false, None);
                     until = now.as_ref().is_none_or(|n| n.app != app).then(|| Instant::now() + STARTS);
                 }
                 Ok(Watch::Never) => (ours, until) = (None, None),
@@ -104,6 +176,20 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
             let asked = ask.is_ok();
             if until.is_some_and(|t| t < Instant::now()) {
                 until = None;
+            }
+            if now.is_some() {
+                if os::front_is(me) {
+                    let since = *front.get_or_insert_with(Instant::now);
+                    let app = now.as_ref().map_or(0, |n| n.app);
+                    if met && since.elapsed() >= LEAVES && FROZEN.lock().unwrap().is_empty() && !awake(&data, app) {
+                        // Asked for again, as a game can have started more programs since.
+                        let all = find(&games).into_iter().find(|f| f.app == app).map(|f| f.pids);
+                        freeze(&data, all.unwrap_or_default());
+                    }
+                } else {
+                    thaw();
+                    (met, front) = (true, None);
+                }
             }
             if !asked && until.is_none() && now.as_ref().is_some_and(Found::alive) {
                 away = if elsewhere(now.as_ref()) { away + 1 } else { 0 };
@@ -128,6 +214,8 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
             let (was, is) = (now.as_ref().map(|f| f.app), new.as_ref().map(|f| f.app));
             now = new;
             if was != is {
+                thaw();
+                (met, front) = (is.is_some() && is != ours, None);
                 tell(is);
                 if was.is_some() && was == ours {
                     if is.is_none() && away < AWAY {
@@ -156,6 +244,7 @@ fn pids(app: u32) -> Vec<u32> {
 
 /// Brings a running game to the front; false if it has no window to show.
 pub fn show(app: u32) -> bool {
+    thaw();
     os::raise(&pids(app))
 }
 
@@ -167,6 +256,7 @@ pub fn give_way() {
 /// Asks a game to close, and ends it if it hasn't after a while.
 pub fn quit(app: u32) {
     std::thread::spawn(move || {
+        thaw();
         let all = pids(app);
         os::close(&all);
         let since = Instant::now();
@@ -241,7 +331,7 @@ fn listen(bell: &Path) {
 #[cfg(windows)]
 mod os {
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::System::Threading::*;
@@ -346,6 +436,31 @@ mod os {
         Some((pid, path(pid)?))
     }
 
+    pub fn front_is(pid: u32) -> bool {
+        let mut at = 0;
+        // SAFETY: a null window gives pid 0.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut at) };
+        at == pid
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+
+    /// A game protected against tampering refuses, and carries on.
+    pub fn freeze(pid: u32, on: bool) {
+        // SAFETY: plain calls on a handle that's closed after.
+        unsafe {
+            let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid);
+            if !h.is_null() {
+                if on { NtSuspendProcess(h) } else { NtResumeProcess(h) };
+                CloseHandle(h);
+            }
+        }
+    }
+
     pub fn raise(pids: &[u32]) -> bool {
         // The frontmost of its windows comes first.
         let Some(w) = windows(pids).into_iter().next() else { return false };
@@ -422,6 +537,17 @@ mod os {
         Some((pid as u32, path(pid)?))
     }
 
+    pub fn front_is(pid: u32) -> bool {
+        // SAFETY: both may be called from any thread.
+        let at = unsafe { NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier()) };
+        at == Some(pid as i32)
+    }
+
+    pub fn freeze(pid: u32, on: bool) {
+        // SAFETY: a plain call.
+        unsafe { libc::kill(pid as i32, if on { libc::SIGSTOP } else { libc::SIGCONT }) };
+    }
+
     pub fn raise(pids: &[u32]) -> bool {
         // SAFETY: these may be called from any thread.
         pids.iter().any(|p| unsafe {
@@ -476,6 +602,12 @@ mod os {
     pub fn front() -> Option<(u32, PathBuf)> {
         None
     }
+
+    pub fn front_is(_: u32) -> bool {
+        false
+    }
+
+    pub fn freeze(_: u32, _: bool) {}
 
     pub fn raise(_: &[u32]) -> bool {
         false
