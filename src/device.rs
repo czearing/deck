@@ -18,6 +18,27 @@ pub fn clock() -> String {
     chrono::Local::now().format("%-I:%M %p").to_string()
 }
 
+/// How long until the clock changes.
+pub fn minute() -> std::time::Duration {
+    let ms = chrono::Local::now().timestamp_millis().rem_euclid(60_000) as u64;
+    std::time::Duration::from_millis(60_050 - ms)
+}
+
+/// Asks Windows to run Deck as cheaply as it can, for while something else is in front.
+pub fn spare(on: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::*;
+        const HOW: u32 = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let s = PROCESS_POWER_THROTTLING_STATE { Version: 1, ControlMask: HOW, StateMask: if on { HOW } else { 0 } };
+        let size = std::mem::size_of_val(&s) as u32;
+        // SAFETY: the state and its size go together.
+        unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const s).cast(), size) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
 /// Charge out of 100, and whether it's plugged in.
 pub fn battery() -> Option<(u8, bool)> {
     use starship_battery::{units::ratio::percent, Manager, State};

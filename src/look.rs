@@ -44,8 +44,8 @@ pub fn up(db: &Connection, id: u32) -> Result<bool> {
 /// Works through every game not looked up yet. `ready` holds it back until it's a good time, and `got` hears of each.
 pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, bool)) -> Result<()> {
     const PLAYED: &str = "SELECT id FROM game WHERE id IN (SELECT id FROM game WHERE played>0 UNION SELECT id FROM game
-        WHERE fav>0) AND looked<=0 AND state<>0 ORDER BY played DESC LIMIT 1";
-    const REST: &str = "SELECT id FROM game WHERE looked<=0 AND state<>0 ORDER BY rank DESC LIMIT 1";
+        WHERE fav>0) AND looked<=0 AND state<>0 AND hidden=0 ORDER BY played DESC LIMIT 1";
+    const REST: &str = "SELECT id FROM game WHERE looked<=0 AND state<>0 AND hidden=0 ORDER BY rank DESC LIMIT 1";
     let mut tries = 0;
     loop {
         ready();

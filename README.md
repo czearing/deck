@@ -42,6 +42,9 @@ to apply a pending update. If the new build fails to start, Deck restores the pr
 **Steam** — Deck reads your Steam library without an extra account or server. Switch back to Deck and the game pauses,
 even if you started it in Steam. Resume or quit from Deck, or set **More → Behind Deck** to **keeps running** for online games.
 
+**Hide what you don't play** — **More → Hide from Deck** takes a game out of every list. Hidden games are in
+**Sort and filter → Where → Hidden**, where the same menu brings them back.
+
 **Retro** — Put unzipped games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac. Deck downloads each system's
 emulator on first play and saves your place every minute and whenever you pause.
 
@@ -56,7 +59,7 @@ Create either file in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application
 - `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from.
 
 Choose **Power → Look for new games** to rescan. Deck fills in descriptions, ratings, and reviews from Steam and
-Backloggd as you browse. Run `deck fetch` to look up the whole library in one pass.
+Backloggd as you browse, and works through the rest while plugged in. Run `deck fetch` to look up the whole library in one pass.
 
 </details>
 

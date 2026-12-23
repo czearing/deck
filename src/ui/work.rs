@@ -94,7 +94,9 @@ pub fn downloads(data: PathBuf, gets: Receiver<u32>, stop: Stop, tell: Sender<To
                     if told.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
                         told = Some(Instant::now());
                         let _ = tell.send(Told::Getting(id, f));
-                        ctx.request_repaint();
+                        if ctx.input(|i| i.focused) {
+                            ctx.request_repaint();
+                        }
                     }
                     !stop.lock().unwrap().contains(&id)
                 })

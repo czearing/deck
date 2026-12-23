@@ -13,6 +13,8 @@ mod steam;
 mod tag;
 mod ui;
 mod update;
+#[cfg(windows)]
+mod xbox;
 
 use anyhow::Result;
 use std::path::Path;

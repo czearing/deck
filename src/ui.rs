@@ -152,7 +152,7 @@ pub struct App {
     tagging: u32,
     note: Option<(String, Instant)>,
     focused: bool,
-    /// Clock and charge, and when they were read.
+    /// Clock and charge, and when they're next read.
     status: String,
     read: Option<Instant>,
     #[cfg(feature = "script")]
@@ -365,11 +365,11 @@ impl App {
 
     /// Draws nothing while another app is in front, and otherwise only for input, news and the clock.
     fn rest(&mut self, ctx: &Context) {
-        const TICK: Duration = Duration::from_secs(30);
         let focused = cfg!(feature = "script") && std::env::var_os("DECK_FOCUS").is_none() || ctx.input(|i| i.focused);
         if focused != self.focused {
             self.focused = focused;
             self.input.focus(focused);
+            device::spare(!focused);
             if focused {
                 let _ = self.check.send(Check::Steam);
                 let _ = self.watch.send(crate::running::Watch::Look);
@@ -392,8 +392,8 @@ impl App {
             return;
         }
         self.renew(ctx);
-        if self.read.is_none_or(|t| t.elapsed() >= TICK) {
-            self.read = Some(Instant::now());
+        if self.read.is_none_or(|t| t <= Instant::now()) {
+            self.read = Some(Instant::now() + device::minute());
             let battery = device::battery();
             self.plugged = battery.is_none_or(|b| b.1);
             self.status = match battery {
@@ -402,17 +402,17 @@ impl App {
                 None => device::clock(),
             };
         }
-        ctx.request_repaint_after(TICK);
+        if let Some(t) = self.read {
+            ctx.request_repaint_after(t.saturating_duration_since(Instant::now()));
+        }
         if let Some(left) = self.note.as_ref().and_then(|n| Duration::from_secs(4).checked_sub(n.1.elapsed())) {
             ctx.request_repaint_after(left);
         }
     }
 
-    /// Games are looked up while Deck is in front: on battery, only while it's being used.
+    /// The library is looked up while Deck is in front and plugged in: on battery it would keep the Wi-Fi awake.
     fn settle(&mut self, focused: bool) {
-        const USED: Duration = Duration::from_secs(120);
-        let used = self.touched.is_some_and(|t| t.elapsed() < USED);
-        let calm = focused && self.alone() && (self.plugged || used);
+        let calm = focused && self.alone() && self.plugged;
         let mut on = self.calm.0.lock().unwrap();
         if *on != calm {
             *on = calm;

@@ -117,26 +117,77 @@ fn repeats(a: Act) -> bool {
 fn look(g: &Gilrs) -> Pads {
     let mut p = Pads::default();
     for (_, g) in g.gamepads() {
-        p.connected = true;
-        p.held.extend(PAD.iter().filter(|(b, _)| g.is_pressed(*b)).map(|p| p.1));
-        p.game |= GAME_PAD.iter().filter(|k| g.is_pressed(k.0)).fold(0, |b, k| b | 1 << k.1);
-        let (x, y) = (g.value(Axis::LeftStickX), g.value(Axis::LeftStickY));
+        p.add(|b| g.is_pressed(b), (g.value(Axis::LeftStickX), g.value(Axis::LeftStickY)));
+    }
+    p
+}
+
+impl Pads {
+    /// One controller, by its buttons and left stick.
+    fn add(&mut self, is: impl Fn(Button) -> bool, (x, y): (f32, f32)) {
+        self.connected = true;
+        self.held.extend(PAD.iter().filter(|(b, _)| is(*b)).map(|p| p.1));
+        self.game |= GAME_PAD.iter().filter(|k| is(k.0)).fold(0, |b, k| b | 1 << k.1);
         for (on, act, bit) in [
-            (g.is_pressed(Button::DPadLeft) || x < -0.55, Left, 6),
-            (g.is_pressed(Button::DPadRight) || x > 0.55, Right, 7),
+            (is(Button::DPadLeft) || x < -0.55, Left, 6),
+            (is(Button::DPadRight) || x > 0.55, Right, 7),
             (y > 0.55, Up, 4),
             (y < -0.55, Down, 5),
         ] {
             if on {
-                p.game |= 1 << bit;
-                if !p.held.contains(&act) {
-                    p.held.push(act);
+                self.game |= 1 << bit;
+                if !self.held.contains(&act) {
+                    self.held.push(act);
                 }
             }
         }
-        p.menu |= g.is_pressed(Button::Select) && g.is_pressed(Button::Start);
+        self.menu |= is(Button::Select) && is(Button::Start);
     }
-    p
+
+    /// Takes in how the controllers stand now, and returns whether anything changed.
+    fn turn(&mut self, mut new: Pads, awake: bool) -> bool {
+        let moved = new.held != self.held || new.game != self.game || new.connected != self.connected;
+        // Controllers can take a moment to be found again.
+        new.connected |= self.connected && self.since.is_some_and(|t| t.elapsed() <= QUIET);
+        new.taps = std::mem::take(&mut self.taps);
+        new.since = self.since;
+        // Another app in front, such as a Steam game, has the controller to itself.
+        if awake && self.since.is_none_or(|t| t.elapsed() > QUIET) {
+            new.taps.extend(new.held.iter().copied().filter(|a| !self.held.contains(a)));
+        }
+        *self = new;
+        moved && awake
+    }
+}
+
+/// Follows Xbox-style controllers while Deck is in front, slowly when nobody touches them. Returns when that's over:
+/// something was plugged in or taken out, or there's a controller only the general service can read.
+#[cfg(windows)]
+fn follow(pads: crate::xbox::Pads, share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
+    let (mut used, mut checked) = (Instant::now(), Instant::now());
+    while awake.load(Relaxed) {
+        let Some(now) = pads.read() else { return };
+        let mut new = Pads::default();
+        now.iter().for_each(|p| new.add(|b| p.is(b), p.stick()));
+        if !new.held.is_empty() {
+            used = Instant::now();
+        }
+        if share.lock().unwrap().turn(new, awake.load(Relaxed)) {
+            moved();
+        }
+        if checked.elapsed() > Duration::from_secs(2) {
+            if pads.stale() {
+                return;
+            }
+            checked = Instant::now();
+        }
+        let rest = match used.elapsed().as_secs() {
+            _ if pads.is_empty() => 1000,
+            0..10 => 8,
+            _ => 40,
+        };
+        std::thread::park_timeout(Duration::from_millis(rest));
+    }
 }
 
 impl Input {
@@ -146,6 +197,8 @@ impl Input {
         let (share, awake, ctx) = (pads.clone(), focused.clone(), ctx.clone());
         let thread = std::thread::spawn(move || {
             let mut g = Gilrs::new();
+            #[cfg(windows)]
+            let mut opened = Some(Instant::now());
             loop {
                 // Nothing is looked at while another app is in front.
                 if POLLS && !awake.load(Relaxed) {
@@ -155,6 +208,23 @@ impl Input {
                         std::thread::park();
                     }
                     g = Gilrs::new();
+                    #[cfg(windows)]
+                    {
+                        opened = Some(Instant::now());
+                    }
+                }
+                // By now every controller has been found.
+                #[cfg(windows)]
+                if opened.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                    let all = g.as_ref().map_or(0, |g| g.gamepads().count());
+                    opened = None;
+                    if let Some(pads) = crate::xbox::Pads::open(all) {
+                        drop(g);
+                        follow(pads, &share, &awake, || ctx.request_repaint());
+                        g = Gilrs::new();
+                        opened = Some(Instant::now());
+                        continue;
+                    }
                 }
                 let Result::Ok(g) = &mut g else {
                     if !POLLS {
@@ -164,21 +234,7 @@ impl Input {
                     g = Gilrs::new();
                     continue;
                 };
-                let mut new = look(g);
-                let mut p = share.lock().unwrap();
-                let moved = new.held != p.held || new.game != p.game || new.connected != p.connected;
-                // Controllers can take a moment to be found again.
-                new.connected |= p.connected && p.since.is_some_and(|t| t.elapsed() <= QUIET);
-                new.taps = std::mem::take(&mut p.taps);
-                new.since = p.since;
-                let pressed: Vec<Act> = new.held.iter().copied().filter(|a| !p.held.contains(a)).collect();
-                // Another app in front, such as a Steam game, has the controller to itself.
-                if awake.load(Relaxed) && p.since.is_none_or(|t| t.elapsed() > QUIET) {
-                    new.taps.extend(pressed);
-                }
-                *p = new;
-                drop(p);
-                if moved && awake.load(Relaxed) {
+                if share.lock().unwrap().turn(look(g), awake.load(Relaxed)) {
                     ctx.request_repaint();
                 }
                 g.next_event_blocking(POLLS.then_some(Duration::from_secs(1)));

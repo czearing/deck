@@ -43,6 +43,8 @@ enum Spot {
     Remove,
     /// Takes it out of Continue; its save stays.
     Forget,
+    /// Keeps it out of every list, or puts it back.
+    Hide,
     Erase,
     /// Whether it stands still while Deck is in front.
     Awake,
@@ -78,6 +80,7 @@ impl Page {
             (self.running, Spot::Quit),
             (self.g.steam().is_some() && self.g.local, Spot::Awake),
             (self.g.played > 0 && !self.running, Spot::Forget),
+            (!self.running, Spot::Hide),
             (self.g.local && !self.running && gone, Spot::Remove),
             (self.saved, Spot::Erase),
         ]
@@ -290,7 +293,7 @@ impl App {
 
     fn press(&mut self, spot: Spot, mut page: Box<Page>, ctx: &Context) {
         let g = page.g.clone();
-        if matches!(spot, Spot::Remove | Spot::Forget) || matches!(spot, Spot::Erase | Spot::Quit) && page.sure {
+        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide) || matches!(spot, Spot::Erase | Spot::Quit) && page.sure {
             page.over = Over::No;
             self.view = View::Game(page.clone());
         }
@@ -309,6 +312,14 @@ impl App {
                 let _ = self.db.execute("UPDATE game SET played=0 WHERE id=?", [g.id]);
                 self.say("Removed from Continue. Your save is kept.");
                 self.refresh(g.id);
+                self.relist();
+            }
+            Spot::Hide => {
+                let hide = !page.more.hidden;
+                let _ = self.db.execute("UPDATE game SET hidden=? WHERE id=?", rusqlite::params![hide, g.id]);
+                self.say(if hide { "Hidden. It's in Sort and filter, under Where." } else { "Back in your games" });
+                self.facets.clear();
+                self.view = View::Grid;
                 self.relist();
             }
             Spot::Awake => {
@@ -648,6 +659,8 @@ impl App {
                     Spot::Awake if page.awake => "Behind Deck: keeps running",
                     Spot::Awake => "Behind Deck: paused",
                     Spot::Forget => "Remove from Continue",
+                    Spot::Hide if page.more.hidden => "Show in Deck again",
+                    Spot::Hide => "Hide from Deck",
                     Spot::Erase if page.sure => "Delete it for good?",
                     Spot::Erase => "Delete save",
                     _ => "Remove from device",
