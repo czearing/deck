@@ -1,5 +1,6 @@
 //! What happens off the drawing thread. Each of these sleeps until it's asked for something.
 use super::*;
+use anyhow::Context as _;
 use crate::{guide, look, steam, tag, update};
 
 /// Answers lists and tag counts.
@@ -61,7 +62,15 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
             if matches!(c, Check::Steam) {
                 return Ok(());
             }
-            if tag::scan(&mut db, &tag::roots(&data), &tag::sources(&data))? > 0 {
+            let (roots, sources) = (tag::roots(&data), tag::sources(&data));
+            let mut found = tag::scan(&mut db, &roots, &sources)?;
+            // One taken away meanwhile had its games listed again.
+            let kept = tag::folders(&db)?;
+            for gone in roots.iter().chain(&sources).filter(|p| !kept.iter().any(|k| k.0 == **p)) {
+                tag::remove_folder(&db, gone)?;
+                found += 1;
+            }
+            if found > 0 {
                 say(Told::Changed);
             }
             let mut told = Instant::now();
@@ -94,7 +103,7 @@ pub fn downloads(data: PathBuf, gets: Receiver<u32>, stop: Stop, tell: Sender<To
         while let Ok(id) = gets.recv() {
             let mut told: Option<Instant> = None;
             let how = db::open(&data).and_then(|mut db| {
-                let root = tag::roots(&data).remove(0);
+                let root = tag::roots(&data).into_iter().next().context("Choose where downloads go in Power → Game folders")?;
                 tag::download(&mut db, id, &root, |f| {
                     if told.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
                         told = Some(Instant::now());

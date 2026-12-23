@@ -19,7 +19,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=1073741824;",
     )?;
     // Each part of Deck that reads the library opens it for itself, so an up-to-date one is ready at once.
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 9 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 10 {
         upgrade(&db, dir)?;
     }
     borrow_known(&db, dir)?;
@@ -181,6 +181,30 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
         ))?;
         // The emulator Deck once had inside kept its cores here.
         let _ = std::fs::remove_dir_all(dir.join("cores"));
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 10 {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS folder(path TEXT NOT NULL UNIQUE, local INTEGER NOT NULL, place INTEGER NOT NULL DEFAULT 0);",
+        )?;
+        // These were once listed in files.
+        let listed = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+        let (mut games, sources) = (listed("games.txt"), listed("sources.txt"));
+        if games.trim().is_empty() {
+            games = dirs::home_dir().unwrap_or_default().join("Games").to_string_lossy().into_owned();
+        }
+        for (text, local) in [(&games, true), (&sources, false)] {
+            for path in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                tx.execute("INSERT OR IGNORE INTO folder(path,local) VALUES(?,?)", rusqlite::params![path, local])?;
+            }
+        }
+        // Switch 2 games were taken for Switch ones. The next scan sorts them out, and they're looked up again.
+        tx.execute_batch(
+            "UPDATE game SET modified=0, looked=0, guide=NULL, score=NULL WHERE system='SWITCH'
+                AND (path LIKE '%switch%2%' OR path LIKE '%ns2%' OR path LIKE '%nsw2%');
+            PRAGMA user_version=10;",
+        )?;
+        tx.commit()?;
     }
     Ok(())
 }

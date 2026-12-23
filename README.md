@@ -70,7 +70,7 @@ Save states, and systems that keep every game on shared cards, such as PS2, aren
 <details>
 <summary>Supported systems and library settings</summary>
 
-- **Nintendo** — NES, Famicom Disk System, SNES, Nintendo 64, GameCube, Wii, Wii U, Switch, Game Boy, Game Boy Color, Game Boy Advance, DS, 3DS, Virtual Boy, Pokémon Mini
+- **Nintendo** — NES, Famicom Disk System, SNES, Nintendo 64, GameCube, Wii, Wii U, Switch, Switch 2, Game Boy, Game Boy Color, Game Boy Advance, DS, 3DS, Virtual Boy, Pokémon Mini
 - **Sony** — PlayStation, PlayStation 2, PlayStation 3, PSP
 - **Microsoft** — Xbox, Xbox 360
 - **Sega** — SG-1000, Master System, Game Gear, Genesis, Sega CD, 32X, Saturn, Dreamcast
@@ -84,14 +84,15 @@ in your home folder and pick it with **Play with…**, or add it to `emulators.t
 
 Disc games, zipped games, and arcade games go in a folder named after their system, such as `Games\PS2` or `Games\Arcade`. Some emulators need a BIOS from your own console.
 
+Add as many folders as you like in **Power → Game folders**: other drives, SD cards, network shares. Each holds games to play,
+or games to download to this device first. PC games are only read from folders to play from.
+
 Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application Support/Deck` on Mac:
 
 - `emulators.txt` adds emulators or changes how they start, in the format of [Deck's own list](assets/emulators.txt).
   A `saves` line there has Deck sync an emulator's saves.
-- `games.txt` replaces the default `Games` folder with your own folders, one per line.
 - `ports.txt` names the game a port or program is, in the format of [Deck's own list](assets/ports.txt).
 - `server.txt` has the server for cloud saves: `address = https://…` and `key = …`.
-- `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from, one per line. PC games aren't read from these.
 
 Choose **Power → Look for new games** to rescan. Deck downloads the LaunchBox Games Database (about 110 MB, checked
 monthly) and describes every retro and PC game from it at once, offline. Steam games are described from Steam, and reviews come from

@@ -155,7 +155,7 @@ fn power_menu(updated: bool, running: bool, sounds: bool) -> Vec<&'static str> {
     if updated {
         v.push(UPDATE);
     }
-    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Look for new games", CLOUD, if sounds { QUIET } else { SOUND }, "Close Deck"]);
+    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Game folders", "Look for new games", CLOUD, if sounds { QUIET } else { SOUND }, "Close Deck"]);
     if device::CAN_BOOT {
         v.push("Start with this device");
     }
@@ -929,6 +929,10 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 Ok(())
             }
+            "Game folders" => {
+                self.folders();
+                Ok(())
+            }
             "Look for new games" => {
                 let _ = self.check.send(Check::Files);
                 self.say("Looking for new games");
@@ -963,14 +967,14 @@ impl App {
     }
 }
 
-enum Picked {
+pub(super) enum Picked {
     No,
     One(usize),
     Close,
 }
 
 /// A short list of things to do, in the middle of the screen.
-fn menu(ui: &mut Ui, full: Rect, items: &[&str], at: usize) -> Picked {
+pub(super) fn menu(ui: &mut Ui, full: Rect, items: &[&str], at: usize) -> Picked {
     let p = ui.painter().clone();
     let shade = ui.interact(full, Id::new("shade"), Sense::click());
     p.rect_filled(full, 0.0, Color32::from_black_alpha(170));

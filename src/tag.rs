@@ -70,6 +70,7 @@ pub const SYSTEMS: &[System] = &[
     sys("WII", "Wii", &["wbfs", "rvz", "gcz", "ciso", "iso"], &[], "Nintendo - Wii", &["Nintendo Wii"], "wii"),
     sys("WIIU", "Wii U", &["wua", "wud", "wux"], &[], "Nintendo - Wii U", &["Nintendo Wii U"], "wiiu"),
     sys("SWITCH", "Switch", &["nsp", "xci"], &[], "", &["Nintendo Switch"], "switch"),
+    sys("SWITCH2", "Switch 2", &["nsp", "xci"], &["ns2", "nsw2"], "", &["Nintendo Switch 2"], "switch-2"),
     sys("PS1", "PlayStation", &["chd", "cue", "m3u", "pbp", "iso"], &["psx", "ps", "playstation1"], "Sony - PlayStation", &["Sony Playstation"], "ps"),
     sys("PS2", "PlayStation 2", &["chd", "cso", "iso", "cue"], &[], "Sony - PlayStation 2", &["Sony Playstation 2"], "ps2"),
     sys("PS3", "PlayStation 3", &["iso"], &[], "Sony - PlayStation 3", &["Sony Playstation 3"], "ps3"),
@@ -131,6 +132,13 @@ fn system_of(path: &Path, by_ext: &HashMap<&str, Vec<&'static System>>) -> Optio
     let all = by_ext.get(ext.as_str())?;
     if let [only] = all[..] {
         return Some(only);
+    }
+    // Both Switches use the same endings: it's the first unless its folder or "(Switch 2)" in its name says otherwise.
+    if let Some(first) = all.iter().copied().find(|s| s.id == "SWITCH") {
+        let second = all.iter().copied().find(|s| s.id == "SWITCH2")?;
+        let marked = path.file_stem()?.to_str()?.split(['(', '[']).skip(1).any(|p| second.owns(p.split([')', ']']).next().unwrap_or("")));
+        let folder = || path.ancestors().skip(1).filter_map(|d| d.file_name()?.to_str()).find_map(|d| all.iter().copied().find(|s| s.owns(d)));
+        return if marked { Some(second) } else { folder().or(Some(first)) };
     }
     path.ancestors()
         .skip(1)
@@ -254,24 +262,61 @@ pub fn genre(raw: &str) -> String {
     GENRES.iter().find(|g| low.contains(g.0)).map_or_else(|| raw.replace(',', ", "), |g| g.1.to_string())
 }
 
-/// The folders games are kept in: `games.txt` in the data folder, one a line, or ~/Games.
+/// The folders games are played from. Downloads go in the first.
 pub fn roots(data: &Path) -> Vec<PathBuf> {
-    let listed = listed(data, "games.txt");
-    if listed.is_empty() {
-        vec![dirs::home_dir().unwrap_or_default().join("Games")]
-    } else {
-        listed
-    }
+    kept_in(data, true)
 }
 
-/// Drives and network folders games can be downloaded from: `sources.txt`, one a line.
+/// Drives and network folders games can be downloaded from.
 pub fn sources(data: &Path) -> Vec<PathBuf> {
-    listed(data, "sources.txt")
+    kept_in(data, false)
 }
 
-fn listed(data: &Path, file: &str) -> Vec<PathBuf> {
-    let text = std::fs::read_to_string(data.join(file)).unwrap_or_default();
-    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect()
+fn kept_in(data: &Path, local: bool) -> Vec<PathBuf> {
+    let all = Connection::open(data.join("deck.db")).map_err(Into::into).and_then(|db| {
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        folders(&db)
+    });
+    all.unwrap_or_default().into_iter().filter(|f| f.1 == local).map(|f| f.0).collect()
+}
+
+/// Every folder Deck looks in, and whether games are played from it.
+pub fn folders(db: &Connection) -> Result<Vec<(PathBuf, bool)>> {
+    let mut q = db.prepare("SELECT path,local FROM folder ORDER BY local DESC, place, rowid")?;
+    let all = q.query_map([], |r| Ok((PathBuf::from(r.get::<_, String>(0)?), r.get(1)?)))?;
+    Ok(all.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn add_folder(db: &Connection, path: &Path, local: bool) -> Result<()> {
+    // Without a separator at its end, or the like.
+    let path: PathBuf = path.components().collect();
+    for (p, _) in folders(db)? {
+        anyhow::ensure!(p != path, "That folder is already added");
+        anyhow::ensure!(!path.starts_with(&p), "It's already covered by {}", p.display());
+        anyhow::ensure!(!p.starts_with(&path), "Remove {} first, which is inside it", p.display());
+    }
+    let text = path.to_str().context("This folder's name can't be read")?;
+    db.execute("INSERT INTO folder(path,local) VALUES(?,?)", params![text, local])?;
+    Ok(())
+}
+
+pub fn prefer_folder(db: &Connection, path: &Path) -> Result<()> {
+    db.execute("UPDATE folder SET place=(SELECT min(place)-1 FROM folder) WHERE path=?", [path.to_str()])?;
+    Ok(())
+}
+
+/// Takes a folder and its games out of the library. Nothing on disk changes.
+pub fn remove_folder(db: &Connection, path: &Path) -> Result<()> {
+    let sep = std::path::MAIN_SEPARATOR;
+    let root = path.to_string_lossy();
+    let root = root.trim_end_matches(sep);
+    let ends = [sep, (sep as u8 + 1) as char].map(|c| format!("{root}{c}"));
+    let tx = db.unchecked_transaction()?;
+    tx.execute("DELETE FROM folder WHERE path=?", [path.to_str()])?;
+    tx.execute("DELETE FROM game WHERE path>? AND path<?", ends)?;
+    versions::settle_all(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// The data folder a library is in.
@@ -347,7 +392,7 @@ fn list(db: &mut Connection, some: &mut Vec<File>, local: bool, met: &mut Met) -
         let id = tx
             .prepare_cached(
                 "INSERT INTO game(path,title,sort,system,edition,size,modified,local) VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(path) DO UPDATE SET size=excluded.size,modified=excluded.modified,state=0 RETURNING id",
+                ON CONFLICT(path) DO UPDATE SET system=excluded.system,size=excluded.size,modified=excluded.modified,state=0 RETURNING id",
             )?
             .query_row(params![p, title, sort_key(&title), f.system, edition, f.size, f.modified, local], |r| r.get(0))?;
         met.add(id);

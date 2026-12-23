@@ -1,3 +1,4 @@
+mod folders;
 mod home;
 mod page;
 mod running;
@@ -83,6 +84,8 @@ enum Told {
     Home(Vec<Rail>),
     Facet(Facet, Vec<(String, u32)>),
     Changed,
+    /// The folders in one, or the places to start from.
+    Folders(Option<PathBuf>, Vec<PathBuf>),
     Tagging(u32),
     Getting(u32, f32),
     /// A download ended: finished, stopped, or failed.
@@ -109,6 +112,8 @@ enum View {
     Filter { facet: usize, at: usize, top: f32 },
     Search { row: usize, col: usize },
     Power(usize),
+    /// The folders games are in, and the item selected.
+    Folders(folders::Place, usize),
 }
 
 pub struct App {
@@ -529,6 +534,7 @@ impl App {
                 Told::Facet(f, v) => {
                     self.facets.insert(f, v);
                 }
+                Told::Folders(at, all) => self.sought(at, all),
                 Told::Changed => {
                     self.rows.clear();
                     self.facets.clear();
@@ -674,6 +680,7 @@ impl App {
             View::Filter { facet, at, .. } => [2, 0, *facet, *at],
             View::Search { row, col } => [3, 0, *row, *col],
             View::Power(at) => [4, 0, 0, *at],
+            View::Folders(_, at) => [5, 0, 0, *at],
         }
     }
 
@@ -693,6 +700,7 @@ impl App {
     fn react(&mut self, a: Act, ctx: &Context) {
         match self.view {
             View::Search { row, col } => self.act_search(a, row, col),
+            View::Folders(..) => self.act_folders(a),
             _ if a == Act::Search && !matches!(self.view, View::Power(_)) => self.view = View::Search { row: 1, col: 0 },
             View::Power(at) => self.act_power(a, at, ctx),
             _ if a == Act::Power => self.view = View::Power(0),
@@ -872,6 +880,7 @@ impl App {
             View::Filter { .. } => self.filter(ui, full),
             View::Search { .. } => self.search(ui, full),
             View::Power(at) => self.power(ui, full, at, ctx),
+            View::Folders(..) => self.draw_folders(ui, full),
         }
         self.footer(&p, full);
         self.waiting(ui, full);
@@ -991,7 +1000,11 @@ impl App {
             Shelf::Favorites => ("No favorites yet", format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
             Shelf::Home | Shelf::All | Shelf::Like(_) => {
                 let at: Vec<_> = tag::roots(&self.data).iter().map(|r| r.display().to_string()).collect();
-                ("No games yet", format!("Put games in {}, or sign in to Steam.", at.join(" or ")))
+                let how = match at[..] {
+                    [] => "Add a folder in Power → Game folders, or sign in to Steam.".into(),
+                    _ => format!("Put games in {}, or add folders in Power → Game folders.", at.join(" or ")),
+                };
+                ("No games yet", how)
             }
         };
         p.text(area.center(), Align2::CENTER_BOTTOM, a, bold(20.0), TEXT);
@@ -1237,6 +1250,7 @@ impl App {
                 ["View", "P", "Power"],
             ],
             View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+            View::Folders(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
                 Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
