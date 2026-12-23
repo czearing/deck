@@ -13,6 +13,7 @@ mod steam;
 mod tag;
 mod ui;
 mod update;
+mod versions;
 mod web;
 #[cfg(windows)]
 mod xbox;

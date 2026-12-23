@@ -2,7 +2,9 @@
 use super::*;
 use crate::device::{self, Power};
 use crate::emu::Emulator;
+use crate::versions::{self, Version};
 use crate::{look, tag};
+use std::rc::Rc;
 
 #[derive(Clone, PartialEq)]
 pub enum Over {
@@ -16,12 +18,15 @@ pub enum Over {
     Swap(usize),
     /// Nothing here plays it: the emulators that would, and where to get them.
     Need(usize, Vec<Emulator>),
+    /// Its other versions, to change to one.
+    Versions(usize),
 }
 
 #[derive(Clone)]
 pub struct Page {
     pub g: Game,
     more: Detail,
+    versions: Rc<Vec<Version>>,
     /// Row and place in it.
     at: (usize, usize),
     pub over: Over,
@@ -39,6 +44,8 @@ pub struct Page {
 enum Spot {
     Main,
     Fav,
+    /// Languages, revisions, hacks and so on.
+    Versions,
     More,
     /// Closes the game, which is running.
     Quit,
@@ -65,6 +72,9 @@ impl Page {
 
     fn spots(&self) -> Vec<Vec<Spot>> {
         let mut top = vec![Spot::Main, Spot::Fav];
+        if !self.versions.is_empty() {
+            top.push(Spot::Versions);
+        }
         if !self.extras().is_empty() {
             top.push(Spot::More);
         }
@@ -139,6 +149,10 @@ impl App {
         if let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) {
             let on = page.spot();
             page.more = db::detail(&self.db, &g).unwrap_or_default();
+            page.versions = versions::of(&self.db, id).unwrap_or_default().into();
+            if let Over::Versions(at) = page.over {
+                page.over = if page.versions.is_empty() { Over::No } else { Over::Versions(at.min(page.versions.len() - 1)) };
+            }
             if std::mem::replace(&mut page.running, running) != running && matches!(page.over, Over::More(_) | Over::Swap(_)) {
                 page.over = Over::No;
             }
@@ -161,7 +175,8 @@ impl App {
             let _ = self.find.send(g.id);
         }
         let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
-        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, g, more, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
+        let versions = versions::of(&self.db, g.id).unwrap_or_default().into();
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, g, more, versions, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
     }
 
     /// Plays a game that's here, and downloads one that isn't.
@@ -246,6 +261,20 @@ impl App {
             }
             return;
         }
+        if let Over::Versions(at) = &mut page.over {
+            match a {
+                Act::Up => *at = at.saturating_sub(1),
+                Act::Down => *at = (*at + 1).min(page.versions.len() - 1),
+                Act::Ok => {
+                    let id = page.versions[*at].id;
+                    return self.change(page, id);
+                }
+                Act::Back => page.over = Over::No,
+                _ => {}
+            }
+            self.view = View::Game(page);
+            return;
+        }
         if let Over::Need(at, all) = &mut page.over {
             match a {
                 Act::Up => *at = at.saturating_sub(1),
@@ -293,6 +322,26 @@ impl App {
         self.view = View::Game(page);
     }
 
+    /// Goes over to another version of the game, which stands for it from now on.
+    fn change(&mut self, mut page: Box<Page>, id: u32) {
+        page.over = Over::No;
+        let was = page.g.id;
+        self.view = View::Game(page);
+        if id == was {
+            return;
+        }
+        if let Err(e) = versions::pick(&self.db, id) {
+            return self.say(e.to_string());
+        }
+        self.rows.remove(&was);
+        self.rows.remove(&id);
+        if let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) {
+            self.open(g);
+        }
+        self.facets.clear();
+        self.relist();
+    }
+
     fn swap(&mut self, at: usize, g: Game) {
         if at == 0 {
             self.quit(Some(g));
@@ -313,6 +362,10 @@ impl App {
                 self.view = View::Game(page);
             }
             Spot::Main => self.main(g),
+            Spot::Versions => {
+                page.over = Over::Versions(page.versions.iter().position(|v| v.id == g.id).unwrap_or(0));
+                self.view = View::Game(page);
+            }
             Spot::Fav => {
                 self.favorite(&g);
                 self.refresh(g.id);
@@ -427,7 +480,7 @@ impl App {
             _ => format!("1–{n} players"),
         });
         let year = g.year.filter(|y| *y > 0).map(|y| y.to_string());
-        let facts = [Some(system(&g.system).to_string()), g.edition.clone(), year, players, page.more.pad.clone()];
+        let facts = [Some(system(&g.system).to_string()), year, players, page.more.pad.clone(), g.edition.clone()];
         let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
         y = line(&p, pos2(x, y + 1.0), &facts, plain(14.0), TEXT_2, left + w - x).bottom() + 24.0;
 
@@ -442,12 +495,14 @@ impl App {
             (_, None, true) if g.played > 0 => "Continue".into(),
             _ => "Play".into(),
         };
+        let many = format!("{} versions", page.versions.len());
         let mut x = left;
         for (i, s) in rows[0].iter().enumerate() {
             let (name, text, fill) = match s {
                 Spot::Main => (main.as_str(), BG, ACCENT),
                 Spot::Fav if g.fav => ("In favorites", STAR, SURFACE_3),
                 Spot::Fav => ("Favorite", TEXT, SURFACE_3),
+                Spot::Versions => (many.as_str(), TEXT, SURFACE_3),
                 _ => ("More", TEXT, SURFACE_3),
             };
             let t = p.layout_no_wrap(name.to_string(), bold(15.0), text);
@@ -685,6 +740,19 @@ impl App {
             }
             return;
         }
+        if let Over::Versions(at) = page.over {
+            let names: Vec<&str> = page.versions.iter().map(|v| v.name.as_str()).collect();
+            match menu(ui, full, &names, at) {
+                Picked::One(i) => self.change(Box::new(page.clone()), page.versions[i].id),
+                Picked::Close => {
+                    if let View::Game(p) = &mut self.view {
+                        p.over = Over::No;
+                    }
+                }
+                Picked::No => {}
+            }
+            return;
+        }
         if let Over::Need(at, all) = &page.over {
             let names: Vec<String> = all.iter().map(|e| format!("Get {}", e.name)).collect();
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -830,13 +898,24 @@ fn menu(ui: &mut Ui, full: Rect, items: &[&str], at: usize) -> Picked {
     let p = ui.painter().clone();
     let shade = ui.interact(full, Id::new("shade"), Sense::click());
     p.rect_filled(full, 0.0, Color32::from_black_alpha(170));
-    let panel = Rect::from_center_size(full.center(), vec2(360.0, items.len() as f32 * 56.0 + 36.0));
+    // As wide as its longest name, and no taller than the screen: past that it moves with the selection.
+    let widest = items.iter().map(|n| p.layout_no_wrap(n.to_string(), bold(15.0), TEXT).size().x).fold(0.0, f32::max);
+    let wide = (widest + 48.0).clamp(316.0, (full.width() - 120.0).min(720.0));
+    let fits = (((full.height() - 100.0) / 56.0) as usize).clamp(1, items.len().max(1));
+    let from = at.saturating_sub(fits / 2).min(items.len().saturating_sub(fits));
+    let panel = Rect::from_center_size(full.center(), vec2(wide + 44.0, fits as f32 * 56.0 + 36.0));
     p.rect(panel, 16.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
     let mut hit = Picked::No;
-    for (i, name) in items.iter().enumerate() {
-        let r = Rect::from_min_size(panel.min + vec2(22.0, 22.0 + i as f32 * 56.0), vec2(316.0, 48.0));
+    for (i, name) in items.iter().enumerate().skip(from).take(fits) {
+        let r = Rect::from_min_size(panel.min + vec2(22.0, 22.0 + (i - from) as f32 * 56.0), vec2(wide, 48.0));
         p.rect_filled(r, 10.0, if i == at { ACCENT } else { SURFACE_3 });
-        centered(&p, r, name, bold(15.0), if i == at { BG } else { TEXT });
+        let color = if i == at { BG } else { TEXT };
+        let long = p.layout_no_wrap(name.to_string(), bold(15.0), color).size().x > wide - 24.0;
+        if long {
+            line(&p, r.min + vec2(12.0, 14.0), name, bold(15.0), color, wide - 24.0);
+        } else {
+            centered(&p, r, name, bold(15.0), color);
+        }
         if ui.interact(r, Id::new(("item", i)), Sense::click()).clicked() {
             hit = Picked::One(i);
         }

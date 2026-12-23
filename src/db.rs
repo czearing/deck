@@ -110,6 +110,24 @@ pub fn open(dir: &Path) -> Result<Connection> {
             COMMIT;",
         )?;
     }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 6 {
+        // Counts leave out what's hidden without reading anything but an index.
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("ALTER TABLE game ADD pick INTEGER NOT NULL DEFAULT 0; CREATE INDEX g_kin ON game(system, sort, hidden);")?;
+        for c in ["system", "genre", "year", "developer", "publisher", "series", "score", "local"] {
+            let only = if matches!(c, "series" | "score") { format!(" WHERE {c} IS NOT NULL") } else { String::new() };
+            tx.execute_batch(&format!("DROP INDEX g_{c}; CREATE INDEX g_{c} ON game({c}, hidden){only};"))?;
+        }
+        for c in ["genre", "system"] {
+            tx.execute_batch(&format!(
+                "DROP INDEX g_{c}_rank; CREATE INDEX g_{c}_rank ON game({c}, rank) WHERE rank IS NOT NULL AND hidden=0;"
+            ))?;
+        }
+        crate::tag::edit(&tx)?;
+        crate::versions::settle_all(&tx)?;
+        tx.execute_batch("PRAGMA user_version=6")?;
+        tx.commit()?;
+    }
     db.execute_batch("CREATE INDEX IF NOT EXISTS g_unseen ON game(rank) WHERE looked<=0")?;
     borrow_known(&db, dir)?;
     Ok(db)
@@ -164,7 +182,7 @@ pub enum Facet {
 pub const SORTS: [&str; 4] = ["Top rated", "Newest", "Recently added", "A–Z"];
 pub const HERE: &str = "On this device";
 pub const AWAY: &str = "To download";
-/// Games kept out of every other list.
+/// Games the user keeps out of every other list.
 pub const HIDDEN: &str = "Hidden";
 /// The rating tiers, with the lowest score out of 100 in each.
 pub const TIERS: [(&str, i64); 4] = [("Acclaimed", 80), ("Favorable", 65), ("Mixed", 50), ("Unfavorable", 0)];
@@ -294,7 +312,7 @@ pub struct Review {
 pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
     type Raw = (Detail, Option<String>, Option<String>);
     let (mut d, shots, sha1): Raw = db.query_row(
-        "SELECT summary,rates,pad,origin,looked,size,shots,sha1,hidden FROM game WHERE id=?",
+        "SELECT summary,rates,pad,origin,looked,size,shots,sha1,hidden=1 FROM game WHERE id=?",
         [g.id],
         |r| {
             let d = Detail {
@@ -328,6 +346,9 @@ pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
                 let name = crate::tag::art_name(&name);
                 d.shots.extend(["Named_Snaps", "Named_Titles"].map(|k| format!("{k}:{}/{name}", s.art)));
             }
+        } else if let Some(a) = g.art.as_ref().filter(|a| crate::tag::system(&g.system).is_some_and(|s| a.starts_with(s.art))) {
+            // A version nobody lists shows the pictures of the one its cover is from.
+            d.shots.extend(["Named_Snaps", "Named_Titles"].map(|k| format!("{k}:{a}")));
         }
     }
     d.shots.extend(shots.unwrap_or_default().lines().map(str::to_string));
@@ -397,11 +418,13 @@ impl Bits {
 pub struct Catalog {
     /// One for each of `SORTS`, read when first wanted.
     orders: [Vec<u32>; SORTS.len()],
+    /// Games no list shows, other than the one of hidden games.
+    out: Option<Bits>,
 }
 
 impl Catalog {
     pub fn forget(&mut self) {
-        self.orders = Default::default();
+        *self = Self::default();
     }
 
     fn order(&mut self, db: &Connection, sort: usize) -> Result<()> {
@@ -428,9 +451,14 @@ impl Catalog {
 
     pub fn list(&mut self, db: &Connection, q: &Query) -> Result<Vec<u32>> {
         self.order(db, q.sort())?;
-        let hidden = set(db, "SELECT id FROM game WHERE hidden>0", params![])?;
         let want = q.tags.iter().any(|t| t.0 == Facet::Place && t.1 == HIDDEN);
         let mut sets = Vec::new();
+        if want {
+            sets.push(set(db, "SELECT id FROM game WHERE hidden>0 AND hidden=1", params![])?);
+        }
+        if self.out.is_none() {
+            self.out = Some(set(db, "SELECT id FROM game WHERE hidden>0", params![])?);
+        }
         for (f, v) in q.tags.iter().filter(|t| t.0 != Facet::Sort) {
             let c = f.column();
             sets.push(match f {
@@ -463,7 +491,7 @@ impl Catalog {
                 None
             }
         };
-        let keep = |id: &u32| hidden.has(*id) == want && sets.iter().all(|s| s.has(*id));
+        let keep = |id: &u32| (want || self.out.as_ref().is_none_or(|o| !o.has(*id))) && sets.iter().all(|s| s.has(*id));
         let out: Vec<u32> = base.as_ref().unwrap_or(&self.orders[q.sort()]).iter().copied().filter(keep).collect();
         if words.is_empty() || text.is_empty() {
             return Ok(out);
@@ -514,7 +542,7 @@ fn picks(db: &Connection, f: Facet, v: &str, day: u64, seen: &mut Vec<String>) -
     row(db, &mut out, seen, &best, params![v], ROW / 2)?;
     let mixed = format!("SELECT id,sort FROM ({best}) ORDER BY (id*2654435761+?2)*2654435761%1000003");
     row(db, &mut out, seen, &mixed, params![v, (n % 1000003) as i64], ROW)?;
-    let last: i64 = db.query_row(&format!("SELECT COALESCE(max(id),0) FROM game WHERE {c}=?"), [v], |r| r.get(0))?;
+    let last: i64 = db.query_row(&format!("SELECT COALESCE(max(id),0) FROM game WHERE {c}=? AND hidden=0"), [v], |r| r.get(0))?;
     let any = format!("SELECT id,sort FROM game WHERE {c}=? AND id>=? AND art IS NOT NULL AND hidden=0 LIMIT 1");
     for _ in 0..ROW * 2 {
         if out.len() >= ROW {
@@ -596,29 +624,22 @@ pub fn facet(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
     if f == Facet::Sort {
         return Ok(SORTS.map(|s| (s.to_string(), 0)).to_vec());
     }
-    // Counting everything reads only an index. The few hidden ones are counted apart and taken off.
-    let mut out = count(db, f, "game", "")?;
-    let hidden = count(db, f, "game INDEXED BY g_hidden", "hidden>0 AND")?;
-    for (v, n) in &hidden {
-        if let Some(o) = out.iter_mut().find(|o| o.0 == *v) {
-            o.1 -= n;
-        }
-    }
+    let mut out = count(db, f)?;
     if f == Facet::Place {
-        out.push((HIDDEN.into(), hidden.iter().map(|h| h.1).sum()));
+        out.push((HIDDEN.into(), db.query_row("SELECT count(*) FROM game WHERE hidden>0 AND hidden=1", [], |r| r.get(0))?));
     }
     out.retain(|v| v.1 > 0);
     Ok(out)
 }
 
-fn count(db: &Connection, f: Facet, from: &str, only: &str) -> Result<Vec<(String, u32)>> {
+fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
     let c = f.column();
     if matches!(f, Facet::Rating | Facet::Place) {
         let mut out: Vec<(String, u32)> = match f {
             Facet::Rating => TIERS.iter().map(|t| (t.0.to_string(), 0)).collect(),
             _ => [HERE, AWAY].map(|v| (v.to_string(), 0)).to_vec(),
         };
-        let mut q = db.prepare_cached(&format!("SELECT {c}, count(*) FROM {from} WHERE {only} {c} IS NOT NULL GROUP BY {c}"))?;
+        let mut q = db.prepare_cached(&format!("SELECT {c}, count(*) FROM game WHERE hidden=0 AND {c} IS NOT NULL GROUP BY {c}"))?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let v: i64 = r.get(0)?;
@@ -628,10 +649,10 @@ fn count(db: &Connection, f: Facet, from: &str, only: &str) -> Result<Vec<(Strin
         return Ok(out);
     }
     let sql = match f {
-        Facet::Decade => format!("SELECT (year/10*10)||'s', count(*) FROM {from} WHERE {only} year>0 GROUP BY 1 ORDER BY 1 DESC"),
+        Facet::Decade => format!("SELECT (year/10*10)||'s', count(*) FROM game WHERE hidden=0 AND year>0 GROUP BY 1 ORDER BY 1 DESC"),
         _ => {
             let by = if f == Facet::System { "1" } else { "2 DESC, 1" };
-            format!("SELECT {c}, count(*) FROM {from} WHERE {only} {c} IS NOT NULL GROUP BY {c} ORDER BY {by} LIMIT 500")
+            format!("SELECT {c}, count(*) FROM game WHERE hidden=0 AND {c} IS NOT NULL GROUP BY {c} ORDER BY {by} LIMIT 500")
         }
     };
     let mut q = db.prepare_cached(&sql)?;

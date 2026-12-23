@@ -1,6 +1,7 @@
 //! Finds games on disk and tags them. A scan lists files at once under their file names; tagging then works through the
 //! untagged ones by content hash, so it can stop anywhere and carry on next time.
 use crate::db::sort_key;
+use crate::versions;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
@@ -127,11 +128,7 @@ fn split_name(name: &str) -> (String, Option<String>) {
             break;
         }
     }
-    if name[at..].contains("[T-En") || name[at..].contains("[T Eng") {
-        return (title.replace(" - ", ": "), Some("English translation".into()));
-    }
-    let edition = name[at..].trim_start_matches(['(', '[']).split([')', ']']).next().filter(|e| !e.is_empty());
-    (title.replace(" - ", ": "), edition.map(str::to_string))
+    (title.replace(" - ", ": "), versions::edition(&name[at..]))
 }
 
 /// One short genre from the databases' many spellings, such as "Action,Platformer,2D".
@@ -205,7 +202,7 @@ fn mark(name: &str, size: i64) -> u64 {
     h.finish()
 }
 
-fn file_name(path: &str) -> &str {
+pub fn file_name(path: &str) -> &str {
     Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path)
 }
 
@@ -253,12 +250,12 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
                 .prepare_cached("UPDATE game SET seen=? WHERE path=? AND size=? AND modified=?")?
                 .execute(params![run, p, size, modified])?;
             if same == 0 {
-                let (title, edition) = split_name(path.file_stem().and_then(|s| s.to_str()).unwrap_or(p));
+                let (title, _) = split_name(path.file_stem().and_then(|s| s.to_str()).unwrap_or(p));
                 tx.prepare_cached(
                     "INSERT INTO game(path,title,sort,system,edition,size,modified,seen,local) VALUES(?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(path) DO UPDATE SET size=excluded.size,modified=excluded.modified,seen=excluded.seen,state=0",
                 )?
-                .execute(params![p, title, sort_key(&title), system.id, edition, size, modified, run, local])?;
+                .execute(params![p, title, sort_key(&title), system.id, versions::edition_of(p), size, modified, run, local])?;
                 changed += 1;
             }
             // Short transactions keep the library usable during a long scan.
@@ -274,6 +271,11 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
                 params![run, local, under, under],
             )?;
         }
+        tx.commit()?;
+    }
+    if changed > 0 {
+        let tx = db.transaction()?;
+        versions::settle_all(&tx)?;
         tx.commit()?;
     }
     Ok(changed)
@@ -371,6 +373,7 @@ pub fn remove(db: &Connection, id: u32) -> Result<()> {
         "UPDATE game SET path=?,origin=NULL,local=0,modified=? WHERE id=?",
         params![origin, there.modified().map_or(0, secs), id],
     )?;
+    versions::settle_one(db, id)?;
     Ok(())
 }
 
@@ -394,17 +397,17 @@ fn hashes(path: &Path) -> Result<Vec<String>> {
 /// Tags up to `n` waiting games, or just `only`; returns how many it got through. Games still in a source are known by
 /// name alone: reading a million files over a network to hash them would take days.
 pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
-    let todo: Vec<(i64, String, String, bool)> = db
-        .prepare_cached("SELECT id,path,system,local FROM game WHERE state=0 AND (?2 IS NULL OR id=?2) LIMIT ?1")?
-        .query_map(params![n as i64, only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    let todo: Vec<(u32, String, String, bool, String)> = db
+        .prepare_cached("SELECT id,path,system,local,sort FROM game WHERE state=0 AND (?2 IS NULL OR id=?2) LIMIT ?1")?
+        .query_map(params![n as i64, only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<Result<_, _>>()?;
     // Read outside the transaction, so a slow drive doesn't hold up the library.
     let read: Vec<_> = todo
         .iter()
-        .map(|(_, p, _, local)| if *local { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
+        .map(|(_, p, _, local, _)| if *local { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
         .collect();
     let tx = db.transaction()?;
-    for ((id, path, sys, _), sums) in todo.iter().zip(read) {
+    for ((id, path, sys, _, _), sums) in todo.iter().zip(read) {
         const COLS: &str = "SELECT name,genre,developer,publisher,year,players,art,system FROM known";
         type Known = (String, [Option<String>; 3], Option<i64>, Option<String>, Option<String>, String);
         let row = |r: &rusqlite::Row| -> rusqlite::Result<Known> {
@@ -445,6 +448,11 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
             let art = system(sys).filter(|_| !listed && stem.contains('(')).map(|s| format!("{}/{}", s.art, art_name(stem)));
             tx.prepare_cached("UPDATE game SET sha1=?,state=3,art=COALESCE(art,?) WHERE id=?")?.execute(params![sum, art, id])?;
         }
+    }
+    // A better name can move a game from one set of versions to another.
+    for (id, _, sys, _, sort) in &todo {
+        versions::settle(&tx, sys, sort)?;
+        versions::settle_one(&tx, *id)?;
     }
     tx.commit()?;
     Ok(todo.len())
@@ -550,6 +558,20 @@ pub fn rank(system: &str, title: &str, rated: Option<(i64, i64)>) -> Option<i64>
     // Stars run lower than Steam's percentages, so they're raised to compare.
     let Some(stars) = rated.map(|(score, votes)| crate::db::rank((score + 10).min(100), votes)) else { return fame };
     Some((stars + fame.unwrap_or(600)) / 2)
+}
+
+/// Words every retro game's edition again.
+pub fn edit(db: &Connection) -> Result<()> {
+    let mut q = db.prepare("SELECT g.id,g.path,g.edition,k.name FROM game g LEFT JOIN known k ON k.sha1=g.sha1 WHERE g.system<>'STEAM'")?;
+    let mut set = db.prepare("UPDATE game SET edition=? WHERE id=?")?;
+    let all = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    for (id, path, was, name) in all.collect::<Result<Vec<(i64, String, Option<String>, Option<String>)>, _>>()? {
+        let now = name.map_or_else(|| versions::edition_of(&path), |n| split_name(&n).1);
+        if now != was {
+            set.execute(params![now, id])?;
+        }
+    }
+    Ok(())
 }
 
 /// Places every retro game.

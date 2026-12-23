@@ -38,5 +38,12 @@ with open(f"latest-{system}.json", "w") as f:
     json.dump(latest, f)
 E
 files="Deck-$os.zip update-$os.zip latest-$os.json"
-gh release upload $tag $files 2>/dev/null ||
+if ! gh release upload $tag $files --clobber 2>/dev/null; then
+  # GitHub sometimes has no Mac to build on. The last Mac build stands in until this push's own replaces it.
+  if [ "$os" = windows ]; then
+    for f in Deck-macos.zip update-macos.zip latest-macos.json; do
+      gh release download -p $f && files="$files $f" || true
+    done
+  fi
   gh release create $tag $files --target $GITHUB_SHA --title "Deck 0.1.$DECK_BUILD" --notes "$(git log -1 --format=%s)" --latest
+fi
