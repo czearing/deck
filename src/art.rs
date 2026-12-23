@@ -162,10 +162,12 @@ fn here(data: &Path, art: &str) -> Option<PathBuf> {
     }
 }
 
-/// Reads art by its key: `file:` in the data folder, `steam:<app>/<file>`, a web address, or a libretro
+/// Reads art by its key: `system:` for a console, `file:` in the data folder, `steam:<app>/<file>`, a web address, or a libretro
 /// `<system>/<name>`, which is box art unless `Named_Snaps:` or `Named_Titles:` comes first.
 fn read(data: &Path, art: &str) -> Option<Vec<u8>> {
-    let bytes = if art.starts_with("file:") {
+    let bytes = if let Some(id) = art.strip_prefix("system:") {
+        crate::icons::of(id).to_vec()
+    } else if art.starts_with("file:") {
         std::fs::read(here(data, art)?).ok()?
     } else if let Some(s) = art.strip_prefix("steam:") {
         match here(data, art) {

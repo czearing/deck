@@ -29,6 +29,10 @@ pub struct Page {
     pub g: Game,
     more: Detail,
     versions: Rc<Vec<Version>>,
+    /// Games like it, which come a moment later.
+    like: Rc<Vec<Game>>,
+    /// The games gone through to get here.
+    from: Vec<u32>,
     /// Row and place in it.
     at: (usize, usize),
     pub over: Over,
@@ -36,9 +40,9 @@ pub struct Page {
     awake: bool,
     /// Quitting was asked for once.
     sure: bool,
-    /// How far down the page is, and how far along its reviews and pictures are.
+    /// How far down the page is, and how far along its reviews, pictures and games like it are.
     y: f32,
-    x: [f32; 2],
+    x: [f32; 3],
     follow: bool,
 }
 
@@ -63,6 +67,8 @@ enum Spot {
     Text,
     Review(usize),
     Shot(usize),
+    /// A game like it.
+    Like(usize),
     Tag(Facet, String),
 }
 
@@ -101,7 +107,8 @@ impl Page {
         let reviews = (0..self.more.reviews.len()).map(Spot::Review).collect();
         let shots = (0..self.more.shots.len()).map(Spot::Shot).collect();
         let tags = tags(&self.g).into_iter().map(|(f, v)| Spot::Tag(f, v)).collect();
-        [top, text, reviews, shots, tags].into_iter().filter(|r: &Vec<Spot>| !r.is_empty()).collect()
+        let like = (0..self.like.len()).map(Spot::Like).collect();
+        [top, text, like, reviews, shots, tags].into_iter().filter(|r: &Vec<Spot>| !r.is_empty()).collect()
     }
 
     fn extras(&self) -> Vec<Spot> {
@@ -194,15 +201,47 @@ impl App {
         }
     }
 
+    /// Games like the one that's open.
+    pub(super) fn alike(&mut self, id: u32, all: &[u32]) {
+        if !matches!(&self.view, View::Game(p) if p.g.id == id) {
+            return;
+        }
+        let games = self.games(all);
+        let View::Game(page) = &mut self.view else { return };
+        let on = page.spot();
+        page.like = games.into();
+        // They push down the rows after them; the selection goes with its own.
+        let rows = page.spots();
+        let place = |r: usize, on: &Spot| Some((r, rows[r].iter().position(|s| s == on)?));
+        if let Some(at) = on.and_then(|on| (0..rows.len()).find_map(|r| place(r, &on))) {
+            page.at = at;
+        }
+        page.clamp();
+    }
+
+    /// Goes back to the game this one was opened from, or else to the list.
+    fn back_from(&mut self, mut from: Vec<u32>) {
+        let was = from.pop().and_then(|id| self.games(&[id]).pop());
+        self.view = View::Grid;
+        if let Some(g) = was {
+            self.open_from(g, from);
+        }
+    }
+
     pub(super) fn open(&mut self, g: Game) {
         self.on = Some(g.id);
+        self.open_from(g, Vec::new());
+    }
+
+    fn open_from(&mut self, g: Game, from: Vec<u32>) {
+        let _ = self.ask.send(Ask::Like(g.id));
         let more = db::detail(&self.db, &g).unwrap_or_default();
         if look::due(more.looked) {
             let _ = self.find.send(g.id);
         }
         let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
         let versions = versions::of(&self.db, g.id).unwrap_or_default().into();
-        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, g, more, versions, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 3], follow: true }));
     }
 
     /// Plays a game that's here, and downloads one that isn't.
@@ -375,7 +414,7 @@ impl App {
             Act::Down if row + 1 < rows.len() => page.at = (row + 1, 0),
             Act::Ok => return self.press(rows[row][col].clone(), page),
             Act::Favorite => return self.press(Spot::Fav, page),
-            Act::Back => return self.view = View::Grid,
+            Act::Back => return self.back_from(page.from),
             _ => {}
         }
         self.view = View::Game(page);
@@ -384,13 +423,16 @@ impl App {
     /// Goes over to another version of the game, which stands for it from now on.
     fn change(&mut self, mut page: Box<Page>, id: u32) {
         page.over = Over::No;
-        let was = page.g.id;
+        let (was, from) = (page.g.id, page.from.clone());
         self.view = View::Game(page);
         if id == was {
             return;
         }
         if let Some(g) = self.games(&[id]).pop() {
-            self.open(g);
+            if from.is_empty() {
+                self.on = Some(id);
+            }
+            self.open_from(g, from);
         }
         self.write(move |db| versions::pick(db, id), move |app, ()| {
             app.rows.remove(&was);
@@ -468,6 +510,11 @@ impl App {
             Spot::Review(i) => {
                 page.over = Over::Read(Some(i), 0.0);
                 self.view = View::Game(page);
+            }
+            Spot::Like(i) => {
+                let mut from = page.from.clone();
+                from.push(g.id);
+                self.open_from(page.like[i].clone(), from);
             }
             Spot::Shot(i) => {
                 page.over = Over::Shot(i);
@@ -613,6 +660,25 @@ impl App {
             line(&p, pos2(r.right() + 12.0, y + 3.0), note, plain(14.0), TEXT_3, across - r.width() - 12.0);
             y + 34.0
         };
+        let count = page.like.len();
+        if count > 0 {
+            const TILE: f32 = 172.0;
+            let from = y;
+            y = titled(y, "More like this", "");
+            let at = if let Some(Spot::Like(i)) = on { Some(i) } else { None };
+            let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), TILE + 48.0));
+            for (i, r) in self.strip(ui, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
+                self.tile(&p, &page.like[i], r.min, TILE, at == Some(i), true);
+                if ui.interact(r, Id::new(("like", i)), Sense::click()).clicked() {
+                    hit = Some(Spot::Like(i));
+                }
+            }
+            y = strip.bottom();
+            if at.is_some() {
+                focus = (from, y);
+            }
+            y += 30.0;
+        }
         let count = page.more.reviews.len();
         if count > 0 {
             let from = y;
@@ -667,7 +733,7 @@ impl App {
             y += 30.0;
         }
         let from = y;
-        y = titled(y, "More like this", "");
+        y = titled(y, "Browse", "");
         let mut x = edge;
         for (i, (f, v)) in tags(&g).into_iter().enumerate() {
             let name = if f == Facet::System { system(&v).to_string() } else { v.clone() };

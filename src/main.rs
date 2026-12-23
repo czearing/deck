@@ -6,6 +6,7 @@ mod db;
 mod device;
 mod emu;
 mod guide;
+mod icons;
 mod input;
 mod libretro;
 mod look;

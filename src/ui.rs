@@ -66,6 +66,8 @@ enum Ask {
     /// The home screen's rows, for this day.
     Home(u64),
     Facet(Facet),
+    /// Games like one.
+    Like(u32),
 }
 
 enum Check {
@@ -93,6 +95,7 @@ enum Told {
     List(u64, Vec<u32>),
     Home(Vec<Rail>),
     Facet(Facet, Vec<(String, u32)>),
+    Like(u32, Vec<u32>),
     Changed,
     /// The folders in one, or the places to start from.
     Folders(Option<PathBuf>, Vec<PathBuf>),
@@ -573,6 +576,7 @@ impl App {
                 Told::Facet(f, v) => {
                     self.facets.insert(f, v);
                 }
+                Told::Like(id, all) => self.alike(id, &all),
                 Told::Folders(at, all) => self.sought(at, all),
                 Told::Changed => {
                     self.rows.clear();

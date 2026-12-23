@@ -26,6 +26,7 @@ pub fn lists(data: PathBuf, asks: Receiver<Ask>, tell: Sender<Told>, ctx: Contex
                         Told::List(n, cat.list(&db, &q).unwrap_or_default())
                     }
                     Ask::Home(day) => Told::Home(db::home(&db, day).unwrap_or_default()),
+                    Ask::Like(id) => Told::Like(id, db::alike(&db, id, 24).unwrap_or_default()),
                     Ask::Facet(f) => Told::Facet(f, db::facet(&db, f).unwrap_or_default()),
                 };
                 if tell.send(told).is_err() {

@@ -25,6 +25,10 @@ struct Row {
     x: f32,
 }
 
+fn games(n: u32) -> String {
+    if n == 1 { "1 game".into() } else { format!("{} games", commas(n as usize)) }
+}
+
 pub fn glide(from: &mut f32, to: f32, ui: &Ui) {
     let d = to - *from;
     if d.abs() < 0.5 {
@@ -32,6 +36,13 @@ pub fn glide(from: &mut f32, to: f32, ui: &Ui) {
     } else {
         *from += d * (1.0 - (-ui.input(|i| i.stable_dt).min(0.05) * 18.0).exp());
         ui.ctx().request_repaint();
+    }
+}
+
+impl Row {
+    /// The last place in it. After games comes the way to all of them.
+    fn last(&self) -> usize {
+        self.rail.ids.len().max(self.rail.systems.len().saturating_sub(1))
     }
 }
 
@@ -49,7 +60,9 @@ impl Home {
             .into_iter()
             .map(|rail| {
                 let old = was.iter().find(|r| r.rail.title == rail.title);
-                Row { at: old.map_or(0, |r| r.at.min(rail.ids.len())), x: old.map_or(0.0, |r| r.x), rail }
+                let mut row = Row { at: old.map_or(0, |r| r.at), x: old.map_or(0.0, |r| r.x), rail };
+                row.at = row.at.min(row.last());
+                row
             })
             .collect();
         self.at = title.and_then(|t| self.rows.iter().position(|r| r.rail.title == t)).unwrap_or(0);
@@ -69,6 +82,11 @@ impl App {
         self.rows.get(&id).cloned()
     }
 
+    fn home_system(&self) -> Option<(String, u32)> {
+        let r = self.home.rows.get(self.home.at)?;
+        r.rail.systems.get(r.at).cloned()
+    }
+
     pub(super) fn act_home(&mut self, a: Act) {
         self.home.follow = true;
         let last = self.home.rows.len().saturating_sub(1);
@@ -79,14 +97,16 @@ impl App {
                 if let Some(r) = self.home.rows.get_mut(self.home.at) {
                     let by = if matches!(a, Act::Left | Act::Right) { 1 } else { 5 };
                     let back = matches!(a, Act::Left | Act::PrevLetter);
-                    r.at = if back { r.at.saturating_sub(by) } else { (r.at + by).min(r.rail.ids.len()) };
+                    r.at = if back { r.at.saturating_sub(by) } else { (r.at + by).min(r.last()) };
                 }
             }
             Act::Ok => {
                 if let Some(g) = self.home_game() {
                     self.open(g);
                 } else if let Some(r) = self.home.rows.get(self.home.at) {
-                    let all = r.rail.all.clone();
+                    let mut all = r.rail.all.clone();
+                    all.tags.extend(self.home_system().map(|s| (Facet::System, s.0)));
+                    self.trail.push((self.query.clone(), None));
                     self.show(all);
                 }
             }
@@ -139,7 +159,7 @@ impl App {
             let on = i == self.home.at;
             let follow = self.home.follow;
             let r = &mut self.home.rows[i];
-            let all = r.rail.ids.len();
+            let all = r.last();
             let end = ((all + 1) as f32 * step - GAP - width).max(0.0);
             if follow && on {
                 let x = r.at as f32 * step;
@@ -151,6 +171,7 @@ impl App {
             let from = ((x - GUTTER).max(0.0) / step) as usize;
             let to = ((x + width + GUTTER) / step) as usize + 1;
             let ids: Vec<u32> = r.rail.ids.iter().copied().skip(from).take(to - from).collect();
+            let systems: Vec<_> = r.rail.systems.iter().skip(from).take(to - from).cloned().collect();
             let y = area.top() + i as f32 * ROW - self.home.y;
             let color = if on { TEXT } else { TEXT_2 };
             line(&p, pos2(area.left() + GUTTER, y + 4.0), &r.rail.title, bold(17.0), color, width);
@@ -161,7 +182,10 @@ impl App {
                     self.tile(&p, &g, place(from + n), TILE, on && browsing && at == from + n, false);
                 }
             }
-            if to > all {
+            for (n, (id, count)) in systems.iter().enumerate() {
+                self.console(&p, id, *count, place(from + n), on && browsing && at == from + n);
+            }
+            if to > all && systems.is_empty() {
                 let r = Rect::from_min_size(place(all), vec2(TILE, TILE));
                 p.rect(r, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
                 centered(&p, r, "See all", bold(15.0), TEXT_2);
@@ -183,9 +207,35 @@ impl App {
         }
     }
 
+    /// A system's tile: its console, name and how many games it has.
+    fn console(&mut self, p: &Painter, id: &str, count: u32, min: Pos2, on: bool) {
+        let r = Rect::from_min_size(min, vec2(TILE, TILE));
+        p.rect(r, 8.0, if on { SURFACE_3 } else { SURFACE_2 }, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        if let Some(t) = self.art.get(&format!("system:{id}"), Size::Card) {
+            let room = Rect::from_min_max(r.min + vec2(22.0, 8.0), r.max - vec2(22.0, 48.0));
+            image(p, &t, fit(room, t.size_vec2()), 0.0);
+        }
+        line(p, r.left_bottom() + vec2(14.0, -44.0), system(id), bold(14.0), TEXT, TILE - 28.0);
+        line(p, r.left_bottom() + vec2(14.0, -25.0), &games(count), plain(12.0), TEXT_3, TILE - 28.0);
+        if on {
+            ring(p, r, 8.0);
+        }
+    }
+
     fn hero(&mut self, ui: &mut Ui, r: Rect) {
         const REST: Duration = Duration::from_millis(250);
         const SEEK: Duration = Duration::from_millis(900);
+        if let Some((id, count)) = self.home_system() {
+            let p = ui.painter().with_clip_rect(r);
+            let left = r.left() + GUTTER;
+            let y = line(&p, pos2(left, r.top() + 14.0), system(&id), bold(30.0), TEXT, r.width() * 0.56).bottom() + 8.0;
+            line(&p, pos2(left, y), &games(count), plain(15.0), TEXT_2, 300.0);
+            if let Some(t) = self.art.get(&format!("system:{id}"), Size::Card) {
+                let room = Rect::from_center_size(pos2(r.left() + r.width() * 0.76, r.center().y), vec2(300.0, HERO - 12.0));
+                image(&p, &t, fit(room, t.size_vec2()), 0.0);
+            }
+            return;
+        }
         let Some(g) = self.home_game() else { return };
         if self.home.more.as_ref().is_none_or(|m| m.0 != g.id) {
             let more = db::detail(&self.db, &g).unwrap_or_default();
