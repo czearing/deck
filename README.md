@@ -94,6 +94,8 @@ Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Appl
 - `ports.txt` names the game a port or program is, in the format of [Deck's own list](assets/ports.txt).
 - `server.txt` has the server for cloud saves: `address = https://…` and `key = …`.
 
+On Windows, a game started from Deck that opens in a resizable window is made to fill the screen after a few seconds.
+
 Choose **Power → Look for new games** to rescan. Deck downloads the LaunchBox Games Database (about 110 MB, checked
 monthly) and describes every retro and PC game from it at once, offline. Steam games are described from Steam, and reviews come from
 Steam and Backloggd as you open games. Run `deck fetch` to do it all in one pass.

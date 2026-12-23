@@ -216,6 +216,11 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
         let mut ours: Option<u32> = None;
         let mut until: Option<Instant> = None;
         let mut games = Vec::new();
+        // Since when a game Deck started may still need to be made full screen.
+        #[cfg(windows)]
+        let mut opening: Option<Instant> = None;
+        #[cfg(windows)]
+        let mut fill = os::Fill::default();
         // How many looks in a row something else has been in front of the game.
         let mut away = 0;
         loop {
@@ -235,6 +240,10 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
                     thaw();
                     (ours, away, met, front) = (Some(id), 0, false, None);
                     until = now.as_ref().is_none_or(|n| n.id != id).then(|| Instant::now() + STARTS);
+                    #[cfg(windows)]
+                    {
+                        opening = until.map(|_| Instant::now());
+                    }
                 }
                 Ok(Watch::Never) => (ours, until) = (None, None),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -254,6 +263,13 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
                 } else {
                     thaw();
                     (met, front) = (true, None);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(n) = now.as_ref().filter(|n| Some(n.id) == ours && opening.is_some()) {
+                let its = |pid: u32| pid != me && (n.pids.contains(&pid) || pids(n.id).contains(&pid));
+                if fill.look(its) || opening.is_some_and(|t| t.elapsed() > STARTS) {
+                    opening = None;
                 }
             }
             if !asked && until.is_none() && now.as_ref().is_some_and(Found::alive) {
@@ -396,7 +412,8 @@ fn listen(bell: &Path) {
 #[cfg(windows)]
 mod os {
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_TIMEOUT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::System::Threading::*;
@@ -542,6 +559,61 @@ mod os {
             }
         }
         true
+    }
+
+    /// Makes a game that opened in a window fill the screen, once it has had time to do so itself.
+    #[derive(Default)]
+    pub struct Fill {
+        /// The window in front, where it is, and for how many looks it has been there.
+        at: (isize, [i32; 4], u32),
+        /// Only once each, so one put back in a window stays in it.
+        done: Vec<isize>,
+    }
+
+    impl Fill {
+        /// True once the game is full screen by itself.
+        pub fn look(&mut self, its: impl Fn(u32) -> bool) -> bool {
+            const LOOKS: u32 = 3;
+            // SAFETY: plain calls on a window that may have closed, which they allow, into structs of the size given.
+            unsafe {
+                let w = GetForegroundWindow();
+                let mut pid = 0;
+                GetWindowThreadProcessId(w, &mut pid);
+                if w.is_null() || self.done.contains(&(w as isize)) || !its(pid) || IsIconic(w) != 0 {
+                    return false;
+                }
+                let mut r: RECT = std::mem::zeroed();
+                let mut m: MONITORINFO = std::mem::zeroed();
+                m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetWindowRect(w, &mut r) == 0 || GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut m) == 0 {
+                    return false;
+                }
+                let (s, style) = (m.rcMonitor, GetWindowLongPtrW(w, GWL_STYLE) as u32);
+                let framed = style & WS_CAPTION == WS_CAPTION;
+                let covers = r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom;
+                if covers && !(framed && IsZoomed(w) != 0) {
+                    return true;
+                }
+                // Launchers and messages mostly have no frame or a fixed size, and look wrong when stretched.
+                if !framed || style & (WS_THICKFRAME | WS_MAXIMIZEBOX) == 0 || !GetWindow(w, GW_OWNER).is_null() {
+                    return false;
+                }
+                let now = [r.left, r.top, r.right, r.bottom];
+                let looks = if (self.at.0, self.at.1) == (w as isize, now) { self.at.2 + 1 } else { 1 };
+                self.at = (w as isize, now, looks);
+                if looks < LOOKS {
+                    return false;
+                }
+                self.done.push(w as isize);
+                if IsZoomed(w) != 0 {
+                    ShowWindowAsync(w, SW_RESTORE);
+                }
+                SetWindowLongPtrW(w, GWL_STYLE, (style & !(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE)) as isize);
+                let how = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+                SetWindowPos(w, std::ptr::null_mut(), s.left, s.top, s.right - s.left, s.bottom - s.top, how);
+            }
+            false
+        }
     }
 
     pub fn give_way() {
