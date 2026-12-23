@@ -2,7 +2,7 @@
 //! fetched whole now and then rather than asked about one game at a time, so a library of any size is described at once.
 //! Only what Deck shows is kept, and descriptions only for systems in the library: they're most of its size.
 use crate::look::{apart, halves, terms, FEWEST};
-use crate::tag;
+use crate::{pc, tag};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -18,7 +18,7 @@ const FORMAT: i64 = 1;
 /// Letters of a description that are kept.
 const LONGEST: usize = 6000;
 
-fn key(title: &str) -> String {
+pub fn key(title: &str) -> String {
     terms(title).concat()
 }
 
@@ -276,6 +276,13 @@ fn build(db: &mut Connection, file: &Path, have: &HashSet<String>, ready: &dyn F
         }
         Ok(())
     };
+    // Ports are of games on any system, so theirs are described too.
+    let mut ports: HashSet<String> = HashSet::new();
+    let data = tag::folder(&tx);
+    for path in tx.prepare("SELECT path FROM game WHERE system=?")?.query_map([pc::ID], |r| r.get::<_, String>(0))? {
+        ports.extend(pc::name(&data, &path?).tries.iter().map(|t| self::key(t)));
+    }
+    let mut ported: HashSet<i64> = HashSet::new();
     let mut seen = 0u32;
     records(zip.by_name("Metadata.xml")?, |kind, f| {
         seen += 1;
@@ -319,7 +326,10 @@ fn build(db: &mut Connection, file: &Path, have: &HashSet<String>, ready: &dyn F
                     }
                 }
                 of.insert(id, system);
-                if let Some(t) = f.get("Overview").filter(|_| have.contains(*system)) {
+                if ports.contains(&self::key(name)) {
+                    ported.insert(id);
+                }
+                if let Some(t) = f.get("Overview").filter(|_| have.contains(*system) || ported.contains(&id)) {
                     told.insert(id, t.chars().take(LONGEST).collect());
                 }
             }
@@ -345,7 +355,7 @@ fn build(db: &mut Connection, file: &Path, have: &HashSet<String>, ready: &dyn F
                             covers.insert(id, (suits, file.clone()));
                         }
                     }
-                    "Screenshot - Gameplay" if have.contains(of[&id]) => {
+                    "Screenshot - Gameplay" if have.contains(of[&id]) || ported.contains(&id) => {
                         let all = shots.entry(id).or_default();
                         if all.len() < 2 {
                             all.push(file.clone());
@@ -488,6 +498,59 @@ fn name(db: &Connection, id: u32, guide: i64, edition: Option<String>) -> Result
     Ok(())
 }
 
+/// The game a program is, or is a port of.
+fn port(db: &Connection, name: &pc::Name) -> Result<Option<i64>> {
+    for title in &name.tries {
+        let first = name.of.as_deref().or((!name.port).then_some(pc::ID));
+        if let Some(n) = first.map_or(Ok(None), |s| find(db, s, title, None, true))? {
+            return Ok(Some(n));
+        }
+        let mut best: Option<(i64, i64)> = None;
+        for s in tag::SYSTEMS {
+            if let Some(n) = find(db, s.id, title, None, true)? {
+                let votes = db.prepare_cached("SELECT votes FROM guide WHERE id=?")?.query_row([n], |r| r.get(0))?;
+                best = best.max(Some((votes, n)));
+            }
+        }
+        if best.is_some() {
+            return Ok(best.map(|b| b.1));
+        }
+    }
+    like(db, pc::ID, &name.title, None)
+}
+
+/// Names a program after the game it is. One that turns out to be another game starts over.
+fn program(db: &Connection, id: u32, path: &str, had: Option<i64>) -> Result<Option<i64>> {
+    let name = pc::name(&tag::folder(db), path);
+    let found = port(db, &name)?;
+    let title = match found {
+        Some(n) => db.query_row("SELECT name FROM guide WHERE id=?", [n], |r| r.get(0))?,
+        None => name.title,
+    };
+    if had.is_some() && had != found {
+        db.execute(
+            "UPDATE game SET year=NULL,genre=NULL,developer=NULL,publisher=NULL,players=NULL,art=NULL,summary=NULL,
+            score=NULL,rates=NULL,rank=NULL,looked=0 WHERE id=?",
+            [id],
+        )?;
+        db.execute("DELETE FROM review WHERE game=?", [id])?;
+    }
+    let was: String = db.query_row("SELECT sort FROM game WHERE id=?", [id], |r| r.get(0))?;
+    db.execute(
+        "UPDATE game SET title=?1,sort=?2,edition=?3 WHERE id=?4 AND (title<>?1 OR edition IS NOT ?3)",
+        params![title, crate::db::sort_key(&title), name.edition, id],
+    )?;
+    crate::versions::settle(db, pc::ID, &was)?;
+    crate::versions::settle_one(db, id)?;
+    Ok(found)
+}
+
+/// The system of the game something is described as.
+pub fn system_of(db: &Connection, id: u32) -> Result<Option<String>> {
+    let sql = "SELECT system FROM called WHERE guide=(SELECT guide FROM game WHERE id=?) LIMIT 1";
+    Ok(db.query_row(sql, [id], |r| r.get(0)).optional()?)
+}
+
 /// Describes a game from the guide.
 pub fn fit(db: &Connection, id: u32) -> Result<()> {
     type Row = (String, String, String, Option<i64>, Option<i64>);
@@ -496,7 +559,9 @@ pub fn fit(db: &Connection, id: u32) -> Result<()> {
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
     let stem = Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mut found = None;
-    if system == "ARC" {
+    if system == pc::ID {
+        found = program(db, id, &path, had)?;
+    } else if system == "ARC" {
         let code: Option<(i64, Option<String>)> = db
             .prepare_cached("SELECT guide,edition FROM called WHERE system='ARC' AND name=? LIMIT 1")?
             .query_row([format!("@{}", stem.to_lowercase())], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -512,7 +577,7 @@ pub fn fit(db: &Connection, id: u32) -> Result<()> {
             name(db, id, n, Some(format!("v{}", v.replace('_', " · "))))?;
         }
     }
-    if found.is_none() {
+    if found.is_none() && system != pc::ID {
         let named = tag::split_name(stem).0;
         found = find(db, &system, &title, year, true)?;
         if found.is_none() && named != title {

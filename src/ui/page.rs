@@ -108,7 +108,7 @@ impl Page {
         let gone = self.g.steam().is_some() || self.more.origin.is_some();
         [
             (self.running, Spot::Quit),
-            (self.g.local && !self.running && self.g.steam().is_none(), Spot::With),
+            (self.g.local && !self.running && self.g.steam().is_none() && self.g.system != crate::pc::ID, Spot::With),
             (self.g.local, Spot::Awake),
             (self.g.played > 0 && !self.running, Spot::Forget),
             (!self.running, Spot::Hide),

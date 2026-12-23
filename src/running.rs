@@ -1,6 +1,7 @@
 //! Which game is running, and moving between it and Deck. A Steam game is known by its programs' folder, so it doesn't
-//! matter whether Deck, Steam or a shortcut started it. An emulated one is known by the emulator Deck started.
-use crate::{db, steam};
+//! matter whether Deck, Steam or a shortcut started it. So is a program with
+//! a folder of its own. An emulated one is known by the emulator Deck started.
+use crate::{db, pc, steam};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -34,8 +35,8 @@ impl Found {
     }
 
     fn awake(&self, data: &Path) -> bool {
-        if self.app > 0 {
-            return awake(data, &self.app.to_string());
+        if let Some(h) = HOMES.lock().unwrap().iter().find(|h| h.id == self.id) {
+            return awake(data, &h.key);
         }
         EMULATED.lock().unwrap().as_ref().is_some_and(|e| awake(data, &e.rom))
     }
@@ -46,11 +47,14 @@ fn plain(p: &Path) -> String {
     if cfg!(windows) { s.replace('/', "\\") } else { s }
 }
 
-/// An installed Steam game.
+/// A game with a folder of its own: one of Steam's, or a program.
 #[derive(Clone)]
 struct Home {
     id: u32,
+    /// Its Steam number, or 0.
     app: u32,
+    /// What `awake` knows it by.
+    key: String,
     path: PathBuf,
 }
 
@@ -106,9 +110,9 @@ fn find(games: &[Home]) -> Vec<Found> {
         .collect();
     for (pid, path) in os::programs() {
         let path = plain(&path);
-        let Some((game, home)) = homes.iter().find(|h| path.starts_with(&h.1)) else { continue };
+        let Some((game, _)) = homes.iter().find(|h| path.starts_with(&h.1)) else { continue };
         // Crash reporters can outlive the game they came with. An emulator can be one of Steam's games itself.
-        if path[home.len()..].contains("crash") || emulator.is_some_and(|e| e.1 == pid) {
+        if pc::crash(Path::new(&path)) || emulator.is_some_and(|e| e.1 == pid) {
             continue;
         }
         match out.iter_mut().find(|f| f.id == game.id) {
@@ -116,7 +120,7 @@ fn find(games: &[Home]) -> Vec<Found> {
             None => out.push(Found { id: game.id, app: game.app, pids: vec![pid] }),
         }
     }
-    if let Some(game) = os::steam_says().and_then(|a| games.iter().find(|h| h.app == a)) {
+    if let Some(game) = os::steam_says().and_then(|a| games.iter().find(|h| h.app == a && a > 0)) {
         if !out.iter().any(|f| f.id == game.id) {
             out.push(Found { id: game.id, app: game.app, pids: vec![] });
         }
@@ -131,7 +135,12 @@ fn homes(data: &Path) -> Vec<Home> {
         let mut q = db.prepare_cached("SELECT id FROM game WHERE path='steam:'||? AND local=1").ok()?;
         q.query_row([app], |r| r.get(0)).ok()
     };
-    let all: Vec<Home> = steam::homes().into_iter().filter_map(|(app, path)| Some(Home { id: id(app)?, app, path })).collect();
+    let mut all: Vec<Home> = steam::homes().into_iter().filter_map(|(app, path)| Some(Home { id: id(app)?, app, key: app.to_string(), path })).collect();
+    let programs = db.prepare("SELECT id,path FROM game WHERE system=? AND local=1").and_then(|mut q| {
+        q.query_map([pc::ID], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(u32, String)>, _>>()
+    });
+    let programs = programs.unwrap_or_default().into_iter();
+    all.extend(programs.filter_map(|(id, key)| Some(Home { id, app: 0, path: pc::home(data, &key)?, key })));
     HOMES.lock().unwrap().clone_from(&all);
     all
 }

@@ -403,7 +403,7 @@ pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
                 let name = crate::tag::art_name(&name);
                 d.shots.extend(["Named_Snaps", "Named_Titles"].map(|k| format!("{k}:{}/{name}", s.art)));
             }
-        } else if let Some(a) = g.art.as_ref().filter(|a| crate::tag::system(&g.system).is_some_and(|s| a.starts_with(s.art))) {
+        } else if let Some(a) = g.art.as_ref().filter(|a| crate::tag::system(&g.system).is_some_and(|s| !s.art.is_empty() && a.starts_with(s.art))) {
             // A version nobody lists shows the pictures of the one its cover is from.
             d.shots.extend(["Named_Snaps", "Named_Titles"].map(|k| format!("{k}:{a}")));
         }

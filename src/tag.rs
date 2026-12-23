@@ -1,7 +1,7 @@
 //! Finds games on disk and tags them. A scan lists files at once under their file names; tagging then works through the
 //! untagged ones by content hash, so it can stop anywhere and carry on next time.
 use crate::db::sort_key;
-use crate::{guide, versions};
+use crate::{guide, pc, versions};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
@@ -99,11 +99,13 @@ pub const SYSTEMS: &[System] = &[
     sys("PC98", "PC-98", &["hdi", "fdi", "d98", "zip", "7z"], &["pc9801"], "NEC - PC-98", &["NEC PC-9801"], "pc-9800-series"),
     sys("PC88", "PC-88", &["d88", "zip", "7z"], &["pc8801"], "NEC - PC-88", &["NEC PC-8801"], "pc-8800-series"),
     sys("DOS", "MS-DOS", &["dosz", "zip", "7z"], &["pcdos"], "DOS", &["MS-DOS"], "dos"),
+    // Programs, which `pc` finds.
+    sys(crate::pc::ID, "PC", &[], &["windows", "pcgames", "ports", "pcports", "recomps", "recompiled"], "", &["Windows"], "win"),
 ];
 
 impl System {
     /// Whether a folder is named after this system.
-    fn owns(&self, folder: &str) -> bool {
+    pub fn owns(&self, folder: &str) -> bool {
         let bare = |s: &str| {
             let s: String = s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
             let maker = ["sony", "nintendo", "sega", "microsoft", "nec", "snk", "atari", "commodore"];
@@ -272,6 +274,11 @@ fn listed(data: &Path, file: &str) -> Vec<PathBuf> {
     text.lines().map(str::trim).filter(|l| !l.is_empty()).map(PathBuf::from).collect()
 }
 
+/// The data folder a library is in.
+pub fn folder(db: &Connection) -> PathBuf {
+    db.path().and_then(|p| Path::new(p).parent()).unwrap_or(Path::new("")).to_path_buf()
+}
+
 fn secs(t: std::time::SystemTime) -> i64 {
     t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -290,6 +297,8 @@ pub fn file_name(path: &str) -> &str {
 
 struct File {
     path: String,
+    /// Its title and edition, unless they're just its file's name.
+    name: Option<(String, Option<String>)>,
     system: &'static str,
     size: i64,
     modified: i64,
@@ -333,13 +342,14 @@ fn list(db: &mut Connection, some: &mut Vec<File>, local: bool, met: &mut Met) -
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     for f in &fresh {
         let p = &f.path;
-        let (title, _) = split_name(Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or(p));
+        let named = || (split_name(Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or(p)).0, versions::edition_of(p));
+        let (title, edition) = f.name.clone().unwrap_or_else(named);
         let id = tx
             .prepare_cached(
                 "INSERT INTO game(path,title,sort,system,edition,size,modified,local) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(path) DO UPDATE SET size=excluded.size,modified=excluded.modified,state=0 RETURNING id",
             )?
-            .query_row(params![p, title, sort_key(&title), f.system, versions::edition_of(p), f.size, f.modified, local], |r| r.get(0))?;
+            .query_row(params![p, title, sort_key(&title), f.system, edition, f.size, f.modified, local], |r| r.get(0))?;
         met.add(id);
     }
     tx.commit()?;
@@ -382,6 +392,9 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
     for s in SYSTEMS {
         s.exts.iter().for_each(|e| by_ext.entry(e).or_default().push(s));
     }
+    let data = folder(db);
+    let programs = pc::Seek::new(&data, roots);
+    let changed_names = std::fs::metadata(data.join("ports.txt")).and_then(|m| m.modified()).map_or(0, secs);
     let mut changed = 0;
     let mut have = std::collections::HashSet::new();
     for (root, local) in roots.iter().map(|r| (r, true)).chain(sources.iter().map(|r| (r, false))) {
@@ -398,12 +411,26 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
         let mut met = Met::default();
         let mut some: Vec<File> = Vec::new();
         let mut broken = false;
-        for entry in walkdir::WalkDir::new(root).follow_links(true) {
+        let mut all = walkdir::WalkDir::new(root).follow_links(true).into_iter();
+        while let Some(entry) = all.next() {
             let Ok(entry) = entry else {
                 broken = true;
                 continue;
             };
             let path = entry.path();
+            let is_dir = entry.file_type().is_dir();
+            if local {
+                let game = programs.at(root, path, is_dir, |f| system_of(f, &by_ext).is_some());
+                if is_dir && (game.is_some() || path.extension().is_some_and(|e| e == "app")) {
+                    all.skip_current_dir();
+                }
+                if let Some((game, meta)) = game.and_then(|g| Some((g.to_str()?.to_string(), g.metadata().ok()?))) {
+                    let pc::Name { title, edition, .. } = pc::name(&data, &game);
+                    let modified = meta.modified().map_or(0, secs).max(changed_names);
+                    some.push(File { path: game, name: Some((title, edition)), system: pc::ID, size: meta.len() as i64, modified });
+                    continue;
+                }
+            }
             if !entry.file_type().is_file() || path.file_name().and_then(|n| n.to_str()).is_none_or(later_disc) {
                 continue;
             }
@@ -414,7 +441,7 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
             if !local && have.contains(&mark(file_name(p), size)) {
                 continue;
             }
-            some.push(File { path: p.into(), system: system.id, size, modified: meta.modified().map_or(0, secs) });
+            some.push(File { path: p.into(), name: None, system: system.id, size, modified: meta.modified().map_or(0, secs) });
             if some.len() == 2000 {
                 changed += list(db, &mut some, local, &mut met)?;
             }
@@ -555,7 +582,7 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
     // Read outside the transaction, so a slow drive doesn't hold up the library.
     let read: Vec<_> = todo
         .iter()
-        .map(|(_, p, _, local, _)| if *local { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
+        .map(|(_, p, sys, local, _)| if *local && sys != pc::ID { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
         .collect();
     let tx = db.transaction()?;
     for ((id, path, sys, _, _), sums) in todo.iter().zip(read) {

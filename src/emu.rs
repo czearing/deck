@@ -280,6 +280,15 @@ fn called(program: &Path) -> String {
     folder.or(program.file_stem()).unwrap_or_default().to_string_lossy().into_owned()
 }
 
+/// What the programs of every known emulator are called.
+pub fn names(data: &Path) -> Vec<String> {
+    catalog(data).iter().flat_map(|e| &e.programs).map(|p| p.to_lowercase()).collect()
+}
+
+pub fn among(names: &[String], file: &str) -> bool {
+    names.iter().any(|n| fits(n, file))
+}
+
 /// Whether `name` fits a pattern where * stands for anything.
 fn fits(pattern: &str, name: &str) -> bool {
     match pattern.split_once('*') {
@@ -432,7 +441,7 @@ fn strangers(here: &[Found]) -> Vec<PathBuf> {
 }
 
 /// The program inside a Mac app.
-fn inside(path: PathBuf) -> Option<PathBuf> {
+pub fn inside(path: PathBuf) -> Option<PathBuf> {
     if path.extension().is_none_or(|e| e != "app") {
         return Some(path);
     }

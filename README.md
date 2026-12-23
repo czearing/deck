@@ -54,6 +54,11 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 Deck finds them, starts each game full screen in one that plays it, and pauses, resumes, and quits it like any other game.
 **More → Play with…** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
 
+**PC games and ports** — Recompilations, fan ports, itch.io games, anything with its own program. Put each game's folder in
+`Games`, or a shortcut to it if it lives elsewhere. Deck picks the right program, starts it directly and
+pauses, resumes and quits it. A port gets the details of the game it's based on: Ship of Harkinian shows up as Ocarina of Time.
+If one is matched wrongly, rename its folder to the game's title. Saves of PC games aren't synced.
+
 **Cloud saves** — go on from where you left off on any device, through your own server. **Power → Cloud saves** opens a
 small file for the server's address and key; pick it again to try them. Deck fetches the newest save before a game starts
 and sends yours when it closes. Without the server you play as usual, and saves go up once it's back. If a game was saved in
@@ -71,7 +76,7 @@ Save states, and systems that keep every game on shared cards, such as PS2, aren
 - **Sega** — SG-1000, Master System, Game Gear, Genesis, Sega CD, 32X, Saturn, Dreamcast
 - **Atari** — 2600, 5200, 7800, 8-bit, ST, Jaguar, Lynx
 - **NEC** — TurboGrafx-16 and CD, SuperGrafx, PC-FX, PC-88, PC-98
-- **Computers** — Commodore 64, Amiga, ZX Spectrum, Amstrad CPC, MSX, X68000, DOS
+- **Computers** — PC, Commodore 64, Amiga, ZX Spectrum, Amstrad CPC, MSX, X68000, DOS
 - **Others** — Arcade, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Vectrex, Supervision
 
 Deck knows how to start [these emulators](assets/emulators.txt). Any other one works too: put it in an `Emulators` folder
@@ -84,11 +89,12 @@ Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Appl
 - `emulators.txt` adds emulators or changes how they start, in the format of [Deck's own list](assets/emulators.txt).
   A `saves` line there has Deck sync an emulator's saves.
 - `games.txt` replaces the default `Games` folder with your own folders, one per line.
+- `ports.txt` names the game a port or program is, in the format of [Deck's own list](assets/ports.txt).
 - `server.txt` has the server for cloud saves: `address = https://…` and `key = …`.
-- `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from, one per line.
+- `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from, one per line. PC games aren't read from these.
 
 Choose **Power → Look for new games** to rescan. Deck downloads the LaunchBox Games Database (about 110 MB, checked
-monthly) and describes every retro game from it at once, offline. Steam games are described from Steam, and reviews come from
+monthly) and describes every retro and PC game from it at once, offline. Steam games are described from Steam, and reviews come from
 Steam and Backloggd as you open games. Run `deck fetch` to do it all in one pass.
 
 </details>

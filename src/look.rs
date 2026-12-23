@@ -39,7 +39,11 @@ pub fn up(db: &Connection, id: u32) -> Result<bool> {
             steam_reviews(db, id, app)?
         }
         None if borrow(db, id, &title, &system)? => true,
-        None => players(db, id, &title, &system, year)?,
+        // A port is reviewed as the game it's of.
+        None => {
+            let of = if system == crate::pc::ID { crate::guide::system_of(db, id)? } else { None };
+            players(db, id, &title, of.as_ref().unwrap_or(&system), year)?
+        }
     };
     db.execute("UPDATE game SET looked=? WHERE id=?", params![now(), id])?;
     Ok(found)

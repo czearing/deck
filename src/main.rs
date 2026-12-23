@@ -8,6 +8,7 @@ mod emu;
 mod guide;
 mod input;
 mod look;
+mod pc;
 mod running;
 #[cfg(feature = "script")]
 mod script;

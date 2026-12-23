@@ -1,0 +1,54 @@
+# What ports, recompilations and new engines are called, and the game each one is, for those whose own name doesn't say.
+# Any other is matched by its name alone, so "Mario Kart 64 Recompiled" needs no line here.
+#
+# To name or correct one, make a ports.txt like this in Deck's data folder; what's there comes first. A name is that of
+# the program or its folder. The system, by its short name in src/tag.rs, can be left out.
+#
+# name, another name = Title | SYSTEM
+
+Ship of Harkinian, SoH, Shipwright = The Legend of Zelda: Ocarina of Time | N64
+2 Ship 2 Harkinian, 2ship, 2s2h = The Legend of Zelda: Majora's Mask | N64
+Zelda 64 Recompiled, Zelda 64 Recomp = The Legend of Zelda: Majora's Mask | N64
+Zelda3 = The Legend of Zelda: A Link to the Past | SNES
+Ghostship, sm64, sm64pc, sm64ex, sm64plus, sm64rt, sm64coopdx, sm64 us f3dex2e, Render96ex = Super Mario 64 | N64
+Starship = Star Fox 64 | N64
+SpaghettiKart = Mario Kart 64 | N64
+Banjo Recompiled, Banjo Recomp = Banjo-Kazooie | N64
+Goemon 64 Recompiled = Mystical Ninja Starring Goemon | N64
+pd, Perfect Dark PC = Perfect Dark | N64
+smw = Super Mario World | SNES
+Unleashed Recompiled, Unleashed Recomp = Sonic Unleashed | X360
+Marathon Recompiled, Marathon Recomp = Sonic the Hedgehog | X360
+Sonic 3 AIR = Sonic the Hedgehog 3 | GEN
+OpenGOAL = Jak and Daxter: The Precursor Legacy | PS2
+Cannonball = Out Run | ARC
+re3, gta3 = Grand Theft Auto III | PC
+reVC = Grand Theft Auto: Vice City | PC
+OpenRCT2 = RollerCoaster Tycoon 2 | PC
+OpenTTD = Transport Tycoon Deluxe
+OpenLoco = Chris Sawyer's Locomotion | PC
+OpenMW = The Elder Scrolls III: Morrowind | PC
+Daggerfall Unity = The Elder Scrolls II: Daggerfall
+OpenXcom = X-COM: UFO Defense
+CorsixTH = Theme Hospital | PC
+KeeperFX = Dungeon Keeper
+DevilutionX = Diablo | PC
+fheroes2 = Heroes of Might and Magic II
+VCMI = Heroes of Might and Magic III | PC
+Julius, Augustus = Caesar III | PC
+GZDoom, UZDoom, Chocolate Doom, Crispy Doom, DSDA Doom, PrBoom Plus = Doom | DOS
+dhewm3 = Doom 3 | PC
+ECWolf = Wolfenstein 3D | DOS
+vkQuake, QuakeSpasm, Ironwail = Quake
+yquake2 = Quake II | PC
+ioquake3 = Quake III Arena | PC
+EDuke32 = Duke Nukem 3D | DOS
+NBlood = Blood | DOS
+The Force Engine = Star Wars: Dark Forces | DOS
+OpenJK = Star Wars Jedi Knight: Jedi Academy | PC
+OpenMoHAA = Medal of Honor: Allied Assault | PC
+D1X Rebirth = Descent | DOS
+D2X Rebirth = Descent II | DOS
+TR1X, OpenLara = Tomb Raider
+TR2X = Tomb Raider II
+Isle Portable = LEGO Island | PC

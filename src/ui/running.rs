@@ -2,6 +2,7 @@
 use super::*;
 use crate::cloud::{self, Done, Fail, Pick};
 use crate::emu::{self, Choice, Ready};
+use crate::pc;
 use crate::running::{self, Watch};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -52,6 +53,9 @@ impl App {
             let (g, data, tell) = (g.clone(), self.data.clone(), self.tell.clone());
             std::thread::spawn(move || {
                 let how = db::open(&data).and_then(|db| {
+                    if g.system == pc::ID {
+                        return Ok(Ok(Ok(pc::ready(&g.path)?)));
+                    }
                     let how = emu::ready(&data, &db, &g.system, &g.path)?;
                     if let Ok(Ready { save: Some(at), .. }) = &how {
                         match cloud::sync(&data, &db, &g.system, &g.path, at, pick) {
@@ -98,15 +102,21 @@ impl App {
         match run.spawn() {
             Ok(mut child) => {
                 (s.host, s.since) = (ready.name, Instant::now());
-                let gone = s.gone.clone();
+                let (gone, program) = (s.gone.clone(), g.system == pc::ID);
                 running::emulating(&self.data, g.id, &g.path, child.id());
                 std::thread::spawn(move || {
                     let _ = child.wait();
+                    // It may only have been a launcher, with the game still to come.
+                    if program {
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
                     gone.store(true, Relaxed);
                 });
                 let _ = self.watch.send(Watch::Ours(g.id));
                 // Its saves are in this one now, so installing another later changes nothing by itself.
-                let _ = emu::choose(&self.db, &g.system, &ready.key);
+                if !program {
+                    let _ = emu::choose(&self.db, &g.system, &ready.key);
+                }
             }
             Err(e) => {
                 self.starting = None;
@@ -136,8 +146,8 @@ impl App {
 
     /// Sends the save of a game that just closed.
     fn send_save(&self, id: u32) {
-        let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()).filter(|g| g.steam().is_none()) else { return };
-        if cloud::server(&self.data).is_none() {
+        let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) else { return };
+        if g.steam().is_some() || g.system == pc::ID || cloud::server(&self.data).is_none() {
             return;
         }
         let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());

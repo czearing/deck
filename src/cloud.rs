@@ -405,7 +405,7 @@ pub fn catch_up(data: &Path, db: &Connection) -> Result<(), Fail> {
     }
     LATE.store(false, Relaxed);
     let all: Vec<(String, String)> = db
-        .prepare("SELECT system,path FROM game WHERE played>0 AND local=1 AND system<>'STEAM' ORDER BY played DESC LIMIT 300")?
+        .prepare("SELECT system,path FROM game WHERE played>0 AND local=1 AND system NOT IN ('STEAM','PC') ORDER BY played DESC LIMIT 300")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let fresh = |rom: &str| row(db, rom).is_some_and(|r| !r.stamp.is_empty() && r.stamp == stamp(&r.path));
