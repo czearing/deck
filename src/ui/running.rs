@@ -1,6 +1,6 @@
 //! Games as they start, run and end, in Steam or in an emulator.
 use super::*;
-use crate::emu::{self, Ready};
+use crate::emu::{self, Choice, Ready};
 use crate::running::{self, Watch};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -41,29 +41,27 @@ impl App {
             let _ = self.watch.send(Watch::Ours(g.id));
             new.host = "Steam".into();
         } else {
-            // RetroArch may need a core downloaded first.
+            // Finding its emulator takes a moment, and that may have something to download first.
             let (g, data, tell) = (g.clone(), self.data.clone(), self.tell.clone());
             std::thread::spawn(move || {
-                let how = emu::ready(&data, &g.system, &g.path).map_err(|e| e.to_string());
-                let _ = tell.send(Told::Emulator(g, how));
+                let how = db::open(&data).and_then(|db| emu::ready(&data, &db, &g.system, &g.path));
+                let _ = tell.send(Told::Emulator(Box::new(g), how.map_err(|e| e.to_string())));
             });
         }
         self.starting = Some(new);
     }
 
-    /// Starts a game in the emulator found for it, or says which ones would play it.
-    pub(super) fn emulate(&mut self, g: Game, how: Result<Option<Ready>, String>) {
+    /// Starts a game in the emulator found for it, or offers what else could play it.
+    pub(super) fn emulate(&mut self, g: Game, how: Result<Result<Ready, Vec<Choice>>, String>) {
         // Backed out of since.
         let Some(s) = self.starting.as_mut().filter(|s| s.id == g.id && s.host.is_empty()) else { return };
         let ready = match how {
-            Ok(Some(ready)) => ready,
-            Ok(None) => {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(all)) => {
                 self.starting = None;
                 self.say(format!("{} games need an emulator", system(&g.system)));
-                let mut all = emu::suits(&self.data, &g.system);
-                all.retain(|e| !e.site.is_empty());
                 if let (View::Game(page), false) = (&mut self.view, all.is_empty()) {
-                    page.over = Over::Need(0, all);
+                    page.over = Over::With(0, all);
                 }
                 return;
             }
@@ -85,12 +83,23 @@ impl App {
                     gone.store(true, Relaxed);
                 });
                 let _ = self.watch.send(Watch::Ours(g.id));
+                // Its saves are in this one now, so installing another later changes nothing by itself.
+                let _ = emu::choose(&self.db, &g.system, &ready.key);
             }
             Err(e) => {
                 self.starting = None;
                 self.say(format!("{} couldn't be started: {e}", ready.name));
             }
         }
+    }
+
+    /// Lists what could play a game, once that's been looked for.
+    pub(super) fn play_with(&mut self, g: Game) {
+        let (data, tell) = (self.data.clone(), self.tell.clone());
+        std::thread::spawn(move || {
+            let all = db::open(&data).map(|db| emu::choices(&data, &db, &g.system)).unwrap_or_default();
+            let _ = tell.send(Told::Choices(g.id, all));
+        });
     }
 
     pub(super) fn is_running(&self, id: u32) -> bool {

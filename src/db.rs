@@ -16,8 +16,19 @@ pub fn open(dir: &Path) -> Result<Connection> {
     let db = Connection::open(dir.join("deck.db"))?;
     db.busy_timeout(std::time::Duration::from_secs(20))?;
     db.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-32000; PRAGMA mmap_size=1073741824;
-        CREATE TABLE IF NOT EXISTS game(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=1073741824;",
+    )?;
+    // Each part of Deck that reads the library opens it for itself, so an up-to-date one is ready at once.
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 9 {
+        upgrade(&db, dir)?;
+    }
+    borrow_known(&db, dir)?;
+    Ok(db)
+}
+
+fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS game(
             id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, title TEXT NOT NULL, sort TEXT NOT NULL,
             system TEXT NOT NULL, edition TEXT, year INTEGER, genre TEXT, developer TEXT, publisher TEXT, series TEXT,
             players TEXT, summary TEXT, sha1 TEXT, art TEXT, size INTEGER NOT NULL DEFAULT 0,
@@ -97,10 +108,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
         )?;
     }
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 4 {
-        let tx = db.unchecked_transaction()?;
-        crate::tag::weigh(&tx)?;
-        tx.execute_batch("PRAGMA user_version=4")?;
-        tx.commit()?;
+        db.execute_batch("PRAGMA user_version=4")?;
     }
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 5 {
         db.execute_batch(
@@ -158,8 +166,23 @@ pub fn open(dir: &Path) -> Result<Connection> {
             COMMIT;",
         )?;
     }
-    borrow_known(&db, dir)?;
-    Ok(db)
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 9 {
+        // Retro games place by their ratings alone. Each says how many gave one, as in "12 players on Backloggd".
+        db.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE game DROP COLUMN seen;
+            WITH r AS (SELECT id, max(COALESCE(CAST(rates AS INTEGER),0),1) v,
+                min(score+CASE WHEN rates LIKE '%Backloggd' THEN {} ELSE 0 END,100) s FROM game WHERE system<>'STEAM')
+            UPDATE game SET rank=(r.s*r.v+2800)*10/(r.v+40) FROM r
+            WHERE r.id=game.id AND rank IS NOT (r.s*r.v+2800)*10/(r.v+40);
+            PRAGMA user_version=9;
+            COMMIT;",
+            crate::tag::BACKLOGGD
+        ))?;
+        // The emulator Deck once had inside kept its cores here.
+        let _ = std::fs::remove_dir_all(dir.join("cores"));
+    }
+    Ok(())
 }
 
 /// A new device starts from the `known.db` shipped beside the app, so games are recognised offline.
@@ -581,7 +604,10 @@ fn picks(db: &Connection, f: Facet, v: &str, day: u64, seen: &mut Vec<String>) -
     let mixed = format!("SELECT id,sort FROM ({best}) ORDER BY (id*2654435761+?2)*2654435761%1000003");
     row(db, &mut out, seen, &mixed, params![v, (n % 1000003) as i64], ROW)?;
     let last: i64 = db.query_row(&format!("SELECT COALESCE(max(id),0) FROM game WHERE {c}=? AND hidden=0"), [v], |r| r.get(0))?;
-    let any = format!("SELECT id,sort FROM game WHERE {c}=? AND id>=? AND art IS NOT NULL AND hidden=0 LIMIT 1");
+    // A few on from anywhere, as a big library can have hardly any with a cover.
+    let any = format!(
+        "SELECT id,sort FROM (SELECT id,sort,art FROM game WHERE {c}=? AND hidden=0 AND id>=? LIMIT 200) WHERE art IS NOT NULL LIMIT 1"
+    );
     for _ in 0..ROW * 2 {
         if out.len() >= ROW {
             break;
@@ -755,7 +781,7 @@ fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
         return Ok(out);
     }
     let sql = match f {
-        Facet::Decade => format!("SELECT (year/10*10)||'s', count(*) FROM game WHERE hidden=0 AND year>0 GROUP BY 1 ORDER BY 1 DESC"),
+        Facet::Decade => "SELECT (year/10*10)||'s', count(*) FROM game WHERE hidden=0 AND year>0 GROUP BY 1 ORDER BY 1 DESC".into(),
         _ => {
             let by = if f == Facet::System { "1" } else { "2 DESC, 1" };
             format!("SELECT {c}, count(*) FROM game WHERE hidden=0 AND {c} IS NOT NULL GROUP BY {c} ORDER BY {by} LIMIT 500")

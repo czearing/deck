@@ -1,7 +1,7 @@
 //! A game's own page and the power menu.
 use super::*;
 use crate::device::{self, Power};
-use crate::emu::Emulator;
+use crate::emu::{self, Choice, Does};
 use crate::versions::{self, Version};
 use crate::{look, tag};
 use std::rc::Rc;
@@ -16,8 +16,8 @@ pub enum Over {
     More(usize),
     /// Another game is running: quit it for this one, or go back to it.
     Swap(usize),
-    /// Nothing here plays it: the emulators that would, and where to get them.
-    Need(usize, Vec<Emulator>),
+    /// What could play it, and where to get more.
+    With(usize, Vec<Choice>),
     /// Its other versions, to change to one.
     Versions(usize),
 }
@@ -54,6 +54,8 @@ enum Spot {
     Forget,
     /// Keeps it out of every list, or puts it back.
     Hide,
+    /// Picks what plays its system.
+    With,
     /// Whether it stands still while Deck is in front.
     Awake,
     Text,
@@ -71,7 +73,7 @@ impl Page {
             Over::Read(_, y) => (2, *y as usize),
             Over::More(at) => (3, *at),
             Over::Swap(at) => (4, *at),
-            Over::Need(at, _) => (5, *at),
+            Over::With(at, _) => (5, *at),
             Over::Versions(at) => (6, *at),
         };
         [1, over, 0, at]
@@ -103,6 +105,7 @@ impl Page {
         let gone = self.g.steam().is_some() || self.more.origin.is_some();
         [
             (self.running, Spot::Quit),
+            (self.g.local && !self.running && self.g.steam().is_none(), Spot::With),
             (self.g.local, Spot::Awake),
             (self.g.played > 0 && !self.running, Spot::Forget),
             (!self.running, Spot::Hide),
@@ -224,9 +227,24 @@ impl App {
         }
     }
 
-    fn visit(&mut self, site: &str) {
-        if device::open(site).is_err() {
-            self.say("Your browser couldn't be opened");
+    /// Shows what could play a game, if it's still the one open.
+    pub(super) fn offer(&mut self, id: u32, all: Vec<Choice>) {
+        if let View::Game(page) = &mut self.view {
+            if page.g.id == id && page.over == Over::No && !all.is_empty() {
+                page.over = Over::With(0, all);
+            }
+        }
+    }
+
+    /// Plays this game and the rest of its system with what was picked, or opens where to get it.
+    fn take(&mut self, does: Does, g: Game) {
+        match does {
+            Does::Play(key) => match emu::choose(&self.db, &g.system, &key) {
+                Ok(()) => self.main(g),
+                Err(e) => self.say(format!("Couldn't keep that: {e}")),
+            },
+            Does::Get(site) if device::open(&site).is_err() => self.say("Your browser couldn't be opened"),
+            Does::Get(_) => {}
         }
     }
 
@@ -292,14 +310,16 @@ impl App {
             self.view = View::Game(page);
             return;
         }
-        if let Over::Need(at, all) = &mut page.over {
+        if let Over::With(at, all) = &mut page.over {
             match a {
                 Act::Up => *at = at.saturating_sub(1),
                 Act::Down => *at = (*at + 1).min(all.len() - 1),
                 Act::Ok => {
-                    let site = all[*at].site.clone();
+                    let does = all[*at].does.clone();
                     page.over = Over::No;
-                    self.visit(&site);
+                    let g = page.g.clone();
+                    self.view = View::Game(page);
+                    return self.take(does, g);
                 }
                 Act::Back => page.over = Over::No,
                 _ => {}
@@ -369,7 +389,7 @@ impl App {
 
     fn press(&mut self, spot: Spot, mut page: Box<Page>) {
         let g = page.g.clone();
-        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide) || spot == Spot::Quit && page.sure {
+        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide | Spot::With) || spot == Spot::Quit && page.sure {
             page.over = Over::No;
             self.view = View::Game(page.clone());
         }
@@ -387,6 +407,7 @@ impl App {
                 self.favorite(&g);
                 self.refresh(g.id);
             }
+            Spot::With => self.play_with(g),
             Spot::Remove => self.take_off(&g),
             Spot::Forget => {
                 let _ = self.db.execute("UPDATE game SET played=0 WHERE id=?", [g.id]);
@@ -728,6 +749,7 @@ impl App {
                 .map(|s| match s {
                     Spot::Quit if page.sure => "Quit without saving?",
                     Spot::Quit => "Quit game",
+                    Spot::With => "Play with…",
                     Spot::Awake if page.awake => "Behind Deck: keeps running",
                     Spot::Awake => "Behind Deck: paused",
                     Spot::Forget => "Remove from Continue",
@@ -773,9 +795,8 @@ impl App {
             }
             return;
         }
-        if let Over::Need(at, all) = &page.over {
-            let names: Vec<String> = all.iter().map(|e| format!("Get {}", e.name)).collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Over::With(at, all) = &page.over {
+            let names: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
             let picked = menu(ui, full, &names, *at);
             if !matches!(picked, Picked::No) {
                 if let View::Game(p) = &mut self.view {
@@ -783,7 +804,7 @@ impl App {
                 }
             }
             if let Picked::One(i) = picked {
-                self.visit(&all[i].site);
+                self.take(all[i].does.clone(), page.g.clone());
             }
             return;
         }

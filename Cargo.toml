@@ -39,5 +39,6 @@ winresource = { version = "0.1", default-features = false }
 script = []
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = true

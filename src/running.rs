@@ -1,7 +1,6 @@
 //! Which game is running, and moving between it and Deck. A Steam game is known by its programs' folder, so it doesn't
 //! matter whether Deck, Steam or a shortcut started it. An emulated one is known by the emulator Deck started.
 use crate::{db, steam};
-use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -127,15 +126,12 @@ fn find(games: &[Home]) -> Vec<Found> {
 
 /// Installed games in the library. Steam's own tools are installed the same way but aren't in it.
 fn homes(data: &Path) -> Vec<Home> {
-    let ids = || -> anyhow::Result<HashMap<u32, u32>> {
-        let c = db::open(data)?;
-        let mut q = c.prepare("SELECT CAST(substr(path,7) AS INTEGER),id FROM game WHERE system='STEAM' AND local=1")?;
-        let ids = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-        Ok(ids)
+    let Ok(db) = db::open(data) else { return Vec::new() };
+    let id = |app: u32| {
+        let mut q = db.prepare_cached("SELECT id FROM game WHERE path='steam:'||? AND local=1").ok()?;
+        q.query_row([app], |r| r.get(0)).ok()
     };
-    let ids = ids().unwrap_or_default();
-    let all = steam::homes().into_iter().filter_map(|(app, path)| Some(Home { id: *ids.get(&app)?, app, path }));
-    let all: Vec<Home> = all.collect();
+    let all: Vec<Home> = steam::homes().into_iter().filter_map(|(app, path)| Some(Home { id: id(app)?, app, path })).collect();
     HOMES.lock().unwrap().clone_from(&all);
     all
 }

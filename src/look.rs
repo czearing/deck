@@ -400,7 +400,7 @@ fn players(db: &Connection, id: u32, title: &str, system: &str, year: Option<i64
                 return Ok(false);
             }
             if tried.insert(game.clone()) {
-                if let Some(found) = page(db, id, title, system, near, &game, number)? {
+                if let Some(found) = page(db, id, near, &game, number)? {
                     return Ok(found);
                 }
             }
@@ -431,7 +431,7 @@ fn search(query: &str, title: &str, year: Option<i64>) -> Result<Vec<(String, i6
 }
 
 /// Takes what one of the site's pages says, unless that game was never on this system.
-fn page(db: &Connection, id: u32, title: &str, system: &str, near: &[&str], game: &str, number: i64) -> Result<Option<bool>> {
+fn page(db: &Connection, id: u32, near: &[&str], game: &str, number: i64) -> Result<Option<bool>> {
     std::thread::sleep(GAP);
     let page = String::from_utf8_lossy(&fetch(&format!("{SITE}/games/{game}/"))?).into_owned();
     if !after(&page, "release_platform:", '/').any(|p| near.contains(&p)) {
@@ -453,7 +453,7 @@ fn page(db: &Connection, id: u32, title: &str, system: &str, near: &[&str], game
     }
     let score = (sum / n as f64 * 20.0).round() as i64;
     let rates = format!("{n} players on Backloggd");
-    let rank = crate::tag::rank(system, title, Some(((score + crate::tag::BACKLOGGD).min(100), n as i64)));
+    let rank = crate::db::rank((score + crate::tag::BACKLOGGD).min(100), n as i64);
     // One measure for the whole library where there is one.
     db.execute(
         "UPDATE game SET score=?, rates=?, rank=? WHERE id=? AND NOT EXISTS(SELECT 1 FROM guide WHERE id=game.guide AND votes>=?)",

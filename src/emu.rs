@@ -1,25 +1,46 @@
 //! Finds the emulators on this device and starts games in them. Which there are and how each starts is in
-//! `assets/emulators.txt`, which one in the data folder can add to.
-use crate::tag;
+//! `assets/emulators.txt`, which one in the data folder can add to. None is favoured: the last used for a system plays
+//! it, and any program can be picked.
 use crate::web::fetch;
 use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Default, PartialEq)]
-pub struct Emulator {
-    pub name: String,
+#[derive(Default)]
+struct Emulator {
+    name: String,
     systems: Vec<String>,
     programs: Vec<String>,
     run: Vec<String>,
-    pub site: String,
+    /// The core it loads for each system, for one that works that way.
+    cores: Vec<(String, String)>,
+    site: String,
 }
 
 /// A game's emulator, and what to start it with.
 pub struct Ready {
     pub name: String,
+    /// What `choose` keeps it by.
+    pub key: String,
     pub program: PathBuf,
     pub args: Vec<String>,
+}
+
+/// Something in the list of what could play a game.
+#[derive(Clone, PartialEq)]
+pub struct Choice {
+    pub label: String,
+    pub does: Does,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Does {
+    /// Plays the game's system from now on: the name of a known emulator, or the whole path of another program.
+    Play(String),
+    /// Opens where to get it.
+    Get(String),
 }
 
 fn read(text: &str) -> Vec<Emulator> {
@@ -29,12 +50,17 @@ fn read(text: &str) -> Vec<Emulator> {
             all.push(Emulator { name: name.trim().into(), ..Default::default() });
         } else if let (Some(e), Some((key, v))) = (all.last_mut(), line.split_once('=')) {
             let v = v.trim();
+            let words = || v.split_whitespace().map(str::to_string);
             match key.trim() {
-                "systems" => e.systems = v.split_whitespace().map(str::to_uppercase).collect(),
+                "systems" => e.systems.extend(words().map(|s| s.to_uppercase())),
+                "cores" => {
+                    e.cores = words().filter_map(|w| w.split_once(':').map(|(s, c)| (s.to_uppercase(), c.into()))).collect();
+                    e.systems.extend(e.cores.iter().map(|c| c.0.clone()));
+                }
                 // A whole path can have spaces in it.
                 "programs" if Path::new(v).is_absolute() => e.programs = vec![v.into()],
-                "programs" => e.programs = v.split_whitespace().map(str::to_string).collect(),
-                "run" => e.run = v.split_whitespace().map(str::to_string).collect(),
+                "programs" => e.programs = words().collect(),
+                "run" => e.run = words().collect(),
                 "site" => e.site = v.into(),
                 _ => {}
             }
@@ -43,31 +69,94 @@ fn read(text: &str) -> Vec<Emulator> {
     all
 }
 
-/// The emulators that play `system`, best first.
-pub fn suits(data: &Path, system: &str) -> Vec<Emulator> {
+/// Every emulator Deck knows, the user's own first and then those made for the fewest systems.
+fn catalog(data: &Path) -> Vec<Emulator> {
     let mut all = read(&std::fs::read_to_string(data.join("emulators.txt")).unwrap_or_default());
-    for e in read(include_str!("../assets/emulators.txt")) {
-        if !all.iter().any(|a| a.name.eq_ignore_ascii_case(&e.name)) {
-            all.push(e);
+    let mut rest = read(include_str!("../assets/emulators.txt"));
+    rest.sort_by_key(|e| e.systems.len());
+    for e in rest {
+        match all.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&e.name)) {
+            Some(own) if own.cores.is_empty() => own.cores = e.cores,
+            Some(_) => {}
+            None => all.push(e),
         }
     }
-    all.retain(|e| e.systems.iter().any(|s| s == system));
     all
 }
 
-/// The emulator that plays this game and how, or nothing if none is on this device.
-pub fn ready(data: &Path, system: &str, rom: &str) -> Result<Option<Ready>> {
-    for e in suits(data, system) {
-        let Some(program) = e.programs.iter().find_map(|p| find(p)) else { continue };
-        let core = match tag::system(system) {
-            Some(s) if e.run.iter().any(|a| a == "{core}") => core(&program, s.core)?.to_string_lossy().into_owned(),
-            _ => String::new(),
-        };
-        let args = e.run.iter().map(|a| a.replace("{core}", &core).replace("{rom}", rom)).collect();
-        let name = e.name.split(" for ").next().unwrap_or(&e.name).to_string();
-        return Ok(Some(Ready { name, program, args }));
+/// Those that play `system`, starting with the one in use.
+fn suited<'a>(all: &'a [Emulator], system: &str, used: Option<&str>) -> Vec<&'a Emulator> {
+    let mut suits: Vec<&Emulator> = all.iter().filter(|e| e.systems.iter().any(|s| s == system)).collect();
+    suits.sort_by_key(|e| used != Some(&e.name));
+    suits
+}
+
+/// What last played a system.
+fn used(db: &Connection, system: &str) -> Option<String> {
+    let mut q = db.prepare_cached("SELECT value FROM kept WHERE name='emu:'||?").ok()?;
+    q.query_row([system], |r| r.get(0)).optional().ok().flatten()
+}
+
+pub fn choose(db: &Connection, system: &str, key: &str) -> Result<()> {
+    db.execute("INSERT OR REPLACE INTO kept VALUES('emu:'||?,?)", [system, key])?;
+    Ok(())
+}
+
+/// The emulator that plays this game and how, or what else could when none here is known to.
+pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Result<Ready, Vec<Choice>>> {
+    let used = used(db, system);
+    if let Some(program) = used.as_deref().map(PathBuf::from).filter(|p| p.is_absolute() && p.exists()) {
+        let (name, key) = (called(&program), program.to_string_lossy().into_owned());
+        let program = inside(program).with_context(|| format!("{name} couldn't be opened"))?;
+        return Ok(Ok(Ready { name, key, program, args: vec![rom.into()] }));
     }
-    Ok(None)
+    let all = catalog(data);
+    let suits = suited(&all, system, used.as_deref());
+    let here = programs(&suits);
+    let Some((e, program)) = suits.iter().find_map(|e| Some((e, pick(e, &here)?))) else {
+        return Ok(Err(choices(data, db, system)));
+    };
+    let mut core_at = String::new();
+    if e.run.iter().any(|a| a == "{core}") {
+        let known = e.cores.iter().chain(all.iter().flat_map(|a| &a.cores)).find(|c| c.0 == system);
+        let known = known.with_context(|| format!("{} has no core for this system", e.name))?;
+        core_at = core(&program, &known.1)?.to_string_lossy().into_owned();
+    }
+    let at = Path::new(rom);
+    let fill = |a: &String| match a.as_str() {
+        "{core}" => core_at.clone(),
+        "{folder}" => at.parent().unwrap_or(at).to_string_lossy().into_owned(),
+        "{name}" => at.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+        _ => a.replace("{rom}", rom),
+    };
+    Ok(Ok(Ready { name: e.name.clone(), key: e.name.clone(), args: e.run.iter().map(fill).collect(), program }))
+}
+
+/// Everything that could play a system: the emulators here that are known to, any other program among the user's
+/// emulators, and where to get one when there's little to pick from.
+pub fn choices(data: &Path, db: &Connection, system: &str) -> Vec<Choice> {
+    let used = used(db, system);
+    let all = catalog(data);
+    let every: Vec<&Emulator> = all.iter().collect();
+    let here = programs(&every);
+    let play = |name: String, key: String| {
+        let label = if used.as_ref() == Some(&key) { format!("{name} · in use") } else { name };
+        Choice { label, does: Does::Play(key) }
+    };
+    let (have, lack): (Vec<_>, Vec<_>) = suited(&all, system, used.as_deref()).into_iter().partition(|e| pick(e, &here).is_some());
+    let mut out: Vec<Choice> = have.iter().map(|e| play(e.name.clone(), e.name.clone())).collect();
+    out.extend(strangers(&here).iter().map(|p| play(called(p), p.to_string_lossy().into_owned())));
+    if have.len() < 2 {
+        let lack = lack.iter().filter(|e| !e.site.is_empty());
+        out.extend(lack.map(|e| Choice { label: format!("Get {}", e.name), does: Does::Get(e.site.clone()) }));
+    }
+    out
+}
+
+/// What to call a program that isn't known. On Windows its folder says more than the file does.
+fn called(program: &Path) -> String {
+    let folder = program.parent().filter(|p| cfg!(windows) && !own().iter().any(|o| o == p)).and_then(Path::file_name);
+    folder.or(program.file_stem()).unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// Whether `name` fits a pattern where * stands for anything.
@@ -78,19 +167,25 @@ fn fits(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// Where programs get installed or unpacked. In the first kind everything's an emulator; the others hold much else.
-fn places() -> [Vec<PathBuf>; 2] {
+/// Where emulators get unpacked, and little else.
+fn own() -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let mut own = vec![home.join("Emulators"), home.join("Emulation")];
+    if cfg!(windows) {
+        own.extend(std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("EmuDeck").join("Emulators")));
+        own.extend(["C:\\", "D:\\", "E:\\"].iter().flat_map(|d| ["Emulators", "Emulation"].map(|n| Path::new(d).join(n))));
+    }
+    own
+}
+
+/// Where programs of every kind get installed or unpacked.
+fn shared() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let mut own = vec![home.join("Emulators"), home.join("Emulation")];
     let mut any = Vec::new();
     if cfg!(windows) {
-        own.extend(env("APPDATA").map(|p| p.join("EmuDeck").join("Emulators")));
-        own.push(home.join("scoop").join("apps"));
-        for drive in ["C:\\", "D:\\", "E:\\"].map(PathBuf::from) {
-            own.extend(["Emulators", "Emulation"].map(|n| drive.join(n)));
-            any.push(drive);
-        }
+        any.push(home.join("scoop").join("apps"));
+        any.extend(["C:\\", "D:\\", "E:\\"].map(PathBuf::from));
         any.extend(["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA"].iter().filter_map(|k| env(k)));
         any.extend(env("LOCALAPPDATA").map(|p| p.join("Programs")));
         any.extend(["Downloads", "Desktop"].map(|n| home.join(n)));
@@ -99,47 +194,120 @@ fn places() -> [Vec<PathBuf>; 2] {
         any.extend(["/var/lib/flatpak/exports/bin".into(), home.join(".local/share/flatpak/exports/bin")]);
     }
     any.extend(crate::steam::commons());
-    any.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths));
-    [own, any]
+    // Not where programming tools go, like .cargo, as some share an emulator's name.
+    let tools = |p: &PathBuf| {
+        let hidden = |n: &str| n.starts_with('.') && n.len() > 2 && ![".local", ".nix-profile"].contains(&n);
+        p.iter().any(|n| hidden(&n.to_string_lossy()))
+    };
+    any.extend(std::env::var_os("PATH").iter().flat_map(std::env::split_paths).filter(|p| !tools(p)));
+    any
 }
 
-fn find(pattern: &str) -> Option<PathBuf> {
-    if Path::new(pattern).is_absolute() {
-        return Path::new(pattern).exists().then(|| inside(pattern.into())).flatten();
-    }
-    // Names for other systems.
-    let kind = Path::new(pattern).extension().and_then(|e| e.to_str()).unwrap_or("");
-    if (kind == "exe") != cfg!(windows) || kind == "app" && cfg!(not(target_os = "macos")) {
-        return None;
-    }
-    let low = pattern.to_lowercase();
-    let hint: String = low.chars().take_while(|c| c.is_alphanumeric()).collect();
-    let hint = hint.trim_end_matches("windows64").trim_end_matches("windows").to_string();
-    let [own, any] = places();
-    let own = own.iter().find_map(|p| seek(p, &low, &hint, true, 3));
-    own.or_else(|| any.iter().find_map(|p| seek(p, &low, &hint, false, 2))).and_then(inside)
+/// Folders beside emulators that hold none, and can be huge.
+const BESIDE: [&str; 6] = ["roms", "bios", "saves", "storage", "textures", "tools"];
+
+/// A program with one of the names looked for.
+struct Found {
+    /// Which place it's in and how deep: the nearest is the likeliest.
+    near: (usize, u32),
+    name: String,
+    path: PathBuf,
 }
 
-/// Looks in `dir` and then in the folders in it: only ones named like the emulator, unless `all`.
-fn seek(dir: &Path, low: &str, hint: &str, all: bool, deep: u32) -> Option<PathBuf> {
-    let mut found: Vec<PathBuf> = Vec::new();
-    let mut more: Vec<(PathBuf, bool)> = Vec::new();
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().to_lowercase();
-        if fits(low, &name) && (name.ends_with(".app") || e.path().is_file()) {
-            found.push(e.path());
-        } else if deep > 0 && !name.ends_with(".app") && e.path().is_dir() {
-            let named = name.contains(hint);
-            if all || named {
-                more.push((e.path(), all || named));
+#[derive(Default)]
+struct Look {
+    names: Vec<String>,
+    hints: Vec<String>,
+    found: Vec<Found>,
+}
+
+/// Goes through every place once, looking for any of these emulators.
+fn programs(all: &[&Emulator]) -> Vec<Found> {
+    let mut look = Look::default();
+    for p in all.iter().flat_map(|e| &e.programs) {
+        // Some names are for other systems.
+        let kind = Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("");
+        if Path::new(p).is_absolute() || (kind == "exe") != cfg!(windows) || kind == "app" && cfg!(not(target_os = "macos")) {
+            continue;
+        }
+        let low = p.to_lowercase();
+        let hint: String = low.chars().take_while(|c| c.is_alphanumeric()).collect();
+        look.hints.push(hint.trim_end_matches("windows64").trim_end_matches("windows").to_string());
+        look.names.push(low);
+    }
+    let own = own();
+    own.iter().enumerate().for_each(|(i, p)| look.seek(p, true, (i, 0), 3));
+    let mut met = HashSet::new();
+    for (i, p) in shared().iter().enumerate().filter(|(_, p)| met.insert(p.to_path_buf())) {
+        look.seek(p, false, (own.len() + i, 0), 2);
+    }
+    look.found
+}
+
+impl Look {
+    /// Looks in `dir` and in the folders in it: only those named like an emulator, unless `all`.
+    fn seek(&mut self, dir: &Path, all: bool, near: (usize, u32), deep: u32) {
+        let Ok(dir) = std::fs::read_dir(dir) else { return };
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let app = name.ends_with(".app");
+            if self.names.iter().any(|n| fits(n, &name)) && (app || e.path().is_file()) {
+                self.found.push(Found { near, name, path: e.path() });
+            } else if deep > 0 && !app && !BESIDE.contains(&name.as_str()) {
+                // A short name turns up inside too many others.
+                let like = |h: &String| if h.len() < 5 { name.starts_with(h.as_str()) } else { name.contains(h.as_str()) };
+                let named = !all && self.hints.iter().any(like);
+                if (all || named) && e.path().is_dir() {
+                    self.seek(&e.path(), true, (near.0, near.1 + 1), deep - 1);
+                }
             }
         }
     }
-    // The newest, when the version is in the name.
-    found.into_iter().max().or_else(|| {
-        more.sort();
-        more.iter().rev().find_map(|(p, all)| seek(p, low, hint, *all, deep - 1))
-    })
+}
+
+/// Where an emulator is, if it was found.
+fn pick(e: &Emulator, here: &[Found]) -> Option<PathBuf> {
+    let one = |p: &String| {
+        if Path::new(p).is_absolute() {
+            return Some(PathBuf::from(p)).filter(|p| p.exists());
+        }
+        let low = p.to_lowercase();
+        let fit = here.iter().filter(|f| fits(&low, &f.name));
+        // The newest, when the version is in the name.
+        Some(fit.min_by(|a, b| a.near.cmp(&b.near).then_with(|| b.path.cmp(&a.path)))?.path.clone())
+    };
+    e.programs.iter().find_map(one).and_then(inside)
+}
+
+/// Programs among the user's emulators that aren't a known one.
+fn strangers(here: &[Found]) -> Vec<PathBuf> {
+    let kind = match std::env::consts::OS {
+        "windows" => "exe",
+        "macos" => "app",
+        _ => "appimage",
+    };
+    let program = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind));
+    let mut out = Vec::new();
+    for e in own().iter().filter_map(|p| std::fs::read_dir(p).ok()).flatten().flatten() {
+        let (path, name) = (e.path(), e.file_name().to_string_lossy().to_lowercase());
+        if BESIDE.contains(&name.as_str()) || here.iter().any(|f| f.path.starts_with(&path)) {
+            continue;
+        }
+        if program(&path) {
+            out.push(path);
+        } else if path.is_dir() {
+            // The one named most like its folder, or else the biggest, which a setup or crash helper isn't.
+            let all = walkdir::WalkDir::new(&path).max_depth(2).into_iter().flatten().filter(|f| program(f.path()));
+            let best = all.max_by_key(|f| {
+                let file = f.file_name().to_string_lossy().to_lowercase();
+                let alike = file.chars().zip(name.chars()).take_while(|(a, b)| a == b).count();
+                (if alike > 2 { alike } else { 0 }, f.metadata().map_or(0, |m| m.len()))
+            });
+            out.extend(best.map(|f| f.into_path()));
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The program inside a Mac app.
@@ -157,7 +325,7 @@ fn inside(path: PathBuf) -> Option<PathBuf> {
     all.into_iter().next()
 }
 
-/// RetroArch's core for a system, put where RetroArch keeps them if it isn't there yet.
+/// A core for RetroArch, put where RetroArch keeps them if it isn't there yet.
 fn core(program: &Path, name: &str) -> Result<PathBuf> {
     let (os, ext) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", _) => ("windows/x86_64", "dll"),

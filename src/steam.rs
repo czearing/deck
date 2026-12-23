@@ -4,7 +4,7 @@ use crate::db::{self, sort_key};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
@@ -292,7 +292,7 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
     let counted = counted(db)?;
     let tx = db.transaction()?;
     let mut changed = 0;
-    let run = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as i64;
+    let mut met = HashSet::new();
     for id in ids {
         let none = Value::Null;
         let c = info.get(&id).unwrap_or(&none);
@@ -300,10 +300,11 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
         if blind {
             let (local, size) = (on.is_some_and(|i| i.ready), on.map_or(0, |i| i.size));
             let known = tx
-                .prepare_cached("UPDATE game SET seen=?, local=?, size=?, played=max(played,?) WHERE path=?")?
-                .execute(params![run, local, size, played(id), format!("steam:{id}")])?;
+                .prepare_cached("UPDATE game SET local=?, size=?, played=max(played,?) WHERE path=?")?
+                .execute(params![local, size, played(id), format!("steam:{id}")])?;
             if known > 0 {
                 changed += known;
+                met.insert(format!("steam:{id}"));
                 continue;
             }
         }
@@ -361,13 +362,17 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
                 pad,
                 rank
             ])?;
-        tx.prepare_cached("UPDATE game SET seen=?, shots=COALESCE(shots,?) WHERE path=?")?.execute(params![
-            run,
+        tx.prepare_cached("UPDATE game SET shots=? WHERE path=? AND shots IS NULL")?.execute(params![
             format!("steam:{id}/{}", asset(c, "library_hero", "library_hero.jpg")),
             path
         ])?;
+        met.insert(path);
     }
-    changed += tx.execute("DELETE FROM game WHERE system='STEAM' AND seen<>?", [run])?;
+    let all: Vec<String> =
+        tx.prepare("SELECT path FROM game WHERE system='STEAM'")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    for path in all.iter().filter(|p| !met.contains(*p)) {
+        changed += tx.execute("DELETE FROM game WHERE path=?", [path])?;
+    }
     tx.commit()?;
     Ok(changed)
 }

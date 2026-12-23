@@ -50,40 +50,30 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 
 **Sounds** — soft ticks as you move around. **Power → Turn sounds off** silences them.
 
-**Retro** — Put games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac, and install the emulators you like.
-Deck finds them, starts each game full screen in the right one, and pauses, resumes, and quits it like any other game.
-[RetroArch](https://www.retroarch.com/?page=platforms) alone covers most systems, and Deck adds the cores it needs.
+**Retro** — Put games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac, and install any emulators you like.
+Deck finds them, starts each game full screen in one that plays it, and pauses, resumes, and quits it like any other game.
+**More → Play with…** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
 
 <details>
 <summary>Supported systems and library settings</summary>
 
-| Systems | Emulators, in order of preference |
-| --- | --- |
-| NES, Famicom Disk System, SNES, Nintendo 64, Virtual Boy, Pokémon Mini | RetroArch |
-| Master System, Game Gear, SG-1000, Genesis, Sega CD, 32X, Saturn | RetroArch |
-| Atari 2600, 5200, 7800, 8-bit, ST, Jaguar, Lynx | RetroArch |
-| TurboGrafx-16 and CD, SuperGrafx, PC-FX, PC-88, PC-98 | RetroArch |
-| Arcade, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Vectrex, Supervision | RetroArch |
-| Commodore 64, Amiga, ZX Spectrum, Amstrad CPC, MSX, X68000, DOS | RetroArch |
-| Game Boy, Game Boy Color, Game Boy Advance | RetroArch, mGBA |
-| PlayStation | DuckStation, RetroArch |
-| PlayStation 2 | PCSX2, RetroArch |
-| PSP | PPSSPP, RetroArch |
-| GameCube, Wii | Dolphin, RetroArch |
-| Nintendo DS | melonDS, RetroArch |
-| Nintendo 3DS | Azahar, RetroArch |
-| Dreamcast | Flycast, RetroArch |
-| Wii U | Cemu |
-| Xbox | xemu |
-| Xbox 360 | Xenia |
-| PlayStation 3 | RPCS3 |
-| Switch | Ryujinx |
+- **Nintendo** — NES, Famicom Disk System, SNES, Nintendo 64, GameCube, Wii, Wii U, Switch, Game Boy, Game Boy Color, Game Boy Advance, DS, 3DS, Virtual Boy, Pokémon Mini
+- **Sony** — PlayStation, PlayStation 2, PlayStation 3, PSP
+- **Microsoft** — Xbox, Xbox 360
+- **Sega** — SG-1000, Master System, Game Gear, Genesis, Sega CD, 32X, Saturn, Dreamcast
+- **Atari** — 2600, 5200, 7800, 8-bit, ST, Jaguar, Lynx
+- **NEC** — TurboGrafx-16 and CD, SuperGrafx, PC-FX, PC-88, PC-98
+- **Computers** — Commodore 64, Amiga, ZX Spectrum, Amstrad CPC, MSX, X68000, DOS
+- **Others** — Arcade, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Vectrex, Supervision
+
+Deck knows how to start [these emulators](assets/emulators.txt). Any other one works too: put it in an `Emulators` folder
+in your home folder and pick it with **Play with…**, or add it to `emulators.txt` to have it start full screen.
 
 Disc games, zipped games, and arcade games go in a folder named after their system, such as `Games\PS2` or `Games\Arcade`. Some emulators need a BIOS from your own console.
 
 Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application Support/Deck` on Mac:
 
-- `emulators.txt` adds emulators or changes how they start, in the format of [`assets/emulators.txt`](assets/emulators.txt).
+- `emulators.txt` adds emulators or changes how they start, in the format of [Deck's own list](assets/emulators.txt).
 - `games.txt` replaces the default `Games` folder with your own folders, one per line.
 - `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from, one per line.
 

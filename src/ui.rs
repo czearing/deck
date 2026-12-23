@@ -64,7 +64,6 @@ enum Check {
     Steam,
 }
 
-/// Whether it's a good time for work nobody asked for.
 /// How much may be done in the background: nothing beside a game or while Deck is out of sight.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Default)]
 pub enum Ease {
@@ -91,8 +90,10 @@ enum Told {
     Looked(u32),
     /// The game that's running, when that changes.
     Running(Option<u32>),
-    /// The emulator for a game that was asked for, if there is one.
-    Emulator(Game, Result<Option<crate::emu::Ready>, String>),
+    /// The emulator for a game that was asked for, or what else could play it.
+    Emulator(Box<Game>, Result<Result<crate::emu::Ready, Vec<crate::emu::Choice>>, String>),
+    /// What could play a game.
+    Choices(u32, Vec<crate::emu::Choice>),
     /// This newer build is in place for the next start.
     Updated(u64),
 }
@@ -209,7 +210,7 @@ fn commas(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -553,7 +554,8 @@ impl App {
                     }
                 }
                 Told::Running(id) => self.changed(id),
-                Told::Emulator(g, how) => self.emulate(g, how),
+                Told::Emulator(g, how) => self.emulate(*g, how),
+                Told::Choices(id, all) => self.offer(id, all),
                 Told::Updated(n) => self.updated = Some(n),
                 Told::Looked(id) => {
                     let shown = self.rows.contains_key(&id) || self.home.more.as_ref().is_some_and(|m| m.0 == id);
@@ -1230,7 +1232,7 @@ impl App {
             View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
-                Over::More(_) | Over::Swap(_) | Over::Need(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+                Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
                 Over::Read(Some(_), _) => &[["LS", "↑ ↓", "Scroll"], ["LS", "← →", "Next review"], ["B", "Esc", "Close"]],
                 _ => &[["LS", "↑ ↓", "Scroll"], ["B", "Esc", "Close"]],
             },

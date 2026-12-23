@@ -279,7 +279,7 @@ fn build(db: &mut Connection, file: &Path, have: &HashSet<String>, ready: &dyn F
     let mut seen = 0u32;
     records(zip.by_name("Metadata.xml")?, |kind, f| {
         seen += 1;
-        if seen % 20_000 == 0 {
+        if seen.is_multiple_of(20_000) {
             ready();
         }
         let Some(id) = f.get("DatabaseID").and_then(|n| n.parse::<i64>().ok()) else {
@@ -491,7 +491,7 @@ fn name(db: &Connection, id: u32, guide: i64, edition: Option<String>) -> Result
 /// Describes a game from the guide.
 pub fn fit(db: &Connection, id: u32) -> Result<()> {
     type Row = (String, String, String, Option<i64>, Option<i64>);
-    let (path, mut title, system, year, had): Row = db
+    let (path, title, system, year, had): Row = db
         .prepare_cached("SELECT path,title,system,year,guide FROM game WHERE id=?")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
     let stem = Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -535,12 +535,11 @@ pub fn fit(db: &Connection, id: u32) -> Result<()> {
         }
         return Ok(());
     };
-    title = db.prepare_cached("SELECT title FROM game WHERE id=?")?.query_row([id], |r| r.get(0)).unwrap_or(title);
     let (score, votes): (Option<i64>, i64) = db
         .prepare_cached("SELECT score,votes FROM guide WHERE id=?")?
         .query_row([n], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let rates = score.map(|_| format!("{votes} players on LaunchBox"));
-    let rank = score.and_then(|s| tag::rank(&system, &title, Some((s, votes))));
+    let rank = score.map(|s| crate::db::rank(s, votes));
     // A cover guessed from the file's name may not be there.
     db.prepare_cached(
         "UPDATE game SET guide=g.id, score=COALESCE(g.score,game.score), rates=COALESCE(?3,rates), rank=COALESCE(?4,rank),

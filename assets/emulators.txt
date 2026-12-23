@@ -1,14 +1,12 @@
-# The emulators Deck knows, in the order it prefers them. To add one or change how one starts, make an emulators.txt
-# like this in Deck's data folder: what's there comes first, and replaces anything here with the same name.
+# The emulators Deck knows. To add one or change how one starts, make an emulators.txt like this in Deck's data folder:
+# what's there comes first, and replaces anything here with the same name.
 #
+# Order here only breaks ties. The one last used for a system plays it, then one made for the fewest systems.
+#
+# systems   what it plays, by the short names in src/tag.rs.
 # programs  names to look for, or a whole path. * stands for anything.
-# run       what it's started with. {rom} is the game, {core} is RetroArch's core for its system.
-
-[RetroArch]
-systems = A26 A52 A78 A800 JAG LYNX ST GB GBA GBC GEN NES FDS PCE PCECD SGX PCFX SNES SMS GG SG 32X SCD N64 VB PKMN SAT ARC NGCD NGP NGPC WS WSC 3DO CDI COL INTV VEC SV C64 AMI ZX CPC MSX X68 PC98 PC88 DOS
-programs = retroarch.exe RetroArch.app retroarch
-run = -f -L {core} {rom}
-site = https://www.retroarch.com/?page=platforms
+# run       what it's started with. {rom} is the game, {folder} the folder it's in and {name} its name without ending.
+# cores     for one that loads a core per system: SYSTEM:core. {core} is that core's path.
 
 [DuckStation]
 systems = PS1
@@ -88,7 +86,191 @@ programs = mGBA.exe mGBA.app mGBA*.AppImage mgba-qt
 run = -f {rom}
 site = https://mgba.io/downloads.html
 
-[RetroArch for discs and 3D]
-systems = PS1 PSP NDS 3DS DC GC WII PS2
+[Snes9x]
+systems = SNES
+programs = snes9x*.exe Snes9x.app snes9x-gtk
+run = -fullscreen {rom}
+site = https://www.snes9x.com
+
+[bsnes]
+systems = SNES
+programs = bsnes.exe bsnes.app bsnes
+run = --fullscreen {rom}
+site = https://github.com/bsnes-emu/bsnes/releases
+
+[SameBoy]
+systems = GB GBC
+programs = sameboy.exe SameBoy.app sameboy
+run = --fullscreen {rom}
+site = https://sameboy.github.io
+
+[Mesen]
+systems = NES FDS SNES GB GBC GBA PCE PCECD SGX SMS GG SG WS WSC COL
+programs = Mesen.exe Mesen.app Mesen*.AppImage Mesen
+run = --fullscreen {rom}
+site = https://www.mesen.ca
+
+[FCEUX]
+systems = NES FDS
+programs = fceux*.exe qfceux.exe fceux.app fceux
+run = {rom}
+site = https://fceux.com
+
+[RMG]
+systems = N64
+programs = RMG.exe RMG*.AppImage RMG
+run = --fullscreen --nogui {rom}
+site = https://github.com/Rosalie241/RMG/releases
+
+[gopher64]
+systems = N64
+programs = gopher64*.exe gopher64.app gopher64-linux* gopher64
+run = --fullscreen {rom}
+site = https://github.com/gopher64/gopher64/releases
+
+[Project64]
+systems = N64
+programs = Project64.exe
+run = {rom}
+site = https://www.pj64-emu.com
+
+[Kega Fusion]
+systems = GEN SMS GG SG SCD 32X
+programs = Fusion.exe
+run = -fullscreen {rom}
+
+[BlastEm]
+systems = GEN
+programs = blastem.exe blastem
+run = -f {rom}
+site = https://www.retrodev.com/blastem
+
+[Ymir]
+systems = SAT
+programs = ymir-sdl3*.exe Ymir.app ymir-sdl3
+run = --fullscreen {rom}
+site = https://github.com/StrikerX3/Ymir/releases
+
+[redream]
+systems = DC
+programs = redream.exe redream.app redream
+run = {rom}
+site = https://redream.io
+
+[DeSmuME]
+systems = NDS
+programs = DeSmuME*.exe DeSmuME.app desmume
+run = {rom}
+site = https://desmume.org
+
+[Lime3DS]
+systems = 3DS
+programs = lime3ds.exe lime3ds-gui.exe Lime3DS.app lime3ds*.AppImage lime3ds-gui
+run = -f {rom}
+
+[Citra]
+systems = 3DS
+programs = citra-qt.exe citra-qt.app citra-qt*.AppImage citra-qt
+run = -f {rom}
+
+[Play!]
+systems = PS2
+programs = Play.exe Play!.app
+run = --fullscreen --disc {rom}
+site = https://purei.org
+
+[Eden]
+systems = SWITCH
+programs = eden.exe eden.app Eden*.AppImage eden
+run = -f -g {rom}
+site = https://eden-emu.dev
+
+[MAME]
+systems = ARC
+programs = mame.exe mame64.exe mame
+run = -skip_gameinfo -rompath {folder} {name}
+site = https://www.mamedev.org
+
+[FBNeo]
+systems = ARC
+programs = fbneo*.exe fbneo
+run = {name}
+site = https://github.com/finalburnneo/FBNeo/releases
+
+[Stella]
+systems = A26
+programs = Stella.exe Stella.app stella
+run = -fullscreen 1 {rom}
+site = https://stella-emu.github.io
+
+[Altirra]
+systems = A800 A52
+programs = Altirra64.exe Altirra.exe
+run = /f {rom}
+site = https://www.virtualdub.org/altirra.html
+
+[BigPEmu]
+systems = JAG
+programs = BigPEmu.exe BigPEmu.app bigpemu
+run = {rom}
+site = https://www.richwhitehouse.com/jaguar
+
+[Hatari]
+systems = ST
+programs = hatari.exe Hatari.app hatari
+run = --fullscreen {rom}
+site = https://hatari.tuxfamily.org
+
+[VICE]
+systems = C64
+programs = x64sc.exe x64sc.app x64sc
+run = -VICIIfull {rom}
+site = https://vice-emu.sourceforge.io
+
+[FS-UAE]
+systems = AMI
+programs = fs-uae.exe FS-UAE.app fs-uae
+run = --fullscreen=1 --floppy-drive-0={rom}
+site = https://fs-uae.net
+
+[Fuse]
+systems = ZX
+programs = fuse.exe Fuse.app fuse-gtk fuse-sdl
+run = {rom}
+site = https://fuse-emulator.sourceforge.net
+
+[Caprice32]
+systems = CPC
+programs = cap32.exe cap32
+run = {rom}
+site = https://github.com/ColinPitrat/caprice32/releases
+
+[openMSX]
+systems = MSX COL
+programs = openmsx.exe openMSX.app openmsx
+run = {rom}
+site = https://openmsx.org
+
+[ares]
+systems = A26 COL GB GBA GBC GEN 32X SCD GG SMS SG MSX N64 NES FDS NGP NGPC PCE PCECD SGX SNES WS WSC ZX
+programs = ares.exe ares.app ares
+run = --fullscreen {rom}
+site = https://ares-emu.net
+
+[Mednafen]
+systems = LYNX NGP NGPC PCE PCECD SGX PCFX PS1 SAT VB WS WSC NES SNES GB GBC GBA GEN SMS GG
+programs = mednafen.exe mednafen
+run = -video.fs 1 {rom}
+site = https://mednafen.github.io
+
+[BizHawk]
+systems = A26 A78 COL GB GBA GBC GEN GG SMS SG 32X SCD INTV LYNX N64 NES FDS NGP NGPC PCE PCECD SGX PCFX PS1 SAT SNES VB VEC WS WSC C64 ZX CPC
+programs = EmuHawk.exe
+run = --fullscreen {rom}
+site = https://tasvideos.org/BizHawk
+
+[RetroArch]
+cores = A26:stella2014 A52:a5200 A78:prosystem A800:atari800 JAG:virtualjaguar LYNX:mednafen_lynx ST:hatari GB:gambatte GBA:mgba GBC:gambatte GEN:genesis_plus_gx NES:fceumm FDS:fceumm PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx PCFX:mednafen_pcfx SNES:snes9x SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx 32X:picodrive SCD:genesis_plus_gx N64:mupen64plus_next VB:mednafen_vb PKMN:pokemini NDS:melondsds 3DS:azahar GC:dolphin WII:dolphin PS1:pcsx_rearmed PS2:pcsx2 PSP:ppsspp DC:flycast SAT:mednafen_saturn ARC:fbneo NGCD:neocd NGP:mednafen_ngp NGPC:mednafen_ngp WS:mednafen_wswan WSC:mednafen_wswan 3DO:opera CDI:same_cdi COL:gearcoleco INTV:freeintv VEC:vecx SV:potator C64:vice_x64 AMI:puae ZX:fuse CPC:cap32 MSX:bluemsx X68:px68k PC98:np2kai PC88:quasi88 DOS:dosbox_pure
 programs = retroarch.exe RetroArch.app retroarch
 run = -f -L {core} {rom}
+site = https://www.retroarch.com/?page=platforms
