@@ -1,7 +1,7 @@
 //! Looks games up online and keeps what it finds: Steam's description and screenshots, or Backloggd's player rating for
 //! a console game. Both give written reviews. An opened game goes first; the rest follow bit by bit, best known first.
 //! `looked` is when a game was last looked up: 0 is never, and `DESCRIBED` has all but its reviews.
-use crate::play::fetch;
+use crate::web::fetch;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -300,6 +300,20 @@ fn slug(system: &str) -> &'static str {
         "NES" => "nes",
         "PCE" => "turbografx16--1",
         "SNES" => "snes",
+        "SMS" => "sms",
+        "GG" => "gamegear",
+        "N64" => "n64",
+        "NDS" => "nds",
+        "3DS" => "3ds",
+        "GC" => "ngc",
+        "WII" => "wii",
+        "WIIU" => "wiiu",
+        "PS1" => "ps",
+        "PS2" => "ps2",
+        "PSP" => "psp",
+        "DC" => "dc",
+        "SAT" => "saturn",
+        "XBOX" => "xbox",
         _ => "gb",
     }
 }

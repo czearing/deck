@@ -3,9 +3,9 @@
 mod art;
 mod db;
 mod device;
+mod emu;
 mod input;
 mod look;
-mod play;
 mod running;
 #[cfg(feature = "script")]
 mod script;
@@ -13,6 +13,7 @@ mod steam;
 mod tag;
 mod ui;
 mod update;
+mod web;
 #[cfg(windows)]
 mod xbox;
 

@@ -1,0 +1,76 @@
+# The emulators Deck knows, in the order it prefers them. To add one or change how one starts, make an emulators.txt
+# like this in Deck's data folder: what's there comes first, and replaces anything here with the same name.
+#
+# programs  names to look for, or a whole path. * stands for anything.
+# run       what it's started with. {rom} is the game, {core} is RetroArch's core for its system.
+
+[RetroArch]
+systems = A26 GB GBA GBC GEN GG N64 NES PCE SAT SMS SNES
+programs = retroarch.exe RetroArch.app retroarch
+run = -f -L {core} {rom}
+site = https://www.retroarch.com/?page=platforms
+
+[DuckStation]
+systems = PS1
+programs = duckstation-qt*.exe DuckStation.app DuckStation*.AppImage duckstation-qt
+run = -batch -fullscreen -- {rom}
+site = https://www.duckstation.org
+
+[PCSX2]
+systems = PS2
+programs = pcsx2-qt*.exe PCSX2*.app pcsx2*.AppImage pcsx2-qt
+run = -batch -fullscreen -- {rom}
+site = https://pcsx2.net/downloads
+
+[PPSSPP]
+systems = PSP
+programs = PPSSPPWindows64.exe PPSSPPWindows*.exe PPSSPP*.app PPSSPPSDL PPSSPPQt
+run = --fullscreen {rom}
+site = https://www.ppsspp.org/download
+
+[Dolphin]
+systems = GC WII
+programs = Dolphin.exe Dolphin.app dolphin-emu
+run = -b -C Dolphin.Display.Fullscreen=True -C Dolphin.Interface.ConfirmStop=False -e {rom}
+site = https://dolphin-emu.org/download
+
+[melonDS]
+systems = NDS
+programs = melonDS.exe melonDS.app melonDS*.AppImage melonDS
+run = -f {rom}
+site = https://melonds.kuribo64.net/downloads.php
+
+[Azahar]
+systems = 3DS
+programs = azahar.exe Azahar.app azahar*.AppImage azahar
+run = -f {rom}
+site = https://azahar-emu.org/pages/download
+
+[Flycast]
+systems = DC
+programs = flycast.exe Flycast.app flycast*.AppImage flycast
+run = -config window:fullscreen=yes {rom}
+site = https://github.com/flyinghead/flycast/releases
+
+[Cemu]
+systems = WIIU
+programs = Cemu.exe Cemu.app Cemu*.AppImage cemu
+run = -f -g {rom}
+site = https://cemu.info
+
+[xemu]
+systems = XBOX
+programs = xemu.exe xemu.app xemu*.AppImage xemu
+run = -full-screen -dvd_path {rom}
+site = https://xemu.app
+
+[mGBA]
+systems = GBA GB GBC
+programs = mGBA.exe mGBA.app mGBA*.AppImage mgba-qt
+run = -f {rom}
+site = https://mgba.io/downloads.html
+
+[RetroArch for discs and 3D]
+systems = PS1 PSP NDS 3DS DC GC WII PS2
+programs = retroarch.exe RetroArch.app retroarch
+run = -f -L {core} {rom}

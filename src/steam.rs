@@ -195,6 +195,11 @@ fn libraries(steam: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Where Steam puts what it installs.
+pub fn commons() -> Vec<PathBuf> {
+    dir().map(libraries).unwrap_or_default().into_iter().map(|l| l.join("common")).collect()
+}
+
 fn installed(steam: &Path) -> HashMap<u32, Installed> {
     let mut out = HashMap::new();
     let all = libraries(steam).into_iter().filter_map(|l| Some((std::fs::read_dir(&l).ok()?, l)));

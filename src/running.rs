@@ -1,6 +1,7 @@
-//! Which Steam game is running, and moving between it and Deck. A game is known by its programs' folder, so it doesn't
-//! matter whether Deck, Steam or a shortcut started it.
+//! Which game is running, and moving between it and Deck. A Steam game is known by its programs' folder, so it doesn't
+//! matter whether Deck, Steam or a shortcut started it. An emulated one is known by the emulator Deck started.
 use crate::{db, steam};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -21,6 +22,8 @@ pub enum Watch {
 
 #[derive(Clone, PartialEq)]
 struct Found {
+    id: u32,
+    /// Its Steam number, or 0.
     app: u32,
     /// Empty when only Steam knows it's running.
     pids: Vec<u32>,
@@ -30,6 +33,13 @@ impl Found {
     fn alive(&self) -> bool {
         if self.pids.is_empty() { os::steam_says() == Some(self.app) } else { self.pids.iter().any(|p| os::alive(*p)) }
     }
+
+    fn awake(&self, data: &Path) -> bool {
+        if self.app > 0 {
+            return awake(data, &self.app.to_string());
+        }
+        EMULATED.lock().unwrap().as_ref().is_some_and(|e| awake(data, &e.rom))
+    }
 }
 
 fn plain(p: &Path) -> String {
@@ -37,46 +47,97 @@ fn plain(p: &Path) -> String {
     if cfg!(windows) { s.replace('/', "\\") } else { s }
 }
 
+/// An installed Steam game.
+#[derive(Clone)]
+struct Home {
+    id: u32,
+    app: u32,
+    path: PathBuf,
+}
+
+static HOMES: Mutex<Vec<Home>> = Mutex::new(Vec::new());
+
+/// The emulator Deck started last, and the game in it.
+struct Emulated {
+    id: u32,
+    rom: String,
+    pid: u32,
+}
+
+static EMULATED: Mutex<Option<Emulated>> = Mutex::new(None);
+
+/// Takes note of an emulator just started. It's kept on disk too, for a Deck that opens while it's still running.
+pub fn emulating(data: &Path, id: u32, rom: &str, pid: u32) {
+    let _ = std::fs::write(data.join("emulating"), format!("{pid}\n{}\n{rom}", program(pid)));
+    *EMULATED.lock().unwrap() = Some(Emulated { id, rom: rom.into(), pid });
+}
+
+fn program(pid: u32) -> String {
+    os::path(pid).unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Picks up an emulator that a Deck that's gone had started.
+fn resume(data: &Path) {
+    let note = std::fs::read_to_string(data.join("emulating")).unwrap_or_default();
+    let mut lines = note.splitn(3, '\n');
+    let (Some(Ok(pid)), Some(was), Some(rom)) = (lines.next().map(str::parse), lines.next(), lines.next()) else { return };
+    let id = db::open(data).ok().and_then(|c| c.query_row("SELECT id FROM game WHERE path=?", [rom], |r| r.get(0)).ok());
+    // The number may be another program's by now.
+    if let Some(id) = id.filter(|_| !was.is_empty() && program(pid) == was) {
+        EMULATED.lock().unwrap().get_or_insert(Emulated { id, rom: rom.into(), pid });
+    }
+}
+
 /// Running games, one entry each.
-fn find(homes: &[(u32, PathBuf)]) -> Vec<Found> {
-    // Programs are known by where they really are, and a library can be reached through a link.
-    let homes: Vec<(u32, String)> = homes
-        .iter()
-        .flat_map(|(a, p)| [(*a, p.clone()), (*a, p.canonicalize().unwrap_or_default())])
-        .filter(|h| h.1.is_absolute())
-        .map(|(a, p)| (a, format!("{}{}", plain(&p).trim_start_matches("\\\\?\\"), std::path::MAIN_SEPARATOR)))
-        .collect();
+fn find(games: &[Home]) -> Vec<Found> {
     let mut out: Vec<Found> = Vec::new();
+    let emulator = EMULATED.lock().unwrap().as_ref().filter(|e| os::alive(e.pid)).map(|e| (e.id, e.pid));
+    if let Some((id, pid)) = emulator {
+        out.push(Found { id, app: 0, pids: vec![pid] });
+    }
+    if games.is_empty() {
+        return out;
+    }
+    // Programs are known by where they really are, and a library can be reached through a link.
+    let homes: Vec<(&Home, String)> = games
+        .iter()
+        .flat_map(|h| [(h, h.path.clone()), (h, h.path.canonicalize().unwrap_or_default())])
+        .filter(|h| h.1.is_absolute())
+        .map(|(h, p)| (h, format!("{}{}", plain(&p).trim_start_matches("\\\\?\\"), std::path::MAIN_SEPARATOR)))
+        .collect();
     for (pid, path) in os::programs() {
         let path = plain(&path);
-        let Some((app, home)) = homes.iter().find(|h| path.starts_with(&h.1)) else { continue };
-        // Crash reporters can outlive the game they came with.
-        if path[home.len()..].contains("crash") {
+        let Some((game, home)) = homes.iter().find(|h| path.starts_with(&h.1)) else { continue };
+        // Crash reporters can outlive the game they came with. An emulator can be one of Steam's games itself.
+        if path[home.len()..].contains("crash") || emulator.is_some_and(|e| e.1 == pid) {
             continue;
         }
-        match out.iter_mut().find(|f| f.app == *app) {
+        match out.iter_mut().find(|f| f.id == game.id) {
             Some(f) => f.pids.push(pid),
-            None => out.push(Found { app: *app, pids: vec![pid] }),
+            None => out.push(Found { id: game.id, app: game.app, pids: vec![pid] }),
         }
     }
-    if let Some(app) = os::steam_says().filter(|a| homes.iter().any(|h| h.0 == *a)) {
-        if !out.iter().any(|f| f.app == app) {
-            out.push(Found { app, pids: vec![] });
+    if let Some(game) = os::steam_says().and_then(|a| games.iter().find(|h| h.app == a)) {
+        if !out.iter().any(|f| f.id == game.id) {
+            out.push(Found { id: game.id, app: game.app, pids: vec![] });
         }
     }
     out
 }
 
 /// Installed games in the library. Steam's own tools are installed the same way but aren't in it.
-fn homes(data: &Path) -> Vec<(u32, PathBuf)> {
-    let ids = || -> anyhow::Result<Vec<u32>> {
+fn homes(data: &Path) -> Vec<Home> {
+    let ids = || -> anyhow::Result<HashMap<u32, u32>> {
         let c = db::open(data)?;
-        let mut q = c.prepare("SELECT CAST(substr(path,7) AS INTEGER) FROM game WHERE system='STEAM' AND local=1")?;
-        let ids = q.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let mut q = c.prepare("SELECT CAST(substr(path,7) AS INTEGER),id FROM game WHERE system='STEAM' AND local=1")?;
+        let ids = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         Ok(ids)
     };
     let ids = ids().unwrap_or_default();
-    steam::homes().into_iter().filter(|h| ids.contains(&h.0)).collect()
+    let all = steam::homes().into_iter().filter_map(|(app, path)| Some(Home { id: *ids.get(&app)?, app, path }));
+    let all: Vec<Home> = all.collect();
+    HOMES.lock().unwrap().clone_from(&all);
+    all
 }
 
 /// Games read the controller whatever is in front, so the running one stands still while Deck is.
@@ -117,17 +178,17 @@ fn recover(data: &Path) {
     let _ = std::fs::remove_file(note);
 }
 
-/// Whether a game carries on behind Deck, as online ones may need to.
-pub fn awake(data: &Path, app: u32) -> bool {
-    std::fs::read_to_string(data.join("awake.txt")).unwrap_or_default().lines().any(|l| l.trim().parse() == Ok(app))
+/// Whether a game carries on behind Deck, as online ones may need to. It goes by its Steam number or its file.
+pub fn awake(data: &Path, game: &str) -> bool {
+    std::fs::read_to_string(data.join("awake.txt")).unwrap_or_default().lines().any(|l| l.trim() == game)
 }
 
-pub fn set_awake(data: &Path, app: u32, on: bool) -> std::io::Result<()> {
+pub fn set_awake(data: &Path, game: &str, on: bool) -> std::io::Result<()> {
     let file = data.join("awake.txt");
     let was = std::fs::read_to_string(&file).unwrap_or_default();
-    let mut all: Vec<String> = was.lines().filter(|l| l.trim().parse() != Ok(app)).map(str::to_string).collect();
+    let mut all: Vec<String> = was.lines().filter(|l| l.trim() != game).map(str::to_string).collect();
     if on {
-        all.push(app.to_string());
+        all.push(game.to_string());
         thaw();
     }
     std::fs::write(file, all.join("\n"))
@@ -141,6 +202,7 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
     const LEAVES: Duration = Duration::from_millis(400);
     std::thread::spawn(move || {
         recover(&data);
+        resume(&data);
         let me = std::process::id();
         // The game has been in front, or was running before Deck looked: it isn't still opening.
         let mut met = false;
@@ -164,10 +226,10 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
                     (met, front) = (true, None);
                     continue;
                 }
-                Ok(Watch::Ours(app)) => {
+                Ok(Watch::Ours(id)) => {
                     thaw();
-                    (ours, away, met, front) = (Some(app), 0, false, None);
-                    until = now.as_ref().is_none_or(|n| n.app != app).then(|| Instant::now() + STARTS);
+                    (ours, away, met, front) = (Some(id), 0, false, None);
+                    until = now.as_ref().is_none_or(|n| n.id != id).then(|| Instant::now() + STARTS);
                 }
                 Ok(Watch::Never) => (ours, until) = (None, None),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -180,11 +242,9 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
             if now.is_some() {
                 if os::front_is(me) {
                     let since = *front.get_or_insert_with(Instant::now);
-                    let app = now.as_ref().map_or(0, |n| n.app);
-                    if met && since.elapsed() >= LEAVES && FROZEN.lock().unwrap().is_empty() && !awake(&data, app) {
+                    if met && since.elapsed() >= LEAVES && FROZEN.lock().unwrap().is_empty() && !now.as_ref().is_some_and(|n| n.awake(&data)) {
                         // Asked for again, as a game can have started more programs since.
-                        let all = find(&games).into_iter().find(|f| f.app == app).map(|f| f.pids);
-                        freeze(&data, all.unwrap_or_default());
+                        freeze(&data, now.as_ref().map(|n| pids(n.id)).unwrap_or_default());
                     }
                 } else {
                     thaw();
@@ -199,7 +259,7 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
                 games = homes(&data);
             }
             let pick = |mut all: Vec<Found>| {
-                let i = ours.and_then(|o| all.iter().position(|f| f.app == o)).unwrap_or(0);
+                let i = ours.and_then(|o| all.iter().position(|f| f.id == o)).unwrap_or(0);
                 (i < all.len()).then(|| all.swap_remove(i))
             };
             let mut new = pick(find(&games));
@@ -208,10 +268,10 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
                 std::thread::sleep(Duration::from_millis(1200));
                 new = pick(find(&games));
             }
-            if new.as_ref().is_some_and(|n| Some(n.app) == ours) {
+            if new.as_ref().is_some_and(|n| Some(n.id) == ours) {
                 until = None;
             }
-            let (was, is) = (now.as_ref().map(|f| f.app), new.as_ref().map(|f| f.app));
+            let (was, is) = (now.as_ref().map(|f| f.id), new.as_ref().map(|f| f.id));
             now = new;
             if was != is {
                 thaw();
@@ -237,15 +297,15 @@ fn elsewhere(game: Option<&Found>) -> bool {
     pid != std::process::id() && !known && game.is_some_and(|g| !g.pids.is_empty() && !g.pids.contains(&pid))
 }
 
-fn pids(app: u32) -> Vec<u32> {
-    let home: Vec<_> = steam::homes().into_iter().filter(|h| h.0 == app).collect();
-    find(&home).into_iter().next().map(|f| f.pids).unwrap_or_default()
+fn pids(id: u32) -> Vec<u32> {
+    let home: Vec<Home> = HOMES.lock().unwrap().iter().filter(|h| h.id == id).cloned().collect();
+    find(&home).into_iter().find(|f| f.id == id).map(|f| f.pids).unwrap_or_default()
 }
 
 /// Brings a running game to the front; false if it has no window to show.
-pub fn show(app: u32) -> bool {
+pub fn show(id: u32) -> bool {
     thaw();
-    os::raise(&pids(app))
+    os::raise(&pids(id))
 }
 
 /// Lets the game about to start take the front.
@@ -254,10 +314,10 @@ pub fn give_way() {
 }
 
 /// Asks a game to close, and ends it if it hasn't after a while.
-pub fn quit(app: u32) {
+pub fn quit(id: u32) {
     std::thread::spawn(move || {
         thaw();
-        let all = pids(app);
+        let all = pids(id);
         os::close(&all);
         let since = Instant::now();
         while all.iter().any(|p| os::alive(*p)) {
@@ -342,7 +402,7 @@ mod os {
         s.encode_utf16().chain([0]).collect()
     }
 
-    fn path(pid: u32) -> Option<PathBuf> {
+    pub fn path(pid: u32) -> Option<PathBuf> {
         // SAFETY: the buffer and its length go together, and the handle is closed.
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -508,10 +568,10 @@ mod os {
     use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
     use std::path::PathBuf;
 
-    fn path(pid: i32) -> Option<PathBuf> {
+    pub fn path(pid: u32) -> Option<PathBuf> {
         let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: the buffer and its length go together.
-        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        let n = unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
         (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned().into())
     }
 
@@ -520,11 +580,11 @@ mod os {
         // SAFETY: the buffer and its size in bytes go together.
         let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32) };
         pids.truncate(n.max(0) as usize);
-        pids.into_iter().filter_map(|p| Some((p as u32, path(p)?))).collect()
+        pids.into_iter().filter_map(|p| Some((p as u32, path(p as u32)?))).collect()
     }
 
     pub fn alive(pid: u32) -> bool {
-        path(pid as i32).is_some()
+        path(pid).is_some()
     }
 
     pub fn steam_says() -> Option<u32> {
@@ -534,7 +594,7 @@ mod os {
     pub fn front() -> Option<(u32, PathBuf)> {
         // SAFETY: both may be called from any thread.
         let pid = unsafe { NSWorkspace::sharedWorkspace().frontmostApplication()?.processIdentifier() };
-        Some((pid as u32, path(pid)?))
+        Some((pid as u32, path(pid as u32)?))
     }
 
     pub fn front_is(pid: u32) -> bool {
@@ -591,8 +651,12 @@ mod os {
         all.filter_map(|d| Some((d.file_name().to_str()?.parse().ok()?, std::fs::read_link(d.path().join("exe")).ok()?))).collect()
     }
 
+    pub fn path(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+
     pub fn alive(pid: u32) -> bool {
-        std::fs::read_link(format!("/proc/{pid}/exe")).is_ok()
+        path(pid).is_some()
     }
 
     pub fn steam_says() -> Option<u32> {

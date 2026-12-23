@@ -1,6 +1,5 @@
 mod home;
 mod page;
-mod player;
 mod running;
 mod work;
 
@@ -8,12 +7,10 @@ use crate::art::{Art, Size};
 use crate::db::{self, Catalog, Detail, Facet, Game, Query, Rail, Review, Shelf};
 use crate::device;
 use crate::input::{Act, Input};
-use crate::play::{self, Player};
 use crate::tag::{self, named as system};
 use eframe::egui::{self, *};
 use home::Home;
 use page::{Over, Page};
-use player::{Menu, Session};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -82,8 +79,10 @@ enum Told {
     /// A download ended: finished, stopped, or failed.
     Got(u32, Result<bool, String>),
     Looked(u32),
-    /// The Steam game that's running, when that changes.
+    /// The game that's running, when that changes.
     Running(Option<u32>),
+    /// The emulator for a game that was asked for, if there is one.
+    Emulator(Game, Result<Option<crate::emu::Ready>, String>),
     /// This newer build is in place for the next start.
     Updated(u64),
 }
@@ -94,12 +93,6 @@ enum View {
     Filter { facet: usize, at: usize, top: f32 },
     Search { row: usize, col: usize },
     Power(usize),
-}
-
-enum Play {
-    No,
-    Starting(Game, Receiver<anyhow::Result<PathBuf>>),
-    On(Box<Session>),
 }
 
 pub struct App {
@@ -127,6 +120,7 @@ pub struct App {
     stop: Stop,
     getting: HashMap<u32, f32>,
     told: Receiver<Told>,
+    tell: Sender<Told>,
     art: Art,
     icon: TextureHandle,
     input: Input,
@@ -144,8 +138,6 @@ pub struct App {
     follow: bool,
     trail: Vec<(Query, Option<u32>)>,
     view: View,
-    play: Play,
-    settings: play::Settings,
     home: Home,
     /// How many games a screen of the grid holds.
     screen: usize,
@@ -303,17 +295,16 @@ impl App {
         work::filler(data.clone(), calm.clone(), tell.clone());
         let (watch, looks) = channel();
         let (say, ctx) = (tell.clone(), cc.egui_ctx.clone());
-        crate::running::watch(data.clone(), looks, move |app| {
-            let _ = say.send(Told::Running(app));
+        crate::running::watch(data.clone(), looks, move |id| {
+            let _ = say.send(Told::Running(id));
             ctx.request_repaint();
         });
         let _ = watch.send(crate::running::Watch::Look);
-        work::updates(data.clone(), nudges, tell, cc.egui_ctx.clone());
+        work::updates(data.clone(), nudges, tell.clone(), cc.egui_ctx.clone());
         let mut app = App {
             art: Art::new(&cc.egui_ctx, &data),
             icon,
             db,
-            settings: play::Settings::read(&data),
             data,
             ask,
             check,
@@ -334,6 +325,7 @@ impl App {
             stop,
             getting: HashMap::new(),
             told,
+            tell,
             input: Input::new(&cc.egui_ctx),
             query: Query::default(),
             asked: 0,
@@ -348,7 +340,6 @@ impl App {
             follow: true,
             trail: Vec::new(),
             view: View::Grid,
-            play: Play::No,
             home: Home::default(),
             screen: 1,
             tagging: 0,
@@ -377,10 +368,6 @@ impl App {
             } else {
                 let _ = self.watch.send(crate::running::Watch::Away);
                 self.art.rest();
-            }
-            if let (false, Play::On(s)) = (focused, &mut self.play) {
-                s.menu.get_or_insert(Menu::Main(0));
-                let _ = s.player.store();
             }
         }
         if self.leaving.is_some() {
@@ -547,7 +534,8 @@ impl App {
                         Err(e) => self.say(e),
                     }
                 }
-                Told::Running(app) => self.changed(app),
+                Told::Running(id) => self.changed(id),
+                Told::Emulator(g, how) => self.emulate(g, how),
                 Told::Updated(n) => self.updated = Some(n),
                 Told::Looked(id) => {
                     let shown = self.rows.contains_key(&id) || self.home.more.as_ref().is_some_and(|m| m.0 == id);
@@ -647,19 +635,6 @@ impl App {
         }
     }
 
-    fn launch(&mut self, g: Game, ctx: &Context) {
-        let Some(core) = tag::system(&g.system).map(|s| s.core) else {
-            return self.say(format!("{} games can't be played yet", system(&g.system)));
-        };
-        let (tx, rx) = channel();
-        let (data, ctx) = (self.data.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(play::core(&data, core));
-            ctx.request_repaint();
-        });
-        self.play = Play::Starting(g, rx);
-    }
-
     fn act(&mut self, a: Act, ctx: &Context) {
         match self.view {
             View::Search { row, col } => self.act_search(a, row, col),
@@ -669,7 +644,7 @@ impl App {
             View::Grid => self.act_grid(a),
             View::Game(ref page) => {
                 let page = page.clone();
-                self.act_game(a, page, ctx);
+                self.act_game(a, page);
             }
             View::Filter { facet, at, top } => self.act_filter(a, facet, at, top),
         }
@@ -839,7 +814,7 @@ impl App {
         self.header(ui, full);
         match self.view {
             View::Grid => {}
-            View::Game(..) => self.game(ui, full, ctx),
+            View::Game(..) => self.game(ui, full),
             View::Filter { .. } => self.filter(ui, full),
             View::Search { .. } => self.search(ui, full),
             View::Power(at) => self.power(ui, full, at, ctx),
@@ -1043,7 +1018,8 @@ impl App {
         match g.art.as_deref().and_then(|a| self.art.get(a, Size::Card)) {
             Some(t) => image(p, &t, fit(cover.shrink(1.0), t.size_vec2()), 7.0),
             None => {
-                wrapped(p, cover.min + vec2(14.0, 14.0), &g.title, bold(15.0), TEXT_3, w - 28.0, 4);
+                let y = if named && g.score.is_some() { 40.0 } else { 14.0 };
+                wrapped(p, cover.min + vec2(14.0, y), &g.title, bold(15.0), TEXT_3, w - 28.0, 4);
             }
         }
         if g.fav {
@@ -1203,7 +1179,7 @@ impl App {
             View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
-                Over::More(_) | Over::Swap(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+                Over::More(_) | Over::Swap(_) | Over::Need(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
                 Over::Read(Some(_), _) => &[["LS", "↑ ↓", "Scroll"], ["LS", "← →", "Next review"], ["B", "Esc", "Close"]],
                 _ => &[["LS", "↑ ↓", "Scroll"], ["B", "Esc", "Close"]],
             },
@@ -1255,10 +1231,7 @@ impl eframe::App for App {
         self.hear();
         self.art.tick();
         self.rest(ctx);
-        CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| match self.play {
-            Play::No => self.browse(ui, ctx),
-            _ => self.playing(ui, ctx),
-        });
+        CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.browse(ui, ctx));
         if ctx.input(|i| i.key_pressed(Key::F11)) {
             let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
@@ -1271,7 +1244,6 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        self.play = Play::No;
         crate::running::holds(false);
         if self.leaving.is_none() {
             crate::update::settle(&self.data);

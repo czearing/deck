@@ -52,21 +52,6 @@ const KEYS: [(Key, Act); 12] = [
     (Key::PageUp, PrevLetter),
     (Key::PageDown, NextLetter),
 ];
-/// libretro's joypad bits.
-const GAME_PAD: [(Button, u32); 12] = [
-    (Button::South, 0),
-    (Button::West, 1),
-    (Button::Select, 2),
-    (Button::Start, 3),
-    (Button::DPadUp, 4),
-    (Button::DPadDown, 5),
-    (Button::DPadLeft, 6),
-    (Button::DPadRight, 7),
-    (Button::East, 8),
-    (Button::North, 9),
-    (Button::LeftTrigger, 10),
-    (Button::RightTrigger, 11),
-];
 /// The controllers as they stand, kept by a thread that sleeps until one moves.
 #[derive(Default)]
 struct Pads {
@@ -74,8 +59,6 @@ struct Pads {
     held: Vec<Act>,
     /// Pressed since last looked at, so a tap between frames isn't lost.
     taps: Vec<Act>,
-    game: u32,
-    menu: bool,
     /// When Deck last came to the front.
     since: Option<Instant>,
 }
@@ -86,15 +69,6 @@ const POLLS: bool = cfg!(windows);
 /// How long presses are ignored for after that: they were meant for the game that just closed.
 const QUIET: Duration = Duration::from_millis(350);
 
-/// What's held while a game runs. The controller's buttons go by where they are.
-pub struct Held {
-    pub pad: u32,
-    pub keys: u32,
-    pub fast: bool,
-    /// The pause menu was asked for.
-    pub menu: bool,
-}
-
 pub struct Input {
     pads: Arc<Mutex<Pads>>,
     focused: Arc<AtomicBool>,
@@ -102,12 +76,9 @@ pub struct Input {
     next: Option<(Act, Instant)>,
     /// How many times the held direction has repeated, so a long hold can speed up.
     pub run: u32,
-    was_menu: bool,
     /// The controller was used last, so hints show its buttons rather than keys.
     pub pad: bool,
     was_connected: bool,
-    /// Buttons and keys that were already down when the game took over; it doesn't see them until they're let go.
-    stale: (u32, u32),
 }
 
 fn repeats(a: Act) -> bool {
@@ -127,26 +98,21 @@ impl Pads {
     fn add(&mut self, is: impl Fn(Button) -> bool, (x, y): (f32, f32)) {
         self.connected = true;
         self.held.extend(PAD.iter().filter(|(b, _)| is(*b)).map(|p| p.1));
-        self.game |= GAME_PAD.iter().filter(|k| is(k.0)).fold(0, |b, k| b | 1 << k.1);
-        for (on, act, bit) in [
-            (is(Button::DPadLeft) || x < -0.55, Left, 6),
-            (is(Button::DPadRight) || x > 0.55, Right, 7),
-            (y > 0.55, Up, 4),
-            (y < -0.55, Down, 5),
+        for (on, act) in [
+            (is(Button::DPadLeft) || x < -0.55, Left),
+            (is(Button::DPadRight) || x > 0.55, Right),
+            (y > 0.55, Up),
+            (y < -0.55, Down),
         ] {
-            if on {
-                self.game |= 1 << bit;
-                if !self.held.contains(&act) {
-                    self.held.push(act);
-                }
+            if on && !self.held.contains(&act) {
+                self.held.push(act);
             }
         }
-        self.menu |= is(Button::Select) && is(Button::Start);
     }
 
     /// Takes in how the controllers stand now, and returns whether anything changed.
     fn turn(&mut self, mut new: Pads, awake: bool) -> bool {
-        let moved = new.held != self.held || new.game != self.game || new.connected != self.connected;
+        let moved = new.held != self.held || new.connected != self.connected;
         // Controllers can take a moment to be found again.
         new.connected |= self.connected && self.since.is_some_and(|t| t.elapsed() <= QUIET);
         new.taps = std::mem::take(&mut self.taps);
@@ -241,7 +207,7 @@ impl Input {
             }
         });
         let thread = thread.thread().clone();
-        Input { pads, focused, thread, next: None, run: 0, was_menu: false, pad: false, was_connected: false, stale: (0, 0) }
+        Input { pads, focused, thread, next: None, run: 0, pad: false, was_connected: false }
     }
 
     pub fn focus(&mut self, on: bool) {
@@ -316,30 +282,9 @@ impl Input {
         out
     }
 
-    pub fn game(&mut self, ctx: &egui::Context, buttons: &[(&str, u32, Key)]) -> Held {
-        let ways = [(Key::ArrowUp, 4), (Key::ArrowDown, 5), (Key::ArrowLeft, 6), (Key::ArrowRight, 7), (Key::Enter, 3)];
-        let (keys, fast, menu) = ctx.input(|i| {
-            let all = ways.into_iter().chain(buttons.iter().map(|b| (b.2, b.1)));
-            let keys = all.filter(|k| i.key_down(k.0)).fold(0, |b, k| b | 1 << k.1);
-            let menu = i.key_pressed(Key::Escape) || i.key_pressed(Key::P);
-            (keys | (i.modifiers.shift as u32) << 2, i.key_down(Key::Tab), menu)
-        });
-        let mut p = self.pads.lock().unwrap();
-        p.taps.clear();
-        let menu = menu || p.menu && !self.was_menu;
-        self.was_menu = p.menu;
-        let (pad, connected, faster) = (p.game, p.connected, p.held.contains(&NextLetter));
-        drop(p);
-        self.used(keys != 0 || fast, pad != 0 || faster, connected);
-        self.stale = (self.stale.0 & pad, self.stale.1 & keys);
-        let (pad, keys) = (pad & !self.stale.0, keys & !self.stale.1);
-        Held { pad, keys, fast: fast || faster, menu }
-    }
-
-    /// Buttons still down from a game aren't presses in the menu it opened, nor the other way round.
-    pub fn swallow(&mut self) {
+    /// Buttons still down from a game aren't presses here.
+    fn swallow(&mut self) {
         self.pads.lock().unwrap().taps.clear();
         self.next = None;
-        self.stale = (u32::MAX, u32::MAX);
     }
 }

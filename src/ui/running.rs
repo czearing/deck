@@ -1,16 +1,21 @@
-//! Steam games as they start, run and end. Emulated ones are in `player`.
+//! Games as they start, run and end, in Steam or in an emulator.
 use super::*;
+use crate::emu::{self, Ready};
 use crate::running::{self, Watch};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub struct Running {
-    pub app: u32,
     pub id: u32,
     pub title: String,
 }
 
 pub struct Starting {
-    app: u32,
+    id: u32,
     title: String,
+    /// What it starts in, once that's known.
+    host: String,
+    /// The emulator has closed.
+    gone: Arc<AtomicBool>,
     since: Instant,
     /// When the game was first seen running, and when it was last pushed to the front.
     seen: Option<Instant>,
@@ -19,13 +24,73 @@ pub struct Starting {
 
 impl App {
     pub(super) fn start(&mut self, g: &Game) {
-        let Some(app) = g.steam().and_then(|a| a.parse().ok()) else { return };
-        running::give_way();
-        if device::open(&format!("steam://rungameid/{app}")).is_err() {
-            return self.say("Steam couldn't be opened");
+        let mut new = Starting {
+            id: g.id,
+            title: g.title.clone(),
+            host: String::new(),
+            gone: Default::default(),
+            since: Instant::now(),
+            seen: None,
+            pushed: None,
+        };
+        if let Some(app) = g.steam() {
+            running::give_way();
+            if device::open(&format!("steam://rungameid/{app}")).is_err() {
+                return self.say("Steam couldn't be opened");
+            }
+            let _ = self.watch.send(Watch::Ours(g.id));
+            new.host = "Steam".into();
+        } else {
+            // RetroArch may need a core downloaded first.
+            let (g, data, tell) = (g.clone(), self.data.clone(), self.tell.clone());
+            std::thread::spawn(move || {
+                let how = emu::ready(&data, &g.system, &g.path).map_err(|e| e.to_string());
+                let _ = tell.send(Told::Emulator(g, how));
+            });
         }
-        let _ = self.watch.send(Watch::Ours(app));
-        self.starting = Some(Starting { app, title: g.title.clone(), since: Instant::now(), seen: None, pushed: None });
+        self.starting = Some(new);
+    }
+
+    /// Starts a game in the emulator found for it, or says which ones would play it.
+    pub(super) fn emulate(&mut self, g: Game, how: Result<Option<Ready>, String>) {
+        // Backed out of since.
+        let Some(s) = self.starting.as_mut().filter(|s| s.id == g.id && s.host.is_empty()) else { return };
+        let ready = match how {
+            Ok(Some(ready)) => ready,
+            Ok(None) => {
+                self.starting = None;
+                self.say(format!("{} games need an emulator", system(&g.system)));
+                let mut all = emu::suits(&self.data, &g.system);
+                all.retain(|e| !e.site.is_empty());
+                if let (View::Game(page), false) = (&mut self.view, all.is_empty()) {
+                    page.over = Over::Need(0, all);
+                }
+                return;
+            }
+            Err(e) => {
+                self.starting = None;
+                return self.say(e);
+            }
+        };
+        running::give_way();
+        let mut run = std::process::Command::new(&ready.program);
+        run.args(&ready.args).current_dir(ready.program.parent().unwrap_or(&self.data));
+        match run.spawn() {
+            Ok(mut child) => {
+                (s.host, s.since) = (ready.name, Instant::now());
+                let gone = s.gone.clone();
+                running::emulating(&self.data, g.id, &g.path, child.id());
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    gone.store(true, Relaxed);
+                });
+                let _ = self.watch.send(Watch::Ours(g.id));
+            }
+            Err(e) => {
+                self.starting = None;
+                self.say(format!("{} couldn't be started: {e}", ready.name));
+            }
+        }
     }
 
     pub(super) fn is_running(&self, id: u32) -> bool {
@@ -34,7 +99,7 @@ impl App {
 
     /// Nothing but Deck itself is going on.
     pub(super) fn alone(&self) -> bool {
-        matches!(self.play, Play::No) && self.running.is_none() && self.starting.is_none()
+        self.running.is_none() && self.starting.is_none()
     }
 
     pub(super) fn closing(&self) -> bool {
@@ -43,9 +108,9 @@ impl App {
 
     pub(super) fn back_to(&mut self) {
         let Some(r) = &self.running else { return };
-        let _ = self.watch.send(Watch::Ours(r.app));
+        let _ = self.watch.send(Watch::Ours(r.id));
         running::give_way();
-        if !running::show(r.app) {
+        if !running::show(r.id) {
             let note = format!("{} has no window to show yet", r.title);
             self.say(note);
         }
@@ -55,17 +120,16 @@ impl App {
     pub(super) fn quit(&mut self, next: Option<Game>) {
         let Some(r) = &self.running else { return };
         // It has to be moving to close, so it's no longer held still.
-        let _ = self.watch.send(Watch::Ours(r.app));
-        running::quit(r.app);
+        let _ = self.watch.send(Watch::Ours(r.id));
+        running::quit(r.id);
         self.quitting = Some(Instant::now());
         self.next = next;
     }
 
-    pub(super) fn changed(&mut self, app: Option<u32>) {
+    pub(super) fn changed(&mut self, id: Option<u32>) {
         let was = self.running.take();
-        self.running = app.and_then(|app| {
-            let q = "SELECT id,title FROM game WHERE path=?";
-            self.db.query_row(q, [format!("steam:{app}")], |r| Ok(Running { app, id: r.get(0)?, title: r.get(1)? })).ok()
+        self.running = id.and_then(|id| {
+            self.db.query_row("SELECT title FROM game WHERE id=?", [id], |r| Ok(Running { id, title: r.get(0)? })).ok()
         });
         for r in was.iter().chain(&self.running) {
             let _ = self.db.execute("UPDATE game SET played=unixepoch() WHERE id=?", [r.id]);
@@ -85,7 +149,7 @@ impl App {
     pub(super) fn usher(&mut self, focused: bool, ctx: &Context) {
         const SETTLES: Duration = Duration::from_millis(2500);
         let Some(s) = &mut self.starting else { return };
-        if self.running.as_ref().is_some_and(|r| r.app == s.app) {
+        if self.running.as_ref().is_some_and(|r| r.id == s.id) {
             let seen = *s.seen.get_or_insert_with(Instant::now);
             if !focused || seen.elapsed() > Duration::from_secs(30) {
                 self.starting = None;
@@ -94,10 +158,15 @@ impl App {
             if seen.elapsed() > SETTLES && s.pushed.is_none_or(|t| t.elapsed() > SETTLES) {
                 s.pushed = Some(Instant::now());
                 running::give_way();
-                running::show(s.app);
+                running::show(s.id);
             }
-        } else if s.since.elapsed() > Duration::from_secs(90) {
-            let note = format!("{} hasn't started. Steam may be waiting for you.", s.title);
+        } else if s.gone.load(Relaxed) {
+            let note = format!("{} closed by itself. Open it once to check it's set up.", s.host);
+            self.starting = None;
+            self.say(note);
+            return;
+        } else if s.since.elapsed() > Duration::from_secs(90) && !s.host.is_empty() {
+            let note = format!("{} hasn't started. {} may be waiting for you.", s.title, s.host);
             self.starting = None;
             self.say(note);
             return;
@@ -123,7 +192,11 @@ impl App {
         let p = ui.painter();
         p.rect_filled(full, 0.0, Color32::from_black_alpha(225));
         p.text(full.center() - vec2(0.0, 6.0), Align2::CENTER_BOTTOM, &s.title, bold(28.0), TEXT);
-        let what = if s.seen.is_some() { "Opening…" } else { "Starting in Steam…" };
+        let what = match s.host.as_str() {
+            _ if s.seen.is_some() => "Opening…".to_string(),
+            "" => "Getting ready…".to_string(),
+            host => format!("Starting in {host}…"),
+        };
         p.text(full.center() + vec2(0.0, 10.0), Align2::CENTER_TOP, what, plain(16.0), TEXT_2);
         self.foot(p, full, &[["B", "Esc", "Back to Deck"]]);
     }

@@ -45,18 +45,34 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 **Hide what you don't play** — **More → Hide from Deck** takes a game out of every list. Hidden games are in
 **Sort and filter → Where → Hidden**, where the same menu brings them back.
 
-**Retro** — Put unzipped games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac. Deck downloads each system's
-emulator on first play and saves your place every minute and whenever you pause.
+**Retro** — Put unzipped games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac, and install the emulators you like.
+Deck finds them, starts each game full screen in the right one, and pauses, resumes, and quits it like any other game.
+[RetroArch](https://www.retroarch.com/?page=platforms) alone covers most systems, and Deck adds the cores it needs.
 
 <details>
 <summary>Supported systems and library settings</summary>
 
-Deck plays Atari 2600, Game Boy, Game Boy Color, Game Boy Advance, Genesis, NES, PC Engine (TurboGrafx-16), and SNES games.
+| Systems | Emulators, in order of preference |
+| --- | --- |
+| Atari 2600, Game Gear, Genesis, Master System, Nintendo 64, NES, PC Engine (TurboGrafx-16), Saturn, SNES | RetroArch |
+| Game Boy, Game Boy Color, Game Boy Advance | RetroArch, mGBA |
+| PlayStation | DuckStation, RetroArch |
+| PlayStation 2 | PCSX2, RetroArch |
+| PSP | PPSSPP, RetroArch |
+| GameCube, Wii | Dolphin, RetroArch |
+| Nintendo DS | melonDS, RetroArch |
+| Nintendo 3DS | Azahar, RetroArch |
+| Dreamcast | Flycast, RetroArch |
+| Wii U | Cemu |
+| Xbox | xemu |
 
-Create either file in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application Support/Deck` on Mac, one path per line:
+Disc games go in a folder named after their system, such as `Games\PS2`. Some emulators need a BIOS from your own console.
 
-- `games.txt` replaces the default `Games` folder with your own folders.
-- `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from.
+Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application Support/Deck` on Mac:
+
+- `emulators.txt` adds emulators or changes how they start, in the format of [`assets/emulators.txt`](assets/emulators.txt).
+- `games.txt` replaces the default `Games` folder with your own folders, one per line.
+- `sources.txt` lists drives or network shares, such as `\\server\games`, to download games from, one per line.
 
 Choose **Power → Look for new games** to rescan. Deck fills in descriptions, ratings, and reviews from Steam and
 Backloggd as you browse, and works through the rest while plugged in. Run `deck fetch` to look up the whole library in one pass.
@@ -73,8 +89,6 @@ Backloggd as you browse, and works through the rest while plugged in. Run `deck 
 | Sort and filter | Y | `Tab` |
 | Favorite | Menu | `F` |
 | Power menu | View | `P` |
-
-In retro games, press **View + Menu** (`Esc`) to pause and access five save slots. Hold **RT** (`Tab`) to fast-forward.
 
 ## Build from source
 

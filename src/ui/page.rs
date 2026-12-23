@@ -1,6 +1,7 @@
 //! A game's own page and the power menu.
 use super::*;
 use crate::device::{self, Power};
+use crate::emu::Emulator;
 use crate::{look, tag};
 
 #[derive(Clone, PartialEq)]
@@ -13,19 +14,20 @@ pub enum Over {
     More(usize),
     /// Another game is running: quit it for this one, or go back to it.
     Swap(usize),
+    /// Nothing here plays it: the emulators that would, and where to get them.
+    Need(usize, Vec<Emulator>),
 }
 
 #[derive(Clone)]
 pub struct Page {
     pub g: Game,
-    saved: bool,
     more: Detail,
     /// Row and place in it.
     at: (usize, usize),
     pub over: Over,
     running: bool,
     awake: bool,
-    /// Deleting the save, or quitting, was asked for once.
+    /// Quitting was asked for once.
     sure: bool,
     /// How far down the page is, and how far along its reviews and pictures are.
     y: f32,
@@ -45,7 +47,6 @@ enum Spot {
     Forget,
     /// Keeps it out of every list, or puts it back.
     Hide,
-    Erase,
     /// Whether it stands still while Deck is in front.
     Awake,
     Text,
@@ -78,11 +79,10 @@ impl Page {
         let gone = self.g.steam().is_some() || self.more.origin.is_some();
         [
             (self.running, Spot::Quit),
-            (self.g.steam().is_some() && self.g.local, Spot::Awake),
+            (self.g.local, Spot::Awake),
             (self.g.played > 0 && !self.running, Spot::Forget),
             (!self.running, Spot::Hide),
             (self.g.local && !self.running && gone, Spot::Remove),
-            (self.saved, Spot::Erase),
         ]
         .into_iter()
         .filter_map(|(has, s)| has.then_some(s))
@@ -128,15 +128,10 @@ fn power_menu(updated: bool, running: bool) -> Vec<&'static str> {
 }
 
 impl App {
-    fn has_save(&self, id: u32) -> bool {
-        let at = self.save_path(id);
-        ["srm", "state"].iter().any(|e| at.with_extension(e).exists())
-    }
-
     /// Reads a game again after it changed.
     pub(super) fn refresh(&mut self, id: u32) {
         self.rows.remove(&id);
-        let (saved, running) = (self.has_save(id), self.is_running(id));
+        let running = self.is_running(id);
         let View::Game(page) = &mut self.view else { return };
         if page.g.id != id {
             return;
@@ -144,7 +139,6 @@ impl App {
         if let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) {
             let on = page.spot();
             page.more = db::detail(&self.db, &g).unwrap_or_default();
-            page.saved = saved;
             if std::mem::replace(&mut page.running, running) != running && matches!(page.over, Over::More(_) | Over::Swap(_)) {
                 page.over = Over::No;
             }
@@ -166,40 +160,41 @@ impl App {
         if look::due(more.looked) {
             let _ = self.find.send(g.id);
         }
-        let awake = g.steam().and_then(|a| a.parse().ok()).is_some_and(|a| crate::running::awake(&self.data, a));
-        self.view = View::Game(Box::new(Page { saved: self.has_save(g.id), running: self.is_running(g.id), awake, g, more, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
+        let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, g, more, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 2], follow: true }));
     }
 
     /// Plays a game that's here, and downloads one that isn't.
-    fn main(&mut self, g: Game, ctx: &Context) {
-        if let Some(app) = g.steam() {
-            if self.closing() {
-                return;
+    fn main(&mut self, g: Game) {
+        if self.closing() {
+            return;
+        }
+        if self.is_running(g.id) {
+            return self.back_to();
+        }
+        if g.local && self.running.is_some() {
+            if let View::Game(page) = &mut self.view {
+                page.over = Over::Swap(0);
             }
-            if self.is_running(g.id) {
-                return self.back_to();
-            }
-            if g.local && self.running.is_some() {
-                if let View::Game(page) = &mut self.view {
-                    page.over = Over::Swap(0);
-                }
-                return;
-            }
-            if g.local {
-                return self.start(&g);
-            }
+        } else if g.local {
+            self.start(&g);
+        } else if let Some(app) = g.steam() {
             match device::open(&format!("steam://install/{app}")) {
                 Ok(()) => self.say("Steam is opening to install it"),
                 Err(_) => self.say("Steam couldn't be opened"),
             }
-        } else if g.local {
-            self.launch(g, ctx);
         } else if self.getting.contains_key(&g.id) {
             self.stop.lock().unwrap().insert(g.id);
         } else {
             self.stop.lock().unwrap().remove(&g.id);
             self.getting.insert(g.id, 0.0);
             let _ = self.get.send(g.id);
+        }
+    }
+
+    fn visit(&mut self, site: &str) {
+        if device::open(site).is_err() {
+            self.say("Your browser couldn't be opened");
         }
     }
 
@@ -219,7 +214,7 @@ impl App {
         self.relist();
     }
 
-    pub(super) fn act_game(&mut self, a: Act, mut page: Box<Page>, ctx: &Context) {
+    pub(super) fn act_game(&mut self, a: Act, mut page: Box<Page>) {
         let (shots, reviews) = (page.more.shots.len(), page.more.reviews.len());
         page.follow = true;
         if let Over::More(at) = page.over {
@@ -227,7 +222,7 @@ impl App {
             match a {
                 Act::Up => page.over = Over::More(at.saturating_sub(1)),
                 Act::Down => page.over = Over::More((at + 1).min(all.len().saturating_sub(1))),
-                Act::Ok => return self.press(all[at].clone(), page, ctx),
+                Act::Ok => return self.press(all[at].clone(), page),
                 Act::Back => page.over = Over::No,
                 _ => {}
             }
@@ -249,6 +244,21 @@ impl App {
             if a == Act::Ok {
                 self.swap(at, g);
             }
+            return;
+        }
+        if let Over::Need(at, all) = &mut page.over {
+            match a {
+                Act::Up => *at = at.saturating_sub(1),
+                Act::Down => *at = (*at + 1).min(all.len() - 1),
+                Act::Ok => {
+                    let site = all[*at].site.clone();
+                    page.over = Over::No;
+                    self.visit(&site);
+                }
+                Act::Back => page.over = Over::No,
+                _ => {}
+            }
+            self.view = View::Game(page);
             return;
         }
         if page.over != Over::No {
@@ -275,8 +285,8 @@ impl App {
             Act::Right => page.at.1 = (col + 1).min(rows[row].len() - 1),
             Act::Up if row > 0 => page.at = (row - 1, 0),
             Act::Down if row + 1 < rows.len() => page.at = (row + 1, 0),
-            Act::Ok => return self.press(rows[row][col].clone(), page, ctx),
-            Act::Favorite => return self.press(Spot::Fav, page, ctx),
+            Act::Ok => return self.press(rows[row][col].clone(), page),
+            Act::Favorite => return self.press(Spot::Fav, page),
             Act::Back => return self.view = View::Grid,
             _ => {}
         }
@@ -291,9 +301,9 @@ impl App {
         }
     }
 
-    fn press(&mut self, spot: Spot, mut page: Box<Page>, ctx: &Context) {
+    fn press(&mut self, spot: Spot, mut page: Box<Page>) {
         let g = page.g.clone();
-        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide) || matches!(spot, Spot::Erase | Spot::Quit) && page.sure {
+        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide) || spot == Spot::Quit && page.sure {
             page.over = Over::No;
             self.view = View::Game(page.clone());
         }
@@ -302,7 +312,7 @@ impl App {
                 page.over = Over::More(0);
                 self.view = View::Game(page);
             }
-            Spot::Main => self.main(g, ctx),
+            Spot::Main => self.main(g),
             Spot::Fav => {
                 self.favorite(&g);
                 self.refresh(g.id);
@@ -323,29 +333,16 @@ impl App {
                 self.relist();
             }
             Spot::Awake => {
-                if let Some(app) = g.steam().and_then(|a| a.parse().ok()) {
-                    page.awake = !page.awake;
-                    if let Err(e) = crate::running::set_awake(&self.data, app, page.awake) {
-                        self.say(format!("Couldn't keep that: {e}"));
-                    }
+                page.awake = !page.awake;
+                if let Err(e) = crate::running::set_awake(&self.data, g.steam().unwrap_or(&g.path), page.awake) {
+                    self.say(format!("Couldn't keep that: {e}"));
                 }
                 self.view = View::Game(page);
             }
             Spot::Quit if page.sure => self.quit(None),
-            Spot::Erase | Spot::Quit if !page.sure => {
+            Spot::Quit => {
                 page.sure = true;
                 self.view = View::Game(page);
-            }
-            Spot::Quit | Spot::Erase => {
-                match play::erase(&self.save_path(g.id)) {
-                    Ok(()) => {
-                        self.say("Save deleted");
-                        let _ = self.db.execute("UPDATE game SET played=0 WHERE id=?", [g.id]);
-                    }
-                    Err(e) => self.say(format!("Couldn't delete the save: {e}")),
-                }
-                self.refresh(g.id);
-                self.relist();
             }
             Spot::Tag(f, v) => self.tagged((f, v)),
             Spot::Text => {
@@ -363,7 +360,7 @@ impl App {
         }
     }
 
-    pub(super) fn game(&mut self, ui: &mut Ui, full: Rect, ctx: &Context) {
+    pub(super) fn game(&mut self, ui: &mut Ui, full: Rect) {
         const COVER: Vec2 = vec2(250.0, 330.0);
         const CARD: Vec2 = vec2(392.0, 172.0);
         const SHOT: Vec2 = vec2(272.0, 153.0);
@@ -587,10 +584,10 @@ impl App {
         }
         if page.over != Over::No {
             hit = None;
-            self.over(ui, full, &page, ctx);
+            self.over(ui, full, &page);
         }
         if let Some(s) = hit {
-            self.press(s, page, ctx);
+            self.press(s, page);
         }
     }
 
@@ -648,7 +645,7 @@ impl App {
     }
 
     /// What's open over the page.
-    fn over(&mut self, ui: &mut Ui, full: Rect, page: &Page, ctx: &Context) {
+    fn over(&mut self, ui: &mut Ui, full: Rect, page: &Page) {
         if let Over::More(at) = page.over {
             let all = page.extras();
             let names: Vec<&str> = all
@@ -661,13 +658,11 @@ impl App {
                     Spot::Forget => "Remove from Continue",
                     Spot::Hide if page.more.hidden => "Show in Deck again",
                     Spot::Hide => "Hide from Deck",
-                    Spot::Erase if page.sure => "Delete it for good?",
-                    Spot::Erase => "Delete save",
                     _ => "Remove from device",
                 })
                 .collect();
             match menu(ui, full, &names, at) {
-                Picked::One(i) => self.press(all[i].clone(), Box::new(page.clone()), ctx),
+                Picked::One(i) => self.press(all[i].clone(), Box::new(page.clone())),
                 Picked::Close => {
                     if let View::Game(p) = &mut self.view {
                         p.over = Over::No;
@@ -687,6 +682,20 @@ impl App {
             }
             if let Picked::One(i) = picked {
                 self.swap(i, page.g.clone());
+            }
+            return;
+        }
+        if let Over::Need(at, all) = &page.over {
+            let names: Vec<String> = all.iter().map(|e| format!("Get {}", e.name)).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let picked = menu(ui, full, &names, *at);
+            if !matches!(picked, Picked::No) {
+                if let View::Game(p) = &mut self.view {
+                    p.over = Over::No;
+                }
+            }
+            if let Picked::One(i) = picked {
+                self.visit(&all[i].site);
             }
             return;
         }

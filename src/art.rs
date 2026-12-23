@@ -207,7 +207,7 @@ fn plain(key: &str) -> String {
 fn cached(data: &Path, key: &str, url: &str) -> Option<Vec<u8>> {
     let file: PathBuf = data.join("cache").join(plain(key) + ".png");
     std::fs::read(&file).ok().or_else(|| {
-        let b = crate::play::fetch(url).ok()?;
+        let b = crate::web::fetch(url).ok()?;
         let _ = std::fs::write(&file, &b);
         Some(b)
     })

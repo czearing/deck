@@ -1,6 +1,6 @@
 //! Keeps Deck current from its GitHub releases. A new build is fetched and put in place while the old one runs, so the
 //! next start is already new. One that keeps failing to start is swapped back for the build before it.
-use crate::play::fetch;
+use crate::web::fetch;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

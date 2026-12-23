@@ -12,32 +12,92 @@ pub struct System {
     pub id: &'static str,
     pub name: &'static str,
     exts: &'static [&'static str],
+    /// What its folder may be called, for files several systems share. Its id always counts.
+    folders: &'static [&'static str],
     /// The libretro core it plays with.
     pub core: &'static str,
     /// Its folder at thumbnails.libretro.com.
     pub art: &'static str,
 }
 
-const fn sys(
-    id: &'static str,
-    name: &'static str,
-    exts: &'static [&'static str],
-    core: &'static str,
-    art: &'static str,
-) -> System {
-    System { id, name, exts, core, art }
+type Names = &'static [&'static str];
+
+const fn sys(id: &'static str, name: &'static str, exts: Names, folders: Names, core: &'static str, art: &'static str) -> System {
+    System { id, name, exts, folders, core, art }
 }
 
 pub const SYSTEMS: &[System] = &[
-    sys("A26", "Atari 2600", &["a26"], "stella2014", "Atari - 2600"),
-    sys("GB", "Game Boy", &["gb"], "gambatte", "Nintendo - Game Boy"),
-    sys("GBA", "Game Boy Advance", &["gba"], "mgba", "Nintendo - Game Boy Advance"),
-    sys("GBC", "Game Boy Color", &["gbc"], "gambatte", "Nintendo - Game Boy Color"),
-    sys("GEN", "Genesis", &["md", "gen", "smd"], "genesis_plus_gx", "Sega - Mega Drive - Genesis"),
-    sys("NES", "NES", &["nes", "unf", "unif"], "fceumm", "Nintendo - Nintendo Entertainment System"),
-    sys("PCE", "TurboGrafx-16", &["pce"], "mednafen_pce_fast", "NEC - PC Engine - TurboGrafx 16"),
-    sys("SNES", "Super Nintendo", &["sfc", "smc"], "snes9x", "Nintendo - Super Nintendo Entertainment System"),
+    sys("A26", "Atari 2600", &["a26"], &[], "stella2014", "Atari - 2600"),
+    sys("GB", "Game Boy", &["gb"], &[], "gambatte", "Nintendo - Game Boy"),
+    sys("GBA", "Game Boy Advance", &["gba"], &[], "mgba", "Nintendo - Game Boy Advance"),
+    sys("GBC", "Game Boy Color", &["gbc"], &[], "gambatte", "Nintendo - Game Boy Color"),
+    sys("GEN", "Genesis", &["md", "gen", "smd"], &[], "genesis_plus_gx", "Sega - Mega Drive - Genesis"),
+    sys("NES", "NES", &["nes", "unf", "unif"], &[], "fceumm", "Nintendo - Nintendo Entertainment System"),
+    sys("PCE", "TurboGrafx-16", &["pce"], &[], "mednafen_pce_fast", "NEC - PC Engine - TurboGrafx 16"),
+    sys("SNES", "Super Nintendo", &["sfc", "smc"], &[], "snes9x", "Nintendo - Super Nintendo Entertainment System"),
+    sys("SMS", "Master System", &["sms"], &[], "genesis_plus_gx", "Sega - Master System - Mark III"),
+    sys("GG", "Game Gear", &["gg"], &[], "genesis_plus_gx", "Sega - Game Gear"),
+    sys("N64", "Nintendo 64", &["n64", "z64", "v64"], &[], "mupen64plus_next", "Nintendo - Nintendo 64"),
+    sys("NDS", "Nintendo DS", &["nds"], &[], "melondsds", "Nintendo - Nintendo DS"),
+    sys("3DS", "Nintendo 3DS", &["3ds", "cci", "cxi"], &[], "azahar", "Nintendo - Nintendo 3DS"),
+    sys("GC", "GameCube", &["gcm", "rvz", "gcz", "ciso", "iso"], &["gamecube", "ngc"], "dolphin", "Nintendo - GameCube"),
+    sys("WII", "Wii", &["wbfs", "rvz", "gcz", "ciso", "iso"], &[], "dolphin", "Nintendo - Wii"),
+    sys("WIIU", "Wii U", &["wua", "wud", "wux"], &[], "", "Nintendo - Wii U"),
+    sys("PS1", "PlayStation", &["chd", "cue", "m3u", "pbp", "iso"], &["psx", "ps", "playstation", "playstation1"], "pcsx_rearmed", "Sony - PlayStation"),
+    sys("PS2", "PlayStation 2", &["chd", "cso", "iso", "cue"], &["playstation2"], "pcsx2", "Sony - PlayStation 2"),
+    sys("PSP", "PSP", &["iso", "cso", "pbp", "chd"], &["playstationportable"], "ppsspp", "Sony - PlayStation Portable"),
+    sys("DC", "Dreamcast", &["gdi", "cdi", "chd", "cue", "m3u"], &["dreamcast"], "flycast", "Sega - Dreamcast"),
+    sys("SAT", "Saturn", &["chd", "cue", "m3u", "iso"], &["saturn", "segasaturn"], "mednafen_saturn", "Sega - Saturn"),
+    sys("XBOX", "Xbox", &["iso", "xiso"], &["originalxbox"], "", "Microsoft - Xbox"),
 ];
+
+/// The system a file is for: by its ending if only one uses that, or else by the nearest folder named after one.
+fn system_of(path: &Path, by_ext: &HashMap<&str, Vec<&'static System>>) -> Option<&'static System> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    let all = by_ext.get(ext.as_str())?;
+    if let [only] = all[..] {
+        return Some(only);
+    }
+    path.ancestors().skip(1).find_map(|dir| {
+        let name = dir.file_name()?.to_str()?.to_lowercase();
+        let name: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+        let bare = ["sony", "nintendo", "sega", "microsoft"].iter().find_map(|m| name.strip_prefix(m)).unwrap_or(&name);
+        all.iter().copied().find(|s| [name.as_str(), bare].iter().any(|n| s.id.eq_ignore_ascii_case(n) || s.folders.contains(n)))
+    })
+}
+
+/// The files a disc's index names, which have to stay beside it.
+fn parts(path: &Path) -> Vec<PathBuf> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let (Some(dir), "cue" | "gdi" | "m3u") = (path.parent(), ext.as_str()) else { return vec![] };
+    let text = std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        let name = match ext.as_str() {
+            "m3u" => Some(line).filter(|l| !l.starts_with('#')),
+            "cue" if !line.starts_with("FILE ") => None,
+            _ if line.contains('"') => line.split('"').nth(1),
+            "cue" => line.split_whitespace().nth(1),
+            _ => line.split_whitespace().nth(4),
+        };
+        // Only names: an index can't reach outside its folder.
+        let Some(name) = name.filter(|n| !n.is_empty() && !n.contains(['/', '\\', ':']) && *n != "..") else { continue };
+        let part = dir.join(name);
+        if part.is_file() && !out.contains(&part) && part != path {
+            if ext == "m3u" {
+                out.extend(parts(&part));
+            }
+            out.push(part);
+        }
+    }
+    out
+}
+
+/// A disc after the first, which is reached from that one.
+fn later_disc(name: &str) -> bool {
+    let low = name.to_lowercase();
+    ["(disc ", "(disk ", "(cd "].iter().filter_map(|m| low.split_once(m)).any(|(_, n)| !n.starts_with(['1', 'a']))
+}
 
 /// How the thumbnail server spells a release's name.
 pub fn art_name(name: &str) -> String {
@@ -153,7 +213,10 @@ fn file_name(path: &str) -> &str {
 /// isn't there (an unplugged drive) is left alone.
 pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Result<usize> {
     let run = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
-    let by_ext: HashMap<&str, &System> = SYSTEMS.iter().flat_map(|s| s.exts.iter().map(move |e| (*e, s))).collect();
+    let mut by_ext: HashMap<&str, Vec<&'static System>> = HashMap::new();
+    for s in SYSTEMS {
+        s.exts.iter().for_each(|e| by_ext.entry(e).or_default().push(s));
+    }
     let mut changed = 0;
     let mut have = std::collections::HashSet::new();
     for (root, local) in roots.iter().map(|r| (r, true)).chain(sources.iter().map(|r| (r, false))) {
@@ -175,8 +238,10 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
                 continue;
             };
             let path = entry.path();
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-            let Some(system) = by_ext.get(ext.as_str()).filter(|_| entry.file_type().is_file()) else { continue };
+            if !entry.file_type().is_file() || path.file_name().and_then(|n| n.to_str()).is_none_or(later_disc) {
+                continue;
+            }
+            let Some(system) = system_of(path, &by_ext) else { continue };
             let (Ok(meta), Some(p)) = (entry.metadata(), path.to_str()) else { continue };
             let modified = meta.modified().map_or(0, secs);
             let size = meta.len() as i64;
@@ -220,17 +285,34 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
     use std::io::{Read, Write};
     let (from, system): (String, String) =
         db.query_row("SELECT path,system FROM game WHERE id=? AND local=0", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let mut src = std::fs::File::open(&from).context("Its drive or network folder isn't connected")?;
-    let size = src.metadata()?.len();
+    let from_at = Path::new(&from);
+    let size = std::fs::metadata(from_at).context("Its drive or network folder isn't connected")?.len();
+    // The index goes last, so a disc isn't there until all of it is.
+    let mut files = parts(from_at);
+    files.push(from_at.to_path_buf());
+    let mut total = 0;
+    for f in &files {
+        total += std::fs::metadata(f)?.len();
+    }
     let dir = root.join(&system);
     std::fs::create_dir_all(&dir).context("Couldn't make a folder for it")?;
     let to = dir.join(file_name(&from));
     anyhow::ensure!(!to.exists(), "A file with this name is already on this device");
     let part = dir.join(format!("{}.part", file_name(&from)));
-    let mut copy = || -> Result<bool> {
+    let mut made: Vec<PathBuf> = Vec::new();
+    let mut done = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut copy = |file: &Path| -> Result<bool> {
+        let to = dir.join(file.file_name().context("A file has no name")?);
+        let mut src = std::fs::File::open(file).context("The download was interrupted")?;
+        let end = done + src.metadata()?.len();
+        // Discs can share one.
+        if to.metadata().is_ok_and(|m| m.len() == end - done) {
+            done = end;
+            return Ok(step(done as f32 / total.max(1) as f32));
+        }
+        anyhow::ensure!(!to.exists(), "A file with this name is already on this device");
         let mut out = std::fs::File::create(&part)?;
-        let mut buf = vec![0u8; 1 << 20];
-        let mut done = 0u64;
         loop {
             let n = src.read(&mut buf).context("The download was interrupted")?;
             if n == 0 {
@@ -238,19 +320,21 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
             }
             out.write_all(&buf[..n]).context("Couldn't save it. Is this device full?")?;
             done += n as u64;
-            if !step(done as f32 / size.max(1) as f32) {
+            if !step(done as f32 / total.max(1) as f32) {
                 return Ok(false);
             }
         }
-        anyhow::ensure!(done == size, "The download was interrupted");
+        anyhow::ensure!(done == end, "The download was interrupted");
         out.sync_all()?;
         std::fs::rename(&part, &to)?;
+        made.push(to);
         Ok(true)
     };
-    let done = copy();
-    if !matches!(done, Ok(true)) {
+    let how = files.iter().map(|f| copy(f)).find(|r| !matches!(r, Ok(true))).unwrap_or(Ok(true));
+    if !matches!(how, Ok(true)) {
         let _ = std::fs::remove_file(&part);
-        return done;
+        made.iter().for_each(|f| drop(std::fs::remove_file(f)));
+        return how;
     }
     let path = to.to_str().context("This file's name can't be read")?;
     let modified = std::fs::metadata(&to)?.modified().map_or(0, secs);
@@ -275,7 +359,13 @@ pub fn remove(db: &Connection, id: u32) -> Result<()> {
     )?;
     let there = std::fs::metadata(&origin).ok().filter(|m| m.len() as i64 == size);
     let there = there.context("Connect the drive it came from first, so you can get it back")?;
+    let (here, away) = (parts(Path::new(&path)), Path::new(&origin).parent().unwrap_or(Path::new("")));
+    for f in &here {
+        let kept = f.file_name().and_then(|n| away.join(n).metadata().ok()).map(|m| m.len());
+        anyhow::ensure!(kept == f.metadata().ok().map(|m| m.len()), "Part of it is missing where it came from, so it's kept");
+    }
     std::fs::remove_file(&path).context("Couldn't delete its file")?;
+    here.iter().for_each(|f| drop(std::fs::remove_file(f)));
     db.execute("DELETE FROM game WHERE path=? AND id<>?", params![origin, id])?;
     db.execute(
         "UPDATE game SET path=?,origin=NULL,local=0,modified=? WHERE id=?",
@@ -284,7 +374,11 @@ pub fn remove(db: &Connection, id: u32) -> Result<()> {
     Ok(())
 }
 
+/// Nothing for games too big for a cartridge, which go by name.
 fn hashes(path: &Path) -> Result<Vec<String>> {
+    if std::fs::metadata(path)?.len() > 64 << 20 {
+        return Ok(vec![]);
+    }
     let data = std::fs::read(path)?;
     let hex = |b: &[u8]| Sha1::digest(b).iter().map(|b| format!("{b:02X}")).collect::<String>();
     let mut out = vec![hex(&data)];
@@ -344,7 +438,12 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
                 rank(&system, &title, None), id
             ])?;
         } else {
-            tx.prepare_cached("UPDATE game SET sha1=?,state=3 WHERE id=?")?.execute(params![sum, id])?;
+            // A system without a list of known releases: covers go by the same names good dumps do.
+            let listed: bool =
+                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM known WHERE system=?)")?.query_row([sys], |r| r.get(0))?;
+            let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let art = system(sys).filter(|_| !listed && stem.contains('(')).map(|s| format!("{}/{}", s.art, art_name(stem)));
+            tx.prepare_cached("UPDATE game SET sha1=?,state=3,art=COALESCE(art,?) WHERE id=?")?.execute(params![sum, art, id])?;
         }
     }
     tx.commit()?;
