@@ -788,17 +788,6 @@ pub fn home(db: &Connection, day: u64) -> Result<Vec<Rail>> {
     let playing = list("played>0 ORDER BY played DESC")?;
     let recent = games(db, &playing[..playing.len().min(6)])?;
     out.push(Rail { title: "Continue playing".into(), ids: playing, systems: Vec::new(), all: query(Shelf::Recent, vec![]) });
-    // Every system Deck knows, even without games, unless there are no games at all.
-    let mut have = facet(db, Facet::System)?;
-    let mut systems = Vec::new();
-    if !have.is_empty() {
-        for (id, _) in crate::tag::by_age() {
-            let n = have.iter().position(|h| h.0 == id).map_or(0, |i| have.swap_remove(i).1);
-            systems.push((id.to_string(), n));
-        }
-        systems.append(&mut have);
-    }
-    out.push(Rail { title: "Platforms".into(), ids: Vec::new(), systems, all: query(Shelf::All, vec![]) });
     // The last game with enough like it.
     for g in recent {
         let ids = alike(db, g.id, ROW)?;
@@ -816,6 +805,17 @@ pub fn home(db: &Connection, day: u64) -> Result<Vec<Rail>> {
     ] {
         out.push(Rail { title: title.into(), ids: list(sql)?, systems: Vec::new(), all: sorted(sort) });
     }
+    // Every system Deck knows, even without games, unless there are no games at all.
+    let mut have = facet(db, Facet::System)?;
+    let mut systems = Vec::new();
+    if !have.is_empty() {
+        for (id, _) in crate::tag::by_age() {
+            let n = have.iter().position(|h| h.0 == id).map_or(0, |i| have.swap_remove(i).1);
+            systems.push((id.to_string(), n));
+        }
+        systems.append(&mut have);
+    }
+    out.push(Rail { title: "Platforms".into(), ids: Vec::new(), systems, all: query(Shelf::All, vec![]) });
     for (v, _) in facet(db, Facet::Genre)?.into_iter().take(5) {
         let ids = picks(db, Facet::Genre, &v, day, &mut seen)?;
         out.push(Rail { title: v.clone(), ids, systems: Vec::new(), all: query(Shelf::All, vec![(Facet::Genre, v)]) });
