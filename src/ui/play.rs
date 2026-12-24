@@ -240,23 +240,23 @@ impl Controls {
             const FINDS: Duration = Duration::from_secs(2);
             let since = *self.looked.get_or_insert_with(Instant::now);
             if self.xbox.is_none() && self.any.is_none() {
-                (self.xbox, self.any) = (Pads::open(0), Gilrs::new().ok());
+                (self.xbox, self.any) = (Some(Pads::open()), Gilrs::new().ok());
             }
             if since.elapsed() > FINDS {
                 self.looked = Some(Instant::now());
-                if self.xbox.as_ref().is_some_and(Pads::stale) {
+                if self.xbox.as_mut().is_some_and(Pads::changed) {
                     *self = Self::default();
                     return self.read();
                 }
                 // By now every controller has been found. The general service goes unless only it can read one.
                 if let Some(g) = &self.any {
-                    self.xbox = Pads::open(g.gamepads().count()).filter(|p| !p.is_empty());
+                    self.xbox = Some(Pads::open()).filter(|p| p.count() >= g.gamepads().count().max(1));
                     if self.xbox.is_some() {
                         self.any = None;
                     }
                 }
             }
-            if let Some(x) = self.xbox.as_ref().filter(|x| !x.is_empty()) {
+            if let Some(x) = self.xbox.as_ref().filter(|x| x.count() > 0) {
                 match x.read() {
                     Some(all) => return all.iter().map(|p| one(|b| p.is(b), [p.stick(), p.right_stick()])).collect(),
                     None => *self = Self::default(),

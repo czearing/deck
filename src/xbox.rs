@@ -48,10 +48,15 @@ pub struct Pads {
 }
 
 impl Pads {
-    /// None when there's a controller among `all` that isn't an Xbox-style one.
-    pub fn open(all: usize) -> Option<Self> {
-        let slots: Vec<u32> = (0..XUSER_MAX_COUNT).filter(|s| read(*s).is_some()).collect();
-        (slots.len() >= all).then(|| Pads { slots, devices: devices() })
+    pub fn open() -> Self {
+        let mut p = Pads { slots: vec![], devices: devices() };
+        p.find();
+        p
+    }
+
+    /// Looks for the ones there are now.
+    pub fn find(&mut self) {
+        self.slots = (0..XUSER_MAX_COUNT).filter(|s| read(*s).is_some()).collect();
     }
 
     /// None once one has been unplugged.
@@ -59,13 +64,14 @@ impl Pads {
         self.slots.iter().map(|s| read(*s)).collect()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+    pub fn count(&self) -> usize {
+        self.slots.len()
     }
 
-    /// Something has been plugged in or taken out.
-    pub fn stale(&self) -> bool {
-        devices() != self.devices
+    /// Whether something has been plugged in or taken out since this was last asked.
+    pub fn changed(&mut self) -> bool {
+        let was = std::mem::replace(&mut self.devices, devices());
+        was != self.devices
     }
 }
 

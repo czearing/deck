@@ -63,11 +63,11 @@ struct Pads {
     since: Option<Instant>,
 }
 
-/// Windows only shares controllers with those who keep asking, over a hundred times a second.
-const POLLS: bool = cfg!(windows);
-
 /// How long presses are ignored for after that: they were meant for the game that just closed.
 const QUIET: Duration = Duration::from_millis(350);
+
+/// Keys and mouse moves this soon after a button come from a program that turns the controller into them.
+const ECHO: Duration = Duration::from_millis(150);
 
 pub struct Input {
     pads: Arc<Mutex<Pads>>,
@@ -78,32 +78,32 @@ pub struct Input {
     pub run: u32,
     /// The controller was used last, so hints show its buttons rather than keys.
     pub pad: bool,
-    was_connected: bool,
+    /// Something has been used, so a controller being there no longer decides the hints.
+    chosen: bool,
+    pressed: Option<Instant>,
 }
 
 fn repeats(a: Act) -> bool {
     matches!(a, Up | Down | Left | Right | PrevLetter | NextLetter)
 }
 
-fn look(g: &Gilrs) -> Pads {
-    let mut p = Pads::default();
+fn look(p: &mut Pads, g: &Gilrs) {
     for (_, g) in g.gamepads() {
         p.add(|b| g.is_pressed(b), (g.value(Axis::LeftStickX), g.value(Axis::LeftStickY)));
     }
-    p
 }
 
 impl Pads {
     /// One controller, by its buttons and left stick.
     fn add(&mut self, is: impl Fn(Button) -> bool, (x, y): (f32, f32)) {
         self.connected = true;
-        self.held.extend(PAD.iter().filter(|(b, _)| is(*b)).map(|p| p.1));
-        for (on, act) in [
+        let sides = [
             (is(Button::DPadLeft) || x < -0.55, Left),
             (is(Button::DPadRight) || x > 0.55, Right),
             (y > 0.55, Up),
             (y < -0.55, Down),
-        ] {
+        ];
+        for (on, act) in PAD.iter().map(|(b, a)| (is(*b), *a)).chain(sides) {
             if on && !self.held.contains(&act) {
                 self.held.push(act);
             }
@@ -113,8 +113,6 @@ impl Pads {
     /// Takes in how the controllers stand now, and returns whether anything changed.
     fn turn(&mut self, mut new: Pads, awake: bool) -> bool {
         let moved = new.held != self.held || new.connected != self.connected;
-        // Controllers can take a moment to be found again.
-        new.connected |= self.connected && self.since.is_some_and(|t| t.elapsed() <= QUIET);
         new.taps = std::mem::take(&mut self.taps);
         new.since = self.since;
         // Another app in front, such as a Steam game, has the controller to itself.
@@ -126,33 +124,76 @@ impl Pads {
     }
 }
 
-/// Follows Xbox-style controllers while Deck is in front, slowly when nobody touches them. Returns when that's over:
-/// something was plugged in or taken out, or there's a controller only the general service can read.
+/// Follows the controllers while Deck is in front. Windows only shares them with those who keep asking.
+///
+/// Xbox-style ones are read straight away, at almost no cost. The general service is slow to start and costs more, so
+/// it only runs for a moment when something is plugged in, and stays only if it finds a controller of another make.
 #[cfg(windows)]
-fn follow(pads: crate::xbox::Pads, share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
+fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
+    let mut xbox = crate::xbox::Pads::open();
+    let mut other: Option<(Gilrs, Instant)> = None;
+    let mut fresh = true;
     let (mut used, mut checked) = (Instant::now(), Instant::now());
-    while awake.load(Relaxed) {
-        let Some(now) = pads.read() else { return };
+    loop {
+        if !awake.load(Relaxed) {
+            // A game in front has them to itself.
+            fresh |= other.take().is_some();
+            share.lock().unwrap().held.clear();
+            while !awake.load(Relaxed) {
+                std::thread::park();
+            }
+            fresh |= xbox.changed();
+            xbox.find();
+            used = Instant::now();
+        }
         let mut new = Pads::default();
-        now.iter().for_each(|p| new.add(|b| p.is(b), p.stick()));
+        match xbox.read() {
+            Some(now) => now.iter().for_each(|p| new.add(|b| p.is(b), p.stick())),
+            None => xbox.find(),
+        }
+        if let Some((g, _)) = &mut other {
+            while g.next_event().is_some() {}
+            look(&mut new, g);
+        }
         if !new.held.is_empty() {
             used = Instant::now();
         }
         if share.lock().unwrap().turn(new, awake.load(Relaxed)) {
             moved();
         }
-        if checked.elapsed() > Duration::from_secs(2) {
-            if pads.stale() {
-                return;
-            }
-            checked = Instant::now();
+        // After the first look, so an Xbox-style controller never waits for the service.
+        if fresh {
+            other = Gilrs::new().ok().map(|g| (g, Instant::now()));
+            fresh = false;
         }
-        let rest = match used.elapsed().as_secs() {
-            _ if pads.is_empty() => 1000,
-            0..10 => 8,
-            _ => 40,
-        };
-        std::thread::park_timeout(Duration::from_millis(rest));
+        if checked.elapsed() > Duration::from_secs(2) {
+            checked = Instant::now();
+            fresh |= xbox.changed();
+            if fresh || xbox.count() == 0 {
+                xbox.find();
+            }
+            // By now it has found every controller.
+            other = other.filter(|(g, t)| t.elapsed() < Duration::from_secs(2) || g.gamepads().count() > xbox.count());
+        }
+        std::thread::park_timeout(Duration::from_millis(match used.elapsed().as_secs() {
+            _ if xbox.count() == 0 && other.is_none() => 500,
+            0..60 => 8,
+            _ => 16,
+        }));
+    }
+}
+
+/// Follows the controllers, asleep until one moves.
+#[cfg(not(windows))]
+fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
+    let Result::Ok(mut g) = Gilrs::new() else { return };
+    loop {
+        let mut new = Pads::default();
+        look(&mut new, &g);
+        if share.lock().unwrap().turn(new, awake.load(Relaxed)) {
+            moved();
+        }
+        g.next_event_blocking(None);
     }
 }
 
@@ -161,53 +202,9 @@ impl Input {
         let pads: Arc<Mutex<Pads>> = Default::default();
         let focused = Arc::new(AtomicBool::new(true));
         let (share, awake, ctx) = (pads.clone(), focused.clone(), ctx.clone());
-        let thread = std::thread::spawn(move || {
-            let mut g = Gilrs::new();
-            #[cfg(windows)]
-            let mut opened = Some(Instant::now());
-            loop {
-                // Nothing is looked at while another app is in front.
-                if POLLS && !awake.load(Relaxed) {
-                    drop(g);
-                    share.lock().unwrap().held.clear();
-                    while !awake.load(Relaxed) {
-                        std::thread::park();
-                    }
-                    g = Gilrs::new();
-                    #[cfg(windows)]
-                    {
-                        opened = Some(Instant::now());
-                    }
-                }
-                // By now every controller has been found.
-                #[cfg(windows)]
-                if opened.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
-                    let all = g.as_ref().map_or(0, |g| g.gamepads().count());
-                    opened = None;
-                    if let Some(pads) = crate::xbox::Pads::open(all) {
-                        drop(g);
-                        follow(pads, &share, &awake, || ctx.request_repaint());
-                        g = Gilrs::new();
-                        opened = Some(Instant::now());
-                        continue;
-                    }
-                }
-                let Result::Ok(g) = &mut g else {
-                    if !POLLS {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_secs(1));
-                    g = Gilrs::new();
-                    continue;
-                };
-                if share.lock().unwrap().turn(look(g), awake.load(Relaxed)) {
-                    ctx.request_repaint();
-                }
-                g.next_event_blocking(POLLS.then_some(Duration::from_secs(1)));
-            }
-        });
+        let thread = std::thread::spawn(move || follow(&share, &awake, || ctx.request_repaint()));
         let thread = thread.thread().clone();
-        Input { pads, focused, thread, next: None, run: 0, pad: false, was_connected: false }
+        Input { pads, focused, thread, next: None, run: 0, pad: false, chosen: false, pressed: None }
     }
 
     pub fn focus(&mut self, on: bool) {
@@ -220,13 +217,14 @@ impl Input {
         }
     }
 
-    fn used(&mut self, keys: bool, pad: bool, connected: bool) {
-        if connected != self.was_connected {
-            self.was_connected = connected;
+    /// Shows hints for what was used last, from this frame on.
+    fn used(&mut self, desk: bool, pad: bool, connected: bool) {
+        if pad {
+            (self.pad, self.chosen, self.pressed) = (true, true, Some(Instant::now()));
+        } else if desk && self.pressed.is_none_or(|t| t.elapsed() > ECHO) {
+            (self.pad, self.chosen) = (false, true);
+        } else if !self.chosen {
             self.pad = connected;
-        }
-        if keys || pad {
-            self.pad = pad;
         }
         if cfg!(feature = "script") && std::env::var_os("DECK_PAD").is_some() {
             self.pad = true;
@@ -236,12 +234,12 @@ impl Input {
     /// This frame's actions. `typing` leaves the keyboard to the search box.
     pub fn acts(&mut self, ctx: &egui::Context, typing: bool) -> Vec<Act> {
         let mut out = Vec::new();
-        let mut keys = false;
+        let mut desk = false;
         let quiet = self.pads.lock().unwrap().since.is_some_and(|t| t.elapsed() <= QUIET);
         ctx.input(|i| {
             for e in &i.events {
                 if let (false, egui::Event::Key { key, pressed: true, repeat, .. }) = (quiet, e) {
-                    keys = true;
+                    desk = true;
                     let act = KEYS.iter().find(|k| k.0 == *key).map(|k| k.1);
                     if *repeat && !act.is_some_and(repeats) {
                         continue;
@@ -254,12 +252,15 @@ impl Input {
                     }
                 }
             }
+            // Touches also move the pointer, and say nothing about keys or buttons.
+            let touch = i.any_touches() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+            desk |= !touch && (i.pointer.delta().length() > 2.0 || i.pointer.any_pressed() || i.raw_scroll_delta != egui::Vec2::ZERO);
         });
         let (taps, held, connected) = {
             let mut p = self.pads.lock().unwrap();
             (std::mem::take(&mut p.taps), p.held.clone(), p.connected)
         };
-        self.used(keys, !taps.is_empty(), connected);
+        self.used(desk, !taps.is_empty() || (self.pad && !held.is_empty()), connected);
         let now = Instant::now();
         for a in taps {
             out.push(a);
