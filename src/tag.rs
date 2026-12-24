@@ -205,6 +205,47 @@ pub fn named(id: &str) -> &str {
     system(id).map_or(id, |s| s.name)
 }
 
+/// The year each system came out anywhere, newest first. Steam and PC are still going, so they're near the top.
+const YEARS: &[(u16, &[&str])] = &[
+    (2025, &["SWITCH2"]),
+    (2022, &["STEAM"]),
+    (2021, &["PC"]),
+    (2017, &["SWITCH"]),
+    (2012, &["WIIU"]),
+    (2011, &["3DS"]),
+    (2006, &["WII", "PS3"]),
+    (2005, &["X360"]),
+    (2004, &["PSP", "NDS"]),
+    (2001, &["PKMN", "XBOX", "GC", "GBA"]),
+    (2000, &["WSC", "PS2"]),
+    (1999, &["NGPC", "WS"]),
+    (1998, &["DC", "NGP", "GBC"]),
+    (1996, &["N64"]),
+    (1995, &["VB"]),
+    (1994, &["PCFX", "PS1", "SAT", "32X", "NGCD"]),
+    (1993, &["JAG", "3DO"]),
+    (1992, &["SV"]),
+    (1991, &["SCD", "CDI"]),
+    (1990, &["SNES", "GG"]),
+    (1989, &["SGX", "LYNX", "GB"]),
+    (1988, &["PCECD", "GEN"]),
+    (1987, &["PCE", "X68"]),
+    (1986, &["A78", "FDS"]),
+    (1985, &["SMS", "AMI", "ST"]),
+    (1984, &["CPC"]),
+    (1983, &["MSX", "NES", "SG"]),
+    (1982, &["VEC", "A52", "PC98", "C64", "COL", "ZX"]),
+    (1981, &["PC88", "DOS"]),
+    (1979, &["INTV", "A800"]),
+    (1977, &["A26"]),
+    (1971, &["ARC"]),
+];
+
+/// Every system there is, newest first, with its year.
+pub fn by_age() -> impl Iterator<Item = (&'static str, u16)> {
+    YEARS.iter().flat_map(|(y, ids)| ids.iter().map(|id| (*id, *y)))
+}
+
 pub fn system(id: &str) -> Option<&'static System> {
     SYSTEMS.iter().find(|s| s.id == id)
 }

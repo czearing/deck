@@ -87,7 +87,7 @@ in your home folder and pick it with **Play with…**, or add it to `emulators.t
 
 Disc games, zipped games, and arcade games go in a folder named after their system, such as `Games\PS2` or `Games\Arcade`. Some emulators need a BIOS from your own console.
 
-Home lists every platform you have games for. Each game's page shows similar games from your library under **More like this**.
+Home lists every platform Deck supports, newest first. Each game's page shows similar games from your library under **More like this**.
 
 Add as many folders as you like in **Power → Game folders**: other drives, SD cards, network shares. Each holds games to play,
 or games to download to this device first. PC games are only read from folders to play from.

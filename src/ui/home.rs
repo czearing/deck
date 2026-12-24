@@ -26,7 +26,11 @@ struct Row {
 }
 
 fn games(n: u32) -> String {
-    if n == 1 { "1 game".into() } else { format!("{} games", commas(n as usize)) }
+    match n {
+        0 => "No games yet".into(),
+        1 => "1 game".into(),
+        _ => format!("{} games", commas(n as usize)),
+    }
 }
 
 pub fn glide(from: &mut f32, to: f32, ui: &Ui) {
@@ -229,7 +233,8 @@ impl App {
             let p = ui.painter().with_clip_rect(r);
             let left = r.left() + GUTTER;
             let y = line(&p, pos2(left, r.top() + 14.0), system(&id), bold(30.0), TEXT, r.width() * 0.56).bottom() + 8.0;
-            line(&p, pos2(left, y), &games(count), plain(15.0), TEXT_2, 300.0);
+            let year = tag::by_age().find(|s| s.0 == id && !matches!(s.0, "STEAM" | "PC")).map_or(String::new(), |s| format!("{} · ", s.1));
+            line(&p, pos2(left, y), &(year + &games(count)), plain(15.0), TEXT_2, 300.0);
             if let Some(t) = self.art.get(&format!("system:{id}"), Size::Card) {
                 let room = Rect::from_center_size(pos2(r.left() + r.width() * 0.76, r.center().y), vec2(300.0, HERO - 12.0));
                 image(&p, &t, fit(room, t.size_vec2()), 0.0);

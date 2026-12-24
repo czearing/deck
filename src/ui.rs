@@ -1066,19 +1066,29 @@ impl App {
     }
 
     fn empty(&self, p: &Painter, area: Rect) {
+        let at: Vec<_> = tag::roots(&self.data).iter().map(|r| r.display().to_string()).collect();
         let (a, b) = match self.query.shelf {
-            _ if !self.query.text.is_empty() || !self.query.tags.is_empty() => {
-                ("Nothing matches", "Try fewer letters or another tag.".to_string())
+            // A platform chosen on Home that has no games.
+            _ if self.query.text.is_empty() && matches!(&self.query.tags[..], [(Facet::System, _)]) => {
+                let name = system(&self.query.tags[0].1);
+                let how = match at.first() {
+                    _ if self.query.tags[0].1 == "STEAM" => "Sign in to Steam from Power.".into(),
+                    None => "Add a folder in Power → Game folders.".into(),
+                    Some(at) => format!("Put them in a folder named {name} in {at}, or add folders in Power → Game folders."),
+                };
+                (format!("No {name} games yet"), how)
             }
-            Shelf::Recent => ("Nothing played yet", "Games you play wait here, where you left them.".into()),
-            Shelf::Favorites => ("No favorites yet", format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
+            _ if !self.query.text.is_empty() || !self.query.tags.is_empty() => {
+                ("Nothing matches".into(), "Try fewer letters or another tag.".to_string())
+            }
+            Shelf::Recent => ("Nothing played yet".into(), "Games you play wait here, where you left them.".into()),
+            Shelf::Favorites => ("No favorites yet".into(), format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
             Shelf::Home | Shelf::All | Shelf::Like(_) => {
-                let at: Vec<_> = tag::roots(&self.data).iter().map(|r| r.display().to_string()).collect();
                 let how = match at[..] {
                     [] => "Add a folder in Power → Game folders, or sign in to Steam.".into(),
                     _ => format!("Put games in {}, or add folders in Power → Game folders.", at.join(" or ")),
                 };
-                ("No games yet", how)
+                ("No games yet".into(), how)
             }
         };
         p.text(area.center(), Align2::CENTER_BOTTOM, a, bold(20.0), TEXT);

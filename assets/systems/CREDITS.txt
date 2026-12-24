@@ -1,5 +1,6 @@
 The console pictures here are public domain photos from Wikimedia Commons, cut out and made smaller. Nearly all are by Evan-Amos.
 The rest were made for Deck: ANY, ARC, DOS, PC, PC88, PC98, PKMN, SGX, ST, STEAM, SWITCH2, X68.
+The Steam logo is a trademark of Valve, drawn from the shape at https://simpleicons.org.
 
 A26: https://commons.wikimedia.org/wiki/File:Atari-2600-Heavy-Sixer-FL.png
 A52: https://commons.wikimedia.org/wiki/File:Atari-5200-4-Port-Console-FL.jpg
