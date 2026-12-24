@@ -205,10 +205,9 @@ pub fn named(id: &str) -> &str {
     system(id).map_or(id, |s| s.name)
 }
 
-/// The year each system came out anywhere, newest first. Steam and PC are still going, so they're near the top.
+/// The year each system came out anywhere, newest first. PC is still going, so it's near the top.
 const YEARS: &[(u16, &[&str])] = &[
     (2025, &["SWITCH2"]),
-    (2022, &["STEAM"]),
     (2021, &["PC"]),
     (2017, &["SWITCH"]),
     (2012, &["WIIU"]),
@@ -244,6 +243,15 @@ const YEARS: &[(u16, &[&str])] = &[
 /// Every system there is, newest first, with its year.
 pub fn by_age() -> impl Iterator<Item = (&'static str, u16)> {
     YEARS.iter().flat_map(|(y, ids)| ids.iter().map(|id| (*id, *y)))
+}
+
+/// A platform's name. Steam's games and other PC programs are one platform.
+pub fn platform(id: &str) -> &str {
+    if platform_id(id) == crate::pc::ID { "Steam and PC" } else { named(id) }
+}
+
+pub fn platform_id(system: &str) -> &str {
+    if system == "STEAM" { crate::pc::ID } else { system }
 }
 
 pub fn system(id: &str) -> Option<&'static System> {

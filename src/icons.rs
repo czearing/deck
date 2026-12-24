@@ -16,5 +16,5 @@ icons! {
     "A26" "A52" "A78" "A800" "JAG" "LYNX" "ST" "GB" "GBA" "GBC" "GEN" "NES" "FDS" "PCE" "PCECD" "SGX" "PCFX"
     "SNES" "SMS" "GG" "SG" "32X" "SCD" "N64" "VB" "PKMN" "NDS" "3DS" "GC" "WII" "WIIU" "SWITCH" "SWITCH2"
     "PS1" "PS2" "PS3" "PSP" "DC" "SAT" "XBOX" "X360" "ARC" "NGCD" "NGP" "NGPC" "WS" "WSC" "3DO" "CDI" "COL"
-    "INTV" "VEC" "SV" "C64" "AMI" "ZX" "CPC" "MSX" "X68" "PC98" "PC88" "DOS" "PC" "STEAM"
+    "INTV" "VEC" "SV" "C64" "AMI" "ZX" "CPC" "MSX" "X68" "PC98" "PC88" "DOS" "PC"
 }

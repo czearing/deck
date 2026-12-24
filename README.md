@@ -87,7 +87,7 @@ in your home folder and pick it with **Play with…**, or add it to `emulators.t
 
 Disc games, zipped games, and arcade games go in a folder named after their system, such as `Games\PS2` or `Games\Arcade`. Some emulators need a BIOS from your own console.
 
-Home lists every platform Deck supports, newest first. Each game's page shows similar games from your library under **More like this**.
+Home lists the platforms you have games for, newest first. Steam and other PC games are one platform. Each game's page shows similar games from your library under **More like this**.
 
 Add as many folders as you like in **Power → Game folders**: other drives, SD cards, network shares. Each holds games to play,
 or games to download to this device first. PC games are only read from folders to play from.
@@ -147,6 +147,6 @@ target/release/deck pack dist/known.db
 `known.db` identifies 29,333 retro releases offline. Adapted from
 [libretro-database](https://github.com/libretro/libretro-database) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 
-Console pictures are public domain photos, nearly all by Evan-Amos. Sources are in [CREDITS.txt](assets/systems/CREDITS.txt).
+Console pictures are free photos from Wikimedia Commons, most of them by Evan-Amos. Sources and licences are in [CREDITS.txt](assets/systems/CREDITS.txt).
 
 Retro descriptions, ratings, and missing covers come from the [LaunchBox Games Database](https://gamesdb.launchbox-app.com).

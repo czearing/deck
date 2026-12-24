@@ -1036,7 +1036,7 @@ impl App {
             }
         }
         for (f, v) in self.query.tags.clone() {
-            let name = if f == Facet::System { system(&v).to_string() } else { v };
+            let name = if f == Facet::System { tag::platform(&v).to_string() } else { v };
             let g = p.layout_no_wrap(name, plain(13.0), ACCENT);
             let r = Rect::from_min_size(pos2(x, full.top() + 73.0), g.size() + vec2(22.0, 10.0));
             p.rect_filled(r, 12.0, ACCENT.gamma_multiply(0.14));
@@ -1068,27 +1068,17 @@ impl App {
     fn empty(&self, p: &Painter, area: Rect) {
         let at: Vec<_> = tag::roots(&self.data).iter().map(|r| r.display().to_string()).collect();
         let (a, b) = match self.query.shelf {
-            // A platform chosen on Home that has no games.
-            _ if self.query.text.is_empty() && matches!(&self.query.tags[..], [(Facet::System, _)]) => {
-                let name = system(&self.query.tags[0].1);
-                let how = match at.first() {
-                    _ if self.query.tags[0].1 == "STEAM" => "Sign in to Steam from Power.".into(),
-                    None => "Add a folder in Power → Game folders.".into(),
-                    Some(at) => format!("Put them in a folder named {name} in {at}, or add folders in Power → Game folders."),
-                };
-                (format!("No {name} games yet"), how)
-            }
             _ if !self.query.text.is_empty() || !self.query.tags.is_empty() => {
-                ("Nothing matches".into(), "Try fewer letters or another tag.".to_string())
+                ("Nothing matches", "Try fewer letters or another tag.".to_string())
             }
-            Shelf::Recent => ("Nothing played yet".into(), "Games you play wait here, where you left them.".into()),
-            Shelf::Favorites => ("No favorites yet".into(), format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
+            Shelf::Recent => ("Nothing played yet", "Games you play wait here, where you left them.".into()),
+            Shelf::Favorites => ("No favorites yet", format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
             Shelf::Home | Shelf::All | Shelf::Like(_) => {
                 let how = match at[..] {
                     [] => "Add a folder in Power → Game folders, or sign in to Steam.".into(),
                     _ => format!("Put games in {}, or add folders in Power → Game folders.", at.join(" or ")),
                 };
-                ("No games yet".into(), how)
+                ("No games yet", how)
             }
         };
         p.text(area.center(), Align2::CENTER_BOTTOM, a, bold(20.0), TEXT);
@@ -1265,7 +1255,7 @@ impl App {
                 if i == at {
                     q.rect(r, 8.0, ACCENT.gamma_multiply(0.14), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
                 }
-                let name = if f == Facet::System { system(v) } else { v };
+                let name = if f == Facet::System { tag::platform(v) } else { v };
                 line(&q, r.min + vec2(14.0, 11.0), name, plain(15.0), TEXT, r.width() - 110.0);
                 let n = match f {
                     Facet::Sort if self.query.sort() == i => "Now".into(),
@@ -1372,7 +1362,7 @@ impl App {
 /// What a game can be browsed by.
 fn tags(g: &Game) -> Vec<(Facet, String)> {
     [
-        (Facet::System, Some(g.system.clone())),
+        (Facet::System, Some(tag::platform_id(&g.system).to_string())),
         (Facet::Genre, g.genre.clone()),
         (Facet::Decade, g.year.filter(|y| *y > 0).map(|y| format!("{}s", y / 10 * 10))),
         (Facet::Series, g.series.clone().filter(|s| g.developer.as_ref() != Some(s))),

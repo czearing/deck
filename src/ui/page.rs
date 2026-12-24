@@ -736,7 +736,7 @@ impl App {
         y = titled(y, "Browse", "");
         let mut x = edge;
         for (i, (f, v)) in tags(&g).into_iter().enumerate() {
-            let name = if f == Facet::System { system(&v).to_string() } else { v.clone() };
+            let name = if f == Facet::System { tag::platform(&v).to_string() } else { v.clone() };
             let t = p.layout_no_wrap(name, plain(14.0), TEXT);
             let size = t.size() + vec2(28.0, 16.0);
             if x + size.x > edge + across && x > edge {

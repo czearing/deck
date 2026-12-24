@@ -27,7 +27,6 @@ struct Row {
 
 fn games(n: u32) -> String {
     match n {
-        0 => "No games yet".into(),
         1 => "1 game".into(),
         _ => format!("{} games", commas(n as usize)),
     }
@@ -219,7 +218,7 @@ impl App {
             let room = Rect::from_min_max(r.min + vec2(22.0, 8.0), r.max - vec2(22.0, 48.0));
             image(p, &t, fit(room, t.size_vec2()), 0.0);
         }
-        line(p, r.left_bottom() + vec2(14.0, -44.0), system(id), bold(14.0), TEXT, TILE - 28.0);
+        line(p, r.left_bottom() + vec2(14.0, -44.0), tag::platform(id), bold(14.0), TEXT, TILE - 28.0);
         line(p, r.left_bottom() + vec2(14.0, -25.0), &games(count), plain(12.0), TEXT_3, TILE - 28.0);
         if on {
             ring(p, r, 8.0);
@@ -232,8 +231,8 @@ impl App {
         if let Some((id, count)) = self.home_system() {
             let p = ui.painter().with_clip_rect(r);
             let left = r.left() + GUTTER;
-            let y = line(&p, pos2(left, r.top() + 14.0), system(&id), bold(30.0), TEXT, r.width() * 0.56).bottom() + 8.0;
-            let year = tag::by_age().find(|s| s.0 == id && !matches!(s.0, "STEAM" | "PC")).map_or(String::new(), |s| format!("{} · ", s.1));
+            let y = line(&p, pos2(left, r.top() + 14.0), tag::platform(&id), bold(30.0), TEXT, r.width() * 0.56).bottom() + 8.0;
+            let year = tag::by_age().find(|s| s.0 == id && s.0 != crate::pc::ID).map_or(String::new(), |s| format!("{} · ", s.1));
             line(&p, pos2(left, y), &(year + &games(count)), plain(15.0), TEXT_2, 300.0);
             if let Some(t) = self.art.get(&format!("system:{id}"), Size::Card) {
                 let room = Rect::from_center_size(pos2(r.left() + r.width() * 0.76, r.center().y), vec2(300.0, HERO - 12.0));

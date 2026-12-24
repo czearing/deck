@@ -1,6 +1,6 @@
-The console pictures here are public domain photos from Wikimedia Commons, cut out and made smaller. Nearly all are by Evan-Amos.
-The rest were made for Deck: ANY, ARC, DOS, PC, PC88, PC98, PKMN, SGX, ST, STEAM, SWITCH2, X68.
-The Steam logo is a trademark of Valve, drawn from the shape at https://simpleicons.org.
+The console pictures here are photos from Wikimedia Commons, cut out and made smaller.
+
+These are in the public domain, nearly all by Evan-Amos:
 
 A26: https://commons.wikimedia.org/wiki/File:Atari-2600-Heavy-Sixer-FL.png
 A52: https://commons.wikimedia.org/wiki/File:Atari-5200-4-Port-Console-FL.jpg
@@ -55,3 +55,26 @@ AMI: https://commons.wikimedia.org/wiki/File:Amiga_500_Plus_(white_background).j
 ZX: https://commons.wikimedia.org/wiki/File:ZX_Spectrum_Plus2_(retouched).jpg
 CPC: https://commons.wikimedia.org/wiki/File:Amstrad-GX4000-Console-FL.jpg
 MSX: https://commons.wikimedia.org/wiki/File:Sony_HitBit_HB-10P_(White_Background).jpg
+
+These have their own licences. The changed pictures here are under the same licence as each photo:
+
+SGX: Evan-Amos, CC BY-SA 3.0 https://creativecommons.org/licenses/by-sa/3.0
+    https://commons.wikimedia.org/wiki/File:NEC-PC-Engine-SuperGrafx-Console.jpg
+X68: htomari, CC BY-SA 2.0 https://creativecommons.org/licenses/by-sa/2.0
+    https://commons.wikimedia.org/wiki/File:Sharp_X68000_XVI.jpg
+PKMN: Sesu Prime, CC BY-SA 3.0 https://creativecommons.org/licenses/by-sa/3.0
+    https://commons.wikimedia.org/wiki/File:Pok%C3%A9mon_mini_system.jpg
+ARC: Lukas Mathis from zürich, switzerland, CC BY-SA 2.0 https://creativecommons.org/licenses/by-sa/2.0
+    https://commons.wikimedia.org/wiki/File:%22Custom%22_multigame_arcade_cabinet_%282137119547%29.jpg
+PC98: MH0301, CC BY-SA 4.0 https://creativecommons.org/licenses/by-sa/4.0
+    https://commons.wikimedia.org/wiki/File:PC-9801-1st-001.jpg
+PC88: phreakindee, CC0 http://creativecommons.org/publicdomain/zero/1.0/deed.en
+    https://commons.wikimedia.org/wiki/File:NEC_PC-8801_with_keyboard.jpg
+DOS: Ruben de Rijcke, CC BY-SA 3.0 https://creativecommons.org/licenses/by-sa/3.0
+    https://commons.wikimedia.org/wiki/File:Ibm_pc_5150.jpg
+ST: Stefan Didam - Schmallenberg, CC BY-SA 3.0 https://creativecommons.org/licenses/by-sa/3.0
+    https://commons.wikimedia.org/wiki/File:Atari_1040_STE.jpg
+SWITCH2: AOMAF2024 from Wedel, Germany, CC0 http://creativecommons.org/publicdomain/zero/1.0/deed.en
+    https://commons.wikimedia.org/wiki/File:Nintendo_Switch_2_console_in_handheld_mode.png
+
+ANY was made for Deck. PC is the Steam logo, a trademark of Valve, drawn from the shape at https://simpleicons.org.

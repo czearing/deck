@@ -574,6 +574,9 @@ impl Catalog {
                 }
                 Facet::Place if want => continue,
                 Facet::Place => set(db, "SELECT id FROM game WHERE local=?", params![v == HERE])?,
+                Facet::System if crate::tag::platform_id(v) == crate::pc::ID => {
+                    set(db, "SELECT id FROM game WHERE system IN ('STEAM',?)", params![crate::pc::ID])?
+                }
                 _ => set(db, &format!("SELECT id FROM game WHERE {c}=?"), params![v])?,
             });
         }
@@ -805,16 +808,8 @@ pub fn home(db: &Connection, day: u64) -> Result<Vec<Rail>> {
     ] {
         out.push(Rail { title: title.into(), ids: list(sql)?, systems: Vec::new(), all: sorted(sort) });
     }
-    // Every system Deck knows, even without games, unless there are no games at all.
-    let mut have = facet(db, Facet::System)?;
-    let mut systems = Vec::new();
-    if !have.is_empty() {
-        for (id, _) in crate::tag::by_age() {
-            let n = have.iter().position(|h| h.0 == id).map_or(0, |i| have.swap_remove(i).1);
-            systems.push((id.to_string(), n));
-        }
-        systems.append(&mut have);
-    }
+    let mut systems = facet(db, Facet::System)?;
+    systems.sort_by_key(|s| crate::tag::by_age().position(|a| a.0 == s.0).unwrap_or(usize::MAX));
     out.push(Rail { title: "Platforms".into(), ids: Vec::new(), systems, all: query(Shelf::All, vec![]) });
     for (v, _) in facet(db, Facet::Genre)?.into_iter().take(5) {
         let ids = picks(db, Facet::Genre, &v, day, &mut seen)?;
@@ -881,7 +876,16 @@ fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
         }
     };
     let mut q = db.prepare_cached(&sql)?;
-    let out = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let mut out: Vec<(String, u32)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    if f == Facet::System {
+        if let Some(i) = out.iter().position(|s| s.0 == "STEAM") {
+            let n = out.remove(i).1;
+            match out.iter_mut().find(|s| s.0 == crate::pc::ID) {
+                Some(pc) => pc.1 += n,
+                None => out.insert(i, (crate::pc::ID.into(), n)),
+            }
+        }
+    }
     Ok(out)
 }
 
