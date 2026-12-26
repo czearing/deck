@@ -62,11 +62,13 @@ Newer systems play in any emulators you install. Deck finds them, starts each ga
 pauses, resumes and quits it. A port gets the details of the game it's based on: Ship of Harkinian shows up as Ocarina of Time.
 If one is matched wrongly, rename its folder to the game's title. Saves of PC games aren't synced.
 
-**Cloud saves** — go on from where you left off on any device, through your own server. **Power → Cloud saves** opens a
-small file for the server's address and key; pick it again to try them. Deck fetches the newest save before a game starts
-and sends yours when it closes. Without the server you play as usual, and saves go up once it's back. If a game was saved in
-two places, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
-It works for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
+**Your server** — go on from where you left off on any device, and download games from your own collection. Choose
+**Power → Your server**, type its address, then scan the code with your phone and sign in there. Deck fetches the newest
+save before a game starts and sends yours when it closes. Without the server you play as usual, and saves go up once it's back.
+If a game was saved in two places, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
+The server's games show up in your library, and take no space until you download them. Any server that answers
+[a few simple requests](docs/server.md) works.
+Saves are synced for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
 TurboGrafx-16 and WonderSwan in Deck's own player and RetroArch, and for the cartridges mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX play.
 Save states, and systems that keep every game on shared cards, such as PS2, aren't synced.
 
@@ -97,7 +99,6 @@ Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Appl
 - `emulators.txt` adds emulators or changes how they start, in the format of [Deck's own list](assets/emulators.txt).
   A `saves` line there has Deck sync an emulator's saves.
 - `ports.txt` names the game a port or program is, in the format of [Deck's own list](assets/ports.txt).
-- `server.txt` has the server for cloud saves: `address = https://…` and `key = …`.
 
 On Windows, a game started from Deck that opens in a resizable window is made to fill the screen after a few seconds.
 

@@ -1,7 +1,7 @@
 //! What happens off the drawing thread. Each of these sleeps until it's asked for something.
 use super::*;
 use anyhow::Context as _;
-use crate::{guide, look, steam, tag, update};
+use crate::{guide, look, server, steam, tag, update};
 
 /// Answers lists and tag counts.
 pub fn lists(data: PathBuf, asks: Receiver<Ask>, tell: Sender<Told>, ctx: Context) {
@@ -56,7 +56,7 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
                 steam_was = now;
             }
             match crate::cloud::catch_up(&data, &db) {
-                Err(crate::cloud::Fail::Key) => say(Told::Note(running::BAD_KEY.into())),
+                Err(crate::cloud::Fail::Key) => say(Told::Note(server::AGAIN.into())),
                 Err(crate::cloud::Fail::Other(e)) => eprintln!("saves: {e}"),
                 _ => {}
             }
@@ -70,6 +70,18 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
             for gone in roots.iter().chain(&sources).filter(|p| !kept.iter().any(|k| k.0 == **p)) {
                 tag::remove_folder(&db, gone)?;
                 found += 1;
+            }
+            if let Some(s) = server::get(&data) {
+                match tag::scan_server(&mut db, &s) {
+                    Ok(n) => found += n,
+                    Err(server::Fail::Key) => say(Told::Note(server::AGAIN.into())),
+                    Err(e) => eprintln!("server: {e:?}"),
+                }
+                // Signed out meanwhile.
+                if server::get(&data).is_none_or(|now| now.door.address != s.door.address) {
+                    server::forget(&db, &s.door.address)?;
+                    found += 1;
+                }
             }
             if found > 0 {
                 say(Told::Changed);

@@ -3,6 +3,7 @@ mod home;
 mod page;
 pub mod play;
 mod running;
+mod server;
 mod work;
 
 use crate::art::{Art, Size};
@@ -59,6 +60,48 @@ fn keyboard(full: Rect) -> Rect {
     Rect::from_min_size(pos2(full.center().x - size.x / 2.0, full.bottom() - FOOT - 10.0 - size.y), size)
 }
 
+/// Draws the keys, three wide ones last; returns the one clicked.
+fn keys(ui: &mut Ui, full: Rect, rows: &[&str; 4], last: [&str; 3], (row, col): (usize, usize)) -> Option<(usize, usize)> {
+    let p = ui.painter().clone();
+    let (panel, gap) = (keyboard(full), 6.0);
+    let k = vec2((panel.width() - 32.0 + gap) / 10.0 - gap, 44.0);
+    // Touches between the keys stop here instead of reaching a game behind them.
+    ui.interact(panel, Id::new("keyboard"), Sense::click_and_drag());
+    p.rect(panel, 14.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
+    let mut keys: Vec<(usize, usize, usize, String)> = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        keys.extend(row.chars().enumerate().map(|(c, ch)| (r, c, 1, ch.to_string())));
+    }
+    for ((c, n), name) in [(0, 4), (4, 3), (7, 3)].into_iter().zip(last) {
+        keys.push((4, c, n, name.into()));
+    }
+    let mut hit = None;
+    for (r, c, n, name) in keys {
+        let on = row == r && (c..c + n).contains(&col);
+        let min = panel.min + vec2(16.0 + c as f32 * (k.x + gap), 16.0 + r as f32 * (k.y + gap));
+        let b = Rect::from_min_size(min, vec2(n as f32 * (k.x + gap) - gap, k.y));
+        p.rect_filled(b, 8.0, if on { ACCENT } else { SURFACE_3 });
+        centered(&p, b, &name, bold(16.0), if on { BG } else { TEXT });
+        if ui.interact(b, Id::new(("key", r, c)), Sense::click()).clicked() {
+            hit = Some((r, c));
+        }
+    }
+    hit
+}
+
+/// Adds what was typed or pasted.
+fn typed(ui: &Ui, text: &mut String) {
+    ui.input(|i| {
+        for e in &i.events {
+            match e {
+                Event::Text(t) | Event::Paste(t) => text.push_str(t.trim_matches(['\r', '\n'])),
+                Event::Key { key: Key::Backspace, pressed: true, .. } => drop(text.pop()),
+                _ => {}
+            }
+        }
+    });
+}
+
 const KEYS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-.&"];
 
 enum Ask {
@@ -97,6 +140,8 @@ enum Told {
     Facet(Facet, Vec<(String, u32)>),
     Like(u32, Vec<u32>),
     Changed,
+    /// How connecting to a server goes.
+    Server(server::News),
     /// The folders in one, or the places to start from.
     Folders(Option<PathBuf>, Vec<PathBuf>),
     Tagging(u32),
@@ -127,6 +172,7 @@ enum View {
     Power(usize),
     /// The folders games are in, and the item selected.
     Folders(folders::Place, usize),
+    Server(server::Step),
 }
 
 pub struct App {
@@ -577,6 +623,7 @@ impl App {
                     self.facets.insert(f, v);
                 }
                 Told::Like(id, all) => self.alike(id, &all),
+                Told::Server(news) => self.heard(news),
                 Told::Folders(at, all) => self.sought(at, all),
                 Told::Changed => {
                     self.rows.clear();
@@ -758,6 +805,7 @@ impl App {
             View::Search { row, col } => [3, 0, *row, *col],
             View::Power(at) => [4, 0, 0, *at],
             View::Folders(_, at) => [5, 0, 0, *at],
+            View::Server(step) => step.place(),
         }
     }
 
@@ -778,6 +826,7 @@ impl App {
         match self.view {
             View::Search { row, col } => self.act_search(a, row, col),
             View::Folders(..) => self.act_folders(a),
+            View::Server(_) => self.act_server(a),
             _ if a == Act::Search && !matches!(self.view, View::Power(_)) => self.view = View::Search { row: 1, col: 0 },
             View::Power(at) => self.act_power(a, at, ctx),
             _ if a == Act::Power => self.view = View::Power(0),
@@ -925,7 +974,7 @@ impl App {
             }
         }
         #[allow(unused_mut)]
-        let mut acts = self.input.acts(ctx, typing);
+        let mut acts = self.input.acts(ctx, typing || matches!(self.view, View::Server(_)));
         #[cfg(feature = "script")]
         acts.extend(self.script.step(ctx));
         if self.leaving.is_some() {
@@ -955,6 +1004,7 @@ impl App {
             View::Search { .. } => self.search(ui, full),
             View::Power(at) => self.power(ui, full, at, ctx),
             View::Folders(..) => self.draw_folders(ui, full),
+            View::Server(_) => self.draw_server(ui, full),
         }
         self.footer(&p, full);
         self.waiting(ui, full);
@@ -1075,8 +1125,8 @@ impl App {
             Shelf::Favorites => ("No favorites yet", format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
             Shelf::Home | Shelf::All | Shelf::Like(_) => {
                 let how = match at[..] {
-                    [] => "Add a folder in Power → Game folders, or sign in to Steam.".into(),
-                    _ => format!("Put games in {}, or add folders in Power → Game folders.", at.join(" or ")),
+                    [] => "Add a folder or your server in the Power menu, or sign in to Steam.".into(),
+                    _ => format!("Put games in {}, or add folders or your server in the Power menu.", at.join(" or ")),
                 };
                 ("No games yet", how)
             }
@@ -1282,30 +1332,7 @@ impl App {
     /// Letters to pick with a controller; a keyboard types straight into the search box.
     fn search(&mut self, ui: &mut Ui, full: Rect) {
         let View::Search { row, col } = self.view else { return };
-        let p = ui.painter().clone();
-        let (panel, gap) = (keyboard(full), 6.0);
-        let k = vec2((panel.width() - 32.0 + gap) / 10.0 - gap, 44.0);
-        // Touches between the keys stop here instead of reaching a game behind them.
-        ui.interact(panel, Id::new("keyboard"), Sense::click_and_drag());
-        p.rect(panel, 14.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
-        let mut keys: Vec<(usize, usize, usize, String)> = Vec::new();
-        for (r, row) in KEYS.iter().enumerate() {
-            keys.extend(row.chars().enumerate().map(|(c, ch)| (r, c, 1, ch.to_string())));
-        }
-        for (c, n, name) in [(0, 4, "Space"), (4, 3, "Delete"), (7, 3, "Done")] {
-            keys.push((4, c, n, name.into()));
-        }
-        let mut hit = None;
-        for (r, c, n, name) in keys {
-            let on = row == r && (c..c + n).contains(&col);
-            let min = panel.min + vec2(16.0 + c as f32 * (k.x + gap), 16.0 + r as f32 * (k.y + gap));
-            let b = Rect::from_min_size(min, vec2(n as f32 * (k.x + gap) - gap, k.y));
-            p.rect_filled(b, 8.0, if on { ACCENT } else { SURFACE_3 });
-            centered(&p, b, &name, bold(16.0), if on { BG } else { TEXT });
-            if ui.interact(b, Id::new(("key", r, c)), Sense::click()).clicked() {
-                hit = Some((r, c));
-            }
-        }
+        let hit = keys(ui, full, &KEYS, ["Space", "Delete", "Done"], (row, col));
         if let Some((r, c)) = hit {
             self.key(r, c);
         }
@@ -1335,6 +1362,7 @@ impl App {
             ],
             View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
             View::Folders(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
+            View::Server(ref step) => step.hints(self.input.pad),
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
                 Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],

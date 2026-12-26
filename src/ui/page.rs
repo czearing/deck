@@ -152,7 +152,7 @@ const UPDATE: &str = "Restart Deck to update";
 const RESUME: &str = "Resume game";
 const QUIT: &str = "Quit game";
 
-const CLOUD: &str = "Cloud saves";
+const SERVER: &str = "Your server";
 
 const SOUND: &str = "Turn sounds on";
 const QUIET: &str = "Turn sounds off";
@@ -162,7 +162,7 @@ fn power_menu(updated: bool, running: bool, sounds: bool) -> Vec<&'static str> {
     if updated {
         v.push(UPDATE);
     }
-    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Game folders", "Look for new games", CLOUD, if sounds { QUIET } else { SOUND }, "Close Deck"]);
+    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Game folders", SERVER, "Look for new games", if sounds { QUIET } else { SOUND }, "Close Deck"]);
     if device::CAN_BOOT {
         v.push("Start with this device");
     }
@@ -1008,7 +1008,10 @@ impl App {
                 self.say("Looking for new games");
                 Ok(())
             }
-            CLOUD => self.cloud(),
+            SERVER => {
+                self.server();
+                Ok(())
+            }
             SOUND | QUIET => self.sounds.turn().map_err(Into::into),
             "Close Deck" => {
                 device::desktop();
@@ -1074,6 +1077,18 @@ pub(super) fn menu(ui: &mut Ui, full: Rect, items: &[&str], at: usize) -> Picked
         return Picked::Close;
     }
     hit
+}
+
+/// A menu that says what it's about, just above it.
+pub(super) fn titled(ui: &mut Ui, full: Rect, title: &str, items: &[&str], at: usize) -> Picked {
+    let picked = menu(ui, full, items, at);
+    let p = ui.painter();
+    let width = full.width() - 80.0;
+    let shown = (((full.height() - 100.0) / 56.0) as usize).clamp(1, items.len().max(1));
+    let top = full.center().y - (shown as f32 * 56.0 + 36.0) / 2.0;
+    let wide = p.layout_no_wrap(title.into(), bold(18.0), TEXT).size().x.min(width);
+    line(p, pos2(full.center().x - wide / 2.0, top - 34.0), title, bold(18.0), TEXT, width);
+    picked
 }
 
 /// Who wrote a review, and what they and others make of it.

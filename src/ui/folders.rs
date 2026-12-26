@@ -1,5 +1,5 @@
 //! Where games are kept: adding, choosing and removing folders with nothing but a controller.
-use super::page::{menu, Picked};
+use super::page::{titled, Picked};
 use super::*;
 use std::path::Path;
 
@@ -136,21 +136,9 @@ impl App {
     }
 
     pub(super) fn draw_folders(&mut self, ui: &mut Ui, full: Rect) {
-        let text = |e: &Event| match e {
-            Event::Text(t) | Event::Paste(t) => Some(t.clone()),
-            Event::Key { key: Key::Backspace, pressed: true, .. } => Some("\u{8}".to_string()),
-            _ => None,
-        };
-        let typed: Vec<String> = ui.input(|i| i.events.iter().filter_map(text).collect());
         let View::Folders(place, at) = &mut self.view else { return };
         if let Typed(text) = place {
-            for t in typed {
-                if t == "\u{8}" {
-                    text.pop();
-                } else {
-                    text.push_str(t.trim_matches(['\r', '\n']));
-                }
-            }
+            typed(ui, text);
         }
         let title = match place {
             List(_) => "Game folders".to_string(),
@@ -161,14 +149,7 @@ impl App {
         };
         let (names, at) = (items(place), *at);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let picked = menu(ui, full, &names, at);
-        let p = ui.painter().clone();
-        let width = full.width() - 80.0;
-        // Just above the menu, which shows as many as fit.
-        let shown = (((full.height() - 100.0) / 56.0) as usize).clamp(1, names.len());
-        let top = full.center().y - (shown as f32 * 56.0 + 36.0) / 2.0;
-        let wide = p.layout_no_wrap(title.clone(), bold(18.0), TEXT).size().x.min(width);
-        line(&p, pos2(full.center().x - wide / 2.0, top - 34.0), &title, bold(18.0), TEXT, width);
+        let picked = titled(ui, full, &title, &names, at);
         match picked {
             Picked::One(i) => self.pick_folder(i),
             Picked::Close => self.view = View::Grid,

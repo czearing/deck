@@ -3,10 +3,9 @@ use super::*;
 use crate::cloud::{self, Done, Fail, Pick};
 use crate::emu::{self, Choice, Ready};
 use crate::pc;
+use crate::server;
 use crate::running::{self, Watch};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-pub const BAD_KEY: &str = "Your server doesn't take the key in server.txt";
 
 pub struct Running {
     pub id: u32,
@@ -151,7 +150,7 @@ impl App {
     /// Sends the save of a game that just closed.
     fn send_save(&self, id: u32) {
         let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) else { return };
-        if g.steam().is_some() || g.system == pc::ID || cloud::server(&self.data).is_none() {
+        if g.steam().is_some() || g.system == pc::ID || server::get(&self.data).is_none() {
             return;
         }
         let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
@@ -161,38 +160,13 @@ impl App {
             let note = match cloud::sync(&data, &db, &g.system, &g.path, &at, Pick::Send) {
                 Ok(Done::Clash(..)) => format!("{} was also saved elsewhere. Pick a save when you next play it.", g.title),
                 Err(Fail::Away) => "Your server is away. This save goes up once it's back.".into(),
-                Err(Fail::Key) => BAD_KEY.into(),
+                Err(Fail::Key) => server::AGAIN.into(),
                 Err(Fail::Other(e)) => return eprintln!("save of {}: {e}", g.title),
                 _ => return,
             };
             let _ = tell.send(Told::Note(note));
             ctx.request_repaint();
         });
-    }
-
-    /// Opens the server's settings to fill in, or tries the server that's there.
-    pub(super) fn cloud(&mut self) -> anyhow::Result<()> {
-        let Some(server) = cloud::server(&self.data) else {
-            device::open(&cloud::settings(&self.data)?.to_string_lossy())?;
-            self.say("Fill in your server's address and key, then pick Cloud saves again");
-            return Ok(());
-        };
-        self.say("Trying your server…");
-        let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            cloud::retry();
-            let how = server.check().and_then(|()| cloud::catch_up(&data, &db::open(&data)?));
-            let note = match how {
-                Ok(()) => "Cloud saves are on, and all sent".into(),
-                Err(Fail::Away) => "Your server is away. Saves go up once it's back.".into(),
-                Err(Fail::Key) => BAD_KEY.into(),
-                Err(Fail::Never) => "There are no cloud saves at that address, or the server needs an update".into(),
-                Err(e) => format!("Cloud saves didn't work: {e:?}"),
-            };
-            let _ = tell.send(Told::Note(note));
-            ctx.request_repaint();
-        });
-        Ok(())
     }
 
     /// Lists what could play a game, once that's been looked for.

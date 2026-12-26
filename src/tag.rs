@@ -1,7 +1,8 @@
 //! Finds games on disk and tags them. A scan lists files at once under their file names; tagging then works through the
 //! untagged ones by content hash, so it can stop anywhere and carry on next time.
 use crate::db::sort_key;
-use crate::{guide, pc, versions};
+use crate::server::{self, Fail, Offer, Server};
+use crate::{cloud, guide, pc, versions};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
@@ -354,12 +355,17 @@ pub fn prefer_folder(db: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Everything in a folder or on a server is between these: "root/" and the first name after all of those.
+fn ends(root: &Path) -> [String; 2] {
+    let root = root.to_string_lossy();
+    let sep = if root.contains("://") { '/' } else { std::path::MAIN_SEPARATOR };
+    let root = root.trim_end_matches(sep);
+    [sep, (sep as u8 + 1) as char].map(|c| format!("{root}{c}"))
+}
+
 /// Takes a folder and its games out of the library. Nothing on disk changes.
 pub fn remove_folder(db: &Connection, path: &Path) -> Result<()> {
-    let sep = std::path::MAIN_SEPARATOR;
-    let root = path.to_string_lossy();
-    let root = root.trim_end_matches(sep);
-    let ends = [sep, (sep as u8 + 1) as char].map(|c| format!("{root}{c}"));
+    let ends = ends(path);
     let tx = db.unchecked_transaction()?;
     tx.execute("DELETE FROM folder WHERE path=?", [path.to_str()])?;
     tx.execute("DELETE FROM game WHERE path>? AND path<?", ends)?;
@@ -452,14 +458,9 @@ fn list(db: &mut Connection, some: &mut Vec<File>, local: bool, met: &mut Met) -
 
 /// Forgets the games under `root` that a scan didn't come across.
 fn forget(db: &Connection, root: &Path, local: bool, met: &Met) -> Result<usize> {
-    let sep = std::path::MAIN_SEPARATOR;
-    let root = root.to_string_lossy();
-    let root = root.trim_end_matches(sep);
-    // Everything between "root/" and the first name after all of those.
-    let ends = [sep, (sep as u8 + 1) as char].map(|c| format!("{root}{c}"));
     let mut gone: Vec<usize> = Vec::new();
     let mut q = db.prepare_cached("SELECT id FROM game WHERE path>? AND path<?")?;
-    let mut rows = q.query(ends)?;
+    let mut rows = q.query(ends(root))?;
     while let Some(r) = rows.next()? {
         let id = r.get(0)?;
         if !met.has(id) {
@@ -553,12 +554,89 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
     Ok(changed)
 }
 
+/// Lists the games the player's server offers. While it's away, or its list is the same, nothing changes.
+pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> {
+    let root = PathBuf::from(&server.door.address);
+    // Read again after anything came or went here, which can change what's left to offer.
+    let here = |db: &Connection| -> Result<String> {
+        let [a, b] = ends(&root);
+        let sql = "SELECT (SELECT count(*)||' '||total(id) FROM game WHERE local=1)||' '||(SELECT count(*) FROM game WHERE path>? AND path<?)";
+        Ok(db.query_row(sql, [a, b], |r| r.get(0))?)
+    };
+    let was = cloud::kept(db, "offers").and_then(|v| Some(v.strip_suffix(&here(db).ok()?)?.trim().to_string()));
+    let Some(mut page) = server.offers(None, was.as_deref())? else { return Ok(0) };
+    let tag = page.tag.take();
+    let mut have: HashMap<u64, usize> = HashMap::new();
+    {
+        let mut q = db.prepare("SELECT path,size,id FROM game WHERE local=1")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            have.insert(mark(file_name(r.get_ref(0)?.as_str()?), r.get(1)?), r.get(2)?);
+        }
+    }
+    let (mut met, mut changed) = (Met::default(), 0);
+    loop {
+        let (mut some, mut twins) = (Vec::new(), Vec::new());
+        for g in page.games {
+            let Some(system) = offered(&g) else { continue };
+            match have.get(&mark(&g.file, g.size)) {
+                Some(id) => twins.push((*id, g.id)),
+                None => {
+                    let path = format!("{}/{}/{}", server.door.address, g.id, g.file);
+                    some.push(File { path, name: None, system, size: g.size, modified: 0 });
+                }
+            }
+        }
+        while !some.is_empty() {
+            let rest = some.split_off(some.len().min(2000));
+            changed += list(db, &mut some, false, &mut met)?;
+            some = rest;
+        }
+        // The same game here goes by the server's id, so their saves meet.
+        let tx = db.transaction()?;
+        for (id, name) in twins {
+            tx.prepare_cached("INSERT OR REPLACE INTO kept SELECT 'twin:'||path,? FROM game WHERE id=?")?.execute(params![name, id])?;
+        }
+        tx.commit()?;
+        let Some(next) = page.next else { break };
+        page = server.offers(Some(&next), None)?.context("The server's list changed")?;
+        if page.next.as_ref() == Some(&next) {
+            return Err(Fail::Other("the server's list has no end".into()));
+        }
+    }
+    changed += forget(db, &root, false, &met)?;
+    if changed > 0 {
+        let tx = db.transaction()?;
+        versions::settle_all(&tx)?;
+        tx.commit()?;
+    }
+    if let Some(tag) = tag {
+        let v = format!("{tag} {}", here(db)?);
+        cloud::keep(db, "offers", &v)?;
+    }
+    Ok(changed)
+}
+
+/// The system of a game on offer, if Deck knows it and its name can be a file's on any device.
+fn offered(g: &Offer) -> Option<&'static str> {
+    let bad = |c: char| c.is_control() || "/\\:*?\"<>|".contains(c);
+    if g.file.is_empty() || g.file.len() > 240 || g.file.contains(bad) || g.file.starts_with('.') || g.file.ends_with(['.', ' ']) || g.size <= 0 {
+        return None;
+    }
+    let (sys, sum) = g.id.split_once('-')?;
+    let plain = sum.len() <= 64 && !sum.is_empty() && sum.bytes().all(|b| b.is_ascii_alphanumeric());
+    system(sys).map(|s| s.id).filter(|id| plain && *id == sys && !["STEAM", pc::ID].contains(id))
+}
+
 /// Copies a game from its source to this device. `step` hears how far along it is and stops it by returning false;
 /// a stopped or failed copy leaves nothing behind.
 pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
     use std::io::{Read, Write};
     let (from, system): (String, String) =
         db.query_row("SELECT path,system FROM game WHERE id=? AND local=0", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if let Some(name) = server::id_in(&from) {
+        return fetch(db, id, &from, name, &root.join(&system), step);
+    }
     let from_at = Path::new(&from);
     let size = std::fs::metadata(from_at).context("Its drive or network folder isn't connected")?.len();
     // The index goes last, so a disc isn't there until all of it is.
@@ -610,8 +688,55 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
         made.iter().for_each(|f| drop(std::fs::remove_file(f)));
         return how;
     }
+    landed(db, id, &from, &to, size)?;
+    Ok(true)
+}
+
+/// Downloads a game from the player's server.
+fn fetch(db: &mut Connection, id: u32, from: &str, name: &str, dir: &Path, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
+    use std::io::{Read, Write};
+    let server = server::get(&folder(db)).filter(|s| from.starts_with(&format!("{}/", s.door.address)));
+    let server = server.context("Sign in to its server first, in Power → Your server")?;
+    let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
+    std::fs::create_dir_all(dir).context("Couldn't make a folder for it")?;
+    let to = dir.join(file_name(from));
+    anyhow::ensure!(!to.exists(), "A file with this name is already on this device");
+    let part = dir.join(format!("{}.part", file_name(from)));
+    let mut copy = || -> Result<bool> {
+        // One byte more shows a file that isn't the one listed.
+        let mut src = server.game(name)?.take(size as u64 + 1);
+        let mut out = std::fs::File::create(&part).context("Couldn't save it. Is this device full?")?;
+        let (mut buf, mut done) = (vec![0u8; 1 << 18], 0);
+        loop {
+            let n = src.read(&mut buf).context("The download was interrupted")?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).context("Couldn't save it. Is this device full?")?;
+            done += n as i64;
+            if !step(done as f32 / size as f32) {
+                return Ok(false);
+            }
+        }
+        anyhow::ensure!(done >= size, "The download was interrupted");
+        anyhow::ensure!(done == size, "This game changed on your server. Choose Power → Look for new games");
+        out.sync_all()?;
+        std::fs::rename(&part, &to)?;
+        Ok(true)
+    };
+    let how = copy();
+    if !matches!(how, Ok(true)) {
+        let _ = std::fs::remove_file(&part);
+        return how;
+    }
+    landed(db, id, from, &to, size as u64)?;
+    Ok(true)
+}
+
+/// Turns a game that was only on offer into one on this device.
+fn landed(db: &mut Connection, id: u32, from: &str, to: &Path, size: u64) -> Result<()> {
     let path = to.to_str().context("This file's name can't be read")?;
-    let modified = std::fs::metadata(&to)?.modified().map_or(0, secs);
+    let modified = std::fs::metadata(to)?.modified().map_or(0, secs);
     let tx = db.transaction()?;
     // A scan may have met the new file first.
     tx.execute("DELETE FROM game WHERE path=? AND id<>?", params![path, id])?;
@@ -621,7 +746,7 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
     )?;
     tx.commit()?;
     tag(db, 1, Some(id))?;
-    Ok(true)
+    Ok(())
 }
 
 /// Deletes a downloaded game's file, only while its source still has it. Saves are kept.
@@ -631,6 +756,12 @@ pub fn remove(db: &Connection, id: u32) -> Result<()> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    if let Some(name) = server::id_in(&origin) {
+        let server = server::get(&folder(db)).context("Sign in to its server first, so you can get it back")?;
+        server.has(name)?;
+        std::fs::remove_file(&path).context("Couldn't delete its file")?;
+        return gone(db, id, &origin, 0);
+    }
     let there = std::fs::metadata(&origin).ok().filter(|m| m.len() as i64 == size);
     let there = there.context("Connect the drive it came from first, so you can get it back")?;
     let (here, away) = (parts(Path::new(&path)), Path::new(&origin).parent().unwrap_or(Path::new("")));
@@ -640,11 +771,13 @@ pub fn remove(db: &Connection, id: u32) -> Result<()> {
     }
     std::fs::remove_file(&path).context("Couldn't delete its file")?;
     here.iter().for_each(|f| drop(std::fs::remove_file(f)));
+    gone(db, id, &origin, there.modified().map_or(0, secs))
+}
+
+/// Puts a game back to being only on offer.
+fn gone(db: &Connection, id: u32, origin: &str, modified: i64) -> Result<()> {
     db.execute("DELETE FROM game WHERE path=? AND id<>?", params![origin, id])?;
-    db.execute(
-        "UPDATE game SET path=?,origin=NULL,local=0,modified=? WHERE id=?",
-        params![origin, there.modified().map_or(0, secs), id],
-    )?;
+    db.execute("UPDATE game SET path=?,origin=NULL,local=0,modified=? WHERE id=?", params![origin, modified, id])?;
     versions::settle_one(db, id)?;
     Ok(())
 }
@@ -666,8 +799,8 @@ fn hashes(path: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Tags up to `n` waiting games, or just `only`; returns how many it got through. Games still in a source are known by
-/// name alone: reading a million files over a network to hash them would take days.
+/// Tags up to `n` waiting games, or just `only`; returns how many it got through. Games on a server come with
+/// their hash; ones still in a source folder are known by name alone: reading a million files over a network to hash them would take days.
 pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
     let todo: Vec<(u32, String, String, bool, String)> = db
         .prepare_cached("SELECT id,path,system,local,sort FROM game WHERE state=0 AND (?2 IS NULL OR id=?2) LIMIT ?1")?
@@ -676,7 +809,9 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
     // Read outside the transaction, so a slow drive doesn't hold up the library.
     let read: Vec<_> = todo
         .iter()
-        .map(|(_, p, sys, local, _)| if *local && sys != pc::ID { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
+        .map(|(_, p, sys, local, _)| if let Some((_, sum)) = server::id_in(p).and_then(|id| id.split_once('-')) {
+            vec![sum.to_uppercase()]
+        } else if *local && sys != pc::ID { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
         .collect();
     let tx = db.transaction()?;
     for ((id, path, sys, _, _), sums) in todo.iter().zip(read) {

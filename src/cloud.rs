@@ -1,8 +1,9 @@
-//! Keeps in-game saves on the user's own server, so a game goes on from where it was left on any device. The server is
-//! in `server.txt`. A save only moves when it changed: here, it's sent; there, it's fetched; in both, the player picks.
+//! Keeps in-game saves on the user's own server, so a game goes on from where it was left on any device. A save
+//! only moves when it changed: here, it's sent; there, it's fetched; in both, the player picks.
 use crate::emu;
+pub use crate::server::Fail;
+use crate::server::{self, Server};
 use anyhow::{bail, Context, Result};
-use base64::{prelude::BASE64_STANDARD, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 use std::io::{ErrorKind, Read};
@@ -11,8 +12,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const FILE: &str = "server.txt";
-const BLANK: &str = "# Cloud saves: your server's address, and an API key from its settings.\naddress = \nkey = \n";
 const BIGGEST: u64 = 16 << 20;
 /// How many replaced saves are kept for each game.
 const SPARE: usize = 5;
@@ -23,30 +22,6 @@ static TURN: Mutex<()> = Mutex::new(());
 static AWAY: Mutex<Option<Instant>> = Mutex::new(None);
 /// There may be saves the server hasn't got.
 static LATE: AtomicBool = AtomicBool::new(true);
-
-pub struct Server {
-    address: String,
-    key: String,
-}
-
-#[derive(Debug)]
-pub enum Fail {
-    /// The server can't be reached.
-    Away,
-    /// It doesn't take the key.
-    Key,
-    /// It doesn't keep this game's saves.
-    Never,
-    /// The save there changed in the meantime.
-    Stale,
-    Other(String),
-}
-
-impl<E: Into<anyhow::Error>> From<E> for Fail {
-    fn from(e: E) -> Self {
-        Fail::Other(format!("{:#}", e.into()))
-    }
-}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pick {
@@ -72,26 +47,6 @@ struct Row {
     stamp: String,
 }
 
-pub fn server(data: &Path) -> Option<Server> {
-    let text = std::fs::read_to_string(data.join(FILE)).ok()?;
-    let get = |k: &str| {
-        let mut all = text.lines().filter_map(|l| l.split_once('='));
-        all.find(|l| l.0.trim() == k).map(|l| l.1.trim().to_string()).filter(|v| !v.is_empty())
-    };
-    let address = get("address")?.trim_end_matches('/').to_string();
-    let address = if address.contains("://") { address } else { format!("https://{address}") };
-    Some(Server { address, key: get("key")? })
-}
-
-/// The file to fill in, made if it isn't there.
-pub fn settings(data: &Path) -> Result<PathBuf> {
-    let path = data.join(FILE);
-    if !path.exists() {
-        std::fs::write(&path, BLANK)?;
-    }
-    Ok(path)
-}
-
 fn now() -> SystemTime {
     SystemTime::now()
 }
@@ -104,63 +59,54 @@ fn hex(b: &[u8]) -> String {
     Sha1::digest(b).iter().map(|b| format!("{b:02X}")).collect()
 }
 
-impl Server {
-    fn call(&self, method: &str, id: &str, more: &str, heads: &[(&str, &str)], body: Option<&[u8]>) -> Result<serde_json::Value, Fail> {
-        // The key goes nowhere but to this address.
-        let web = ureq::AgentBuilder::new().redirects(0).timeout_connect(Duration::from_secs(3)).build();
-        let long = if more == "&peek" { 5 } else { 25 };
-        let mut ask = web.request(method, &format!("{}/api/games/saves?id={id}&slot=0{more}", self.address));
-        ask = ask.timeout(Duration::from_secs(long)).set("x-api-key", &self.key);
-        for (k, v) in heads {
-            ask = ask.set(k, v);
-        }
-        let res = match body {
-            Some(b) => ask.set("content-type", "application/octet-stream").send_bytes(b),
-            None => ask.call(),
-        };
-        let away = || {
-            *AWAY.lock().unwrap() = Some(Instant::now());
-            LATE.store(true, Relaxed);
-            Fail::Away
-        };
-        let res = match res {
-            Ok(r) if r.status() < 300 => r,
-            Ok(r) => return Err(Fail::Other(format!("the server answered {}", r.status()))),
-            Err(ureq::Error::Status(401 | 403, _)) => return Err(Fail::Key),
-            Err(ureq::Error::Status(404, _)) => return Err(Fail::Never),
-            Err(ureq::Error::Status(409, _)) => return Err(Fail::Stale),
-            Err(ureq::Error::Status(n, _)) if n < 500 => return Err(Fail::Other(format!("the server answered {n}"))),
-            Err(_) => return Err(away()),
-        };
-        let mut out = Vec::new();
-        res.into_reader().take(BIGGEST * 8).read_to_end(&mut out).map_err(|_| away())?;
-        *AWAY.lock().unwrap() = None;
-        Ok(serde_json::from_slice(&out)?)
+/// Asks the server about a save, and remembers whether it's there at all.
+fn ask(server: &Server, method: &str, id: &str, head: Option<(&str, &str)>, body: Option<&[u8]>) -> Result<(ureq::Response, String), Fail> {
+    let heads: Vec<_> = head.into_iter().collect();
+    let wait = if method == "HEAD" { 5 } else { 25 };
+    let how = server.call(method, &format!("/saves/{id}"), &heads, body, wait);
+    if let Err(Fail::Away) = how {
+        return Err(away());
     }
+    *AWAY.lock().unwrap() = None;
+    let res = how?;
+    // Something in between may have marked it weak.
+    let rev = res.header("etag").map(|e| e.trim_start_matches("W/").to_string()).context("the save has no ETag")?;
+    Ok((res, rev))
+}
 
-    fn peek(&self, id: &str) -> Result<String, Fail> {
-        Ok(self.call("GET", id, "&peek", &[], None)?["revision"].as_str().unwrap_or("new").to_string())
-    }
+fn away() -> Fail {
+    *AWAY.lock().unwrap() = Some(Instant::now());
+    LATE.store(true, Relaxed);
+    Fail::Away
+}
 
-    /// The save there, its revision and when it was made. A browser may have kept only a snapshot of its own.
-    fn fetch(&self, id: &str) -> Result<(String, Option<Vec<u8>>, i64), Fail> {
-        let v = self.call("GET", id, "", &[], None)?;
-        let save = v["checkpoint"]["battery"].as_str().map(|s| BASE64_STANDARD.decode(s)).transpose()?;
-        let at = v["checkpoint"]["at"].as_f64().unwrap_or(0.0) / 1000.0;
-        let rev = v["revision"].as_str().context("no revision")?;
-        Ok((rev.into(), save.filter(|s| !blank(s)), at as i64))
+fn peek(server: &Server, id: &str) -> Result<String, Fail> {
+    match ask(server, "HEAD", id, None, None) {
+        Err(Fail::Never) => Ok("new".into()),
+        how => Ok(how?.1),
     }
+}
 
-    fn send(&self, id: &str, rev: &str, save: &[u8]) -> Result<String, Fail> {
-        let heads = [("x-save-revision", rev), ("x-state-size", "0"), ("x-preview-size", "0")];
-        let v = self.call("PUT", id, "", &heads, Some(save))?;
-        Ok(v["revision"].as_str().context("no revision")?.into())
+/// The save there, its revision and when it was made. The server may have something only it can use.
+fn fetch(server: &Server, id: &str) -> Result<(String, Option<Vec<u8>>, i64), Fail> {
+    let (res, rev) = ask(server, "GET", id, None, None)?;
+    let at = res.header("last-modified").and_then(|t| chrono::DateTime::parse_from_rfc2822(t).ok()).map_or(0, |t| t.timestamp());
+    let mut save = Vec::new();
+    res.into_reader().take(BIGGEST + 1).read_to_end(&mut save).map_err(|_| away())?;
+    if save.len() as u64 > BIGGEST {
+        return Err(Fail::Other("the server's save is too big".into()));
     }
+    Ok((rev, Some(save).filter(|s| !blank(s)), at))
+}
 
-    /// Whether it answers and takes the key.
-    pub fn check(&self) -> Result<(), Fail> {
-        self.peek(&format!("GB-{}", "0".repeat(40))).map(drop)
-    }
+fn send(server: &Server, id: &str, rev: &str, save: &[u8]) -> Result<String, Fail> {
+    let only = if rev == "new" { ("if-none-match", "*") } else { ("if-match", rev) };
+    Ok(ask(server, "PUT", id, Some(only), Some(save))?.1)
+}
+
+/// Whether it answers and takes the sign-in.
+pub fn check(server: &Server) -> Result<(), Fail> {
+    peek(server, &format!("GB-{}", "0".repeat(40))).map(drop)
 }
 
 /// Emulators make the file before there's anything in it.
@@ -187,11 +133,11 @@ fn stamp(path: &Path) -> String {
     format!("{} {}", t.map_or(0, |t| t.as_millis()), m.len())
 }
 
-fn kept(db: &Connection, name: &str) -> Option<String> {
+pub fn kept(db: &Connection, name: &str) -> Option<String> {
     db.query_row("SELECT value FROM kept WHERE name=?", [name], |r| r.get(0)).optional().ok().flatten()
 }
 
-fn keep(db: &Connection, name: &str, value: &str) -> Result<()> {
+pub fn keep(db: &Connection, name: &str, value: &str) -> Result<()> {
     db.execute("INSERT OR REPLACE INTO kept VALUES(?,?)", params![name, value])?;
     Ok(())
 }
@@ -209,6 +155,14 @@ fn note(db: &Connection, rom: &str, rev: &str, hash: &str, path: &Path) -> Resul
 
 /// What a game is called on every device, whatever its file is called: its system and the hash of what's in it.
 fn id(db: &Connection, system: &str, rom: &str) -> Result<String> {
+    // The server knows best what it calls its own games.
+    let from: Option<String> = db.query_row("SELECT origin FROM game WHERE path=?", [rom], |r| r.get(0)).optional()?.flatten();
+    if let Some(id) = from.as_deref().and_then(server::id_in) {
+        return Ok(id.into());
+    }
+    if let Some(id) = kept(db, &format!("twin:{rom}")) {
+        return Ok(id);
+    }
     let (name, stamp) = (format!("rom:{rom}"), stamp(Path::new(rom)));
     if let Some(id) = kept(db, &name).and_then(|v| Some(v.strip_prefix(&stamp)?.trim().to_string())) {
         return Ok(id);
@@ -306,7 +260,7 @@ fn put(data: &Path, id: &str, at: &Path, save: &[u8]) -> Result<()> {
 
 /// Brings a game's save here and the one on the server together.
 pub fn sync(data: &Path, db: &Connection, system: &str, rom: &str, at: &Path, pick: Pick) -> Result<Done, Fail> {
-    let Some(server) = server(data) else { return Ok(Done::Fine) };
+    let Some(server) = server::get(data) else { return Ok(Done::Fine) };
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let game = Game { data, db, rom, id: id(db, system, rom)?, server };
     match game.step(at, pick) {
@@ -361,9 +315,9 @@ impl Game<'_> {
             LATE.store(true, Relaxed);
             return Err(Fail::Away);
         }
-        let rev = self.server.peek(&self.id)?;
+        let rev = peek(&self.server, &self.id)?;
         let send = |save: &[u8]| -> Result<Done, Fail> {
-            let rev = self.server.send(&self.id, &rev, save)?;
+            let rev = self::send(&self.server, &self.id, &rev, save)?;
             note(self.db, self.rom, &rev, &mine, at)?;
             Ok(Done::Fine)
         };
@@ -375,7 +329,7 @@ impl Game<'_> {
             Some(save) if same => return send(save),
             _ => {}
         }
-        let (rev, there, when) = self.server.fetch(&self.id)?;
+        let (rev, there, when) = fetch(&self.server, &self.id)?;
         let Some(there) = there else {
             // Nothing an emulator can use. Playing here sends a save that anything can.
             note(self.db, self.rom, &rev, &mine, at)?;
@@ -400,7 +354,7 @@ impl Game<'_> {
 /// Sends what the server missed while it was away, or before Deck knew it. Costs next to nothing when that's nothing.
 pub fn catch_up(data: &Path, db: &Connection) -> Result<(), Fail> {
     let resting = AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(300));
-    if resting || !LATE.load(Relaxed) || server(data).is_none() {
+    if resting || !LATE.load(Relaxed) || server::get(data).is_none() {
         return Ok(());
     }
     LATE.store(false, Relaxed);
@@ -413,7 +367,7 @@ pub fn catch_up(data: &Path, db: &Connection) -> Result<(), Fail> {
     for ((system, rom), at) in due.iter().zip(emu::saves(data, db, &due)) {
         let Some(at) = at else { continue };
         match sync(data, db, system, rom, &at, Pick::Send) {
-            Err(e @ (Fail::Away | Fail::Key)) => {
+            Err(e @ (Fail::Away | Fail::Key | Fail::Barred)) => {
                 LATE.store(true, Relaxed);
                 return Err(e);
             }

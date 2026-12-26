@@ -14,6 +14,12 @@ pub fn quiet(program: &str) -> Command {
     c
 }
 
+/// What the player calls this device.
+pub fn name() -> String {
+    let asked = || Some(String::from_utf8_lossy(&quiet("hostname").output().ok()?.stdout).trim().trim_end_matches(".local").to_string());
+    std::env::var("COMPUTERNAME").ok().or_else(asked).filter(|n| !n.is_empty()).unwrap_or("this device".into())
+}
+
 pub fn clock() -> String {
     chrono::Local::now().format("%-I:%M %p").to_string()
 }

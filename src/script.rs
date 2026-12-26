@@ -47,6 +47,8 @@ impl Script {
         } else if let Some(p) = s.strip_prefix("shot:") {
             self.shot = Some(p.to_string());
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+        } else if let Some(t) = s.strip_prefix("type:") {
+            self.press = vec![Event::Text(t.into())];
         } else if let Some(key) = s.strip_prefix("key:").and_then(Key::from_name) {
             let modifiers = Default::default();
             self.press = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).into();

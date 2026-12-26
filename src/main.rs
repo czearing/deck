@@ -14,6 +14,7 @@ mod pc;
 mod running;
 #[cfg(feature = "script")]
 mod script;
+mod server;
 mod sound;
 mod speaker;
 mod steam;
