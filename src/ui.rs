@@ -1246,7 +1246,7 @@ impl App {
             let bar = Rect::from_min_size(cover.left_bottom() + vec2(10.0, -14.0), vec2(w - 20.0, 5.0));
             p.rect_filled(bar, 2.5, BG);
             p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, 5.0)), 2.5, ACCENT);
-        } else if !g.local {
+        } else if g.local {
             let c = cover.right_bottom() - vec2(18.0, 18.0);
             p.circle_filled(c, 11.0, BG);
             let pen = Stroke::new(1.8, TEXT);
