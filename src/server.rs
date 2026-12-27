@@ -270,12 +270,20 @@ impl Server {
 
     /// Some of the games it offers, or nothing if the list is still the one `tag` stands for.
     pub fn offers(&self, next: Option<&str>, tag: Option<&str>) -> Result<Option<Offers>, Fail> {
+        // A connection can stall where a new one goes right through.
+        match self.offers_once(next, tag) {
+            Err(Fail::Away | Fail::Other(_)) => self.offers_once(next, tag),
+            how => how,
+        }
+    }
+
+    fn offers_once(&self, next: Option<&str>, tag: Option<&str>) -> Result<Option<Offers>, Fail> {
         let path = match next {
             Some(n) => n.strip_prefix(&self.door.api).context("The next page isn't on this server")?,
             None => "/games",
         };
         let heads: Vec<(&str, &str)> = tag.map(|t| ("if-none-match", t)).into_iter().collect();
-        let res = self.call("GET", path, &heads, None, 60)?;
+        let res = self.call("GET", path, &heads, None, 30)?;
         if res.status() == 304 {
             return Ok(None);
         }
