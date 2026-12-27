@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 const FILE: &str = "server.json";
 const MOST: u64 = 64 << 20;
+/// How many pieces of a game to fetch at once. One connection rarely gets all of the speed there is.
+pub const PIECES: usize = 8;
 pub const AGAIN: &str = "Sign in to your server again in Power → Your server";
 
 /// The server stopped taking the token.
@@ -71,6 +73,20 @@ pub struct Offers {
     pub games: Vec<Offer>,
     pub next: Option<String>,
     pub tag: Option<String>,
+}
+
+pub struct Part {
+    /// Whether it's only what was asked for.
+    pub some: bool,
+    pub from: u64,
+    /// The whole file's.
+    pub size: Option<u64>,
+    pub body: Box<dyn Read + Send + Sync>,
+}
+
+/// Connections for a download, kept open between its pieces. One that goes quiet is soon given up for a new one.
+pub fn line() -> ureq::Agent {
+    web().timeout_read(Duration::from_secs(4)).max_idle_connections_per_host(PIECES).redirects(0).build()
 }
 
 fn web() -> ureq::AgentBuilder {
@@ -236,8 +252,12 @@ pub fn id_in(path: &str) -> Option<&str> {
 
 impl Server {
     pub fn call(&self, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
+        self.call_on(&web().redirects(0).build(), method, path, heads, body, wait)
+    }
+
+    fn call_on(&self, line: &ureq::Agent, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
         // The token goes nowhere but to this address.
-        let mut ask = web().redirects(0).build().request(method, &format!("{}{}{path}", self.door.address, self.door.api));
+        let mut ask = line.request(method, &format!("{}{}{path}", self.door.address, self.door.api));
         ask = ask.set("authorization", &format!("Bearer {}", self.token));
         // A download takes as long as it takes.
         if wait > 0 {
@@ -294,11 +314,14 @@ impl Server {
         Ok(Some(Offers { games, next: v["next"].as_str().map(Into::into), tag }))
     }
 
-    pub fn game(&self, id: &str) -> Result<Box<dyn Read>> {
-        match self.call("GET", &format!("/games/{id}"), &[], None, 0) {
-            Ok(r) => Ok(r.into_reader()),
-            Err(e) => bail!(lost(&e)),
-        }
+    /// A game's file from `from` up to `to`. A server that can't send part of one starts from the beginning.
+    pub fn part(&self, line: &ureq::Agent, id: &str, from: u64, to: u64) -> Result<Part, Fail> {
+        let range = format!("bytes={from}-{}", to - 1);
+        let res = self.call_on(line, "GET", &format!("/games/{id}"), &[("range", &range)], None, 0)?;
+        let some = res.status() == 206;
+        let size = if some { res.header("content-range").and_then(|r| r.rsplit('/').next()) } else { res.header("content-length") };
+        let size = size.and_then(|n| n.parse().ok());
+        Ok(Part { some, from: if some { from } else { 0 }, size, body: res.into_reader() })
     }
 
     pub fn has(&self, id: &str) -> Result<()> {

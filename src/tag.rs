@@ -7,7 +7,10 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
 
 pub struct System {
     pub id: &'static str,
@@ -631,7 +634,6 @@ fn offered(g: &Offer) -> Option<&'static str> {
 /// Copies a game from its source to this device. `step` hears how far along it is and stops it by returning false;
 /// a stopped or failed copy leaves nothing behind.
 pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
-    use std::io::{Read, Write};
     let (from, system): (String, String) =
         db.query_row("SELECT path,system FROM game WHERE id=? AND local=0", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if let Some(name) = server::id_in(&from) {
@@ -692,9 +694,101 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
     Ok(true)
 }
 
+/// Fetches a file in pieces, several at once if its server can. False if `step` stopped it.
+fn pull(server: &Server, name: &str, part: &Path, size: u64, step: &mut impl FnMut(f32) -> bool) -> Result<bool> {
+    const FULL: &str = "Couldn't save it. Is this device full?";
+    const CUT: &str = "The download was interrupted";
+    let final_no = |e: &Fail| matches!(e, Fail::Key | Fail::Barred | Fail::Never | Fail::Stale);
+    let line = server::line();
+    let piece = (size / server::PIECES as u64).clamp(512 << 10, 8 << 20);
+    std::fs::File::create(part).and_then(|f| f.set_len(size)).context(FULL)?;
+    let mut tries = 0;
+    let first = loop {
+        match server.part(&line, name, 0, piece.min(size)) {
+            Ok(p) => break p,
+            Err(e) if final_no(&e) || tries == 4 => anyhow::bail!(server::lost(&e)),
+            Err(_) if !step(0.0) => return Ok(false),
+            Err(_) => tries += 1,
+        }
+        std::thread::sleep(Duration::from_millis(400 * tries));
+    };
+    // Without pieces, it's all one.
+    let piece = if first.some { piece } else { size };
+    let (next, done, quit) = (AtomicU64::new(piece), AtomicU64::new(0), AtomicBool::new(false));
+    // Fills one piece, carrying on from where it was if the connection drops or goes quiet.
+    let fill = |mut at: u64, mut got: Option<server::Part>| -> Result<()> {
+        let to = (at + piece).min(size);
+        let mut out = std::fs::OpenOptions::new().write(true).open(part).context(FULL)?;
+        out.seek(SeekFrom::Start(at))?;
+        let (mut buf, mut tries) = (vec![0u8; 64 << 10], 0);
+        while at < to && !quit.load(Relaxed) {
+            let had = at;
+            match got.take().map_or_else(|| server.part(&line, name, at, to), Ok) {
+                Ok(mut p) => {
+                    let same = p.size.is_none_or(|n| n == size);
+                    anyhow::ensure!(same, "This game changed on your server. Choose Power → Look for new games");
+                    let mut skip = at - p.from;
+                    while at < to && !quit.load(Relaxed) {
+                        let most = if skip > 0 { skip } else { to - at }.min(buf.len() as u64) as usize;
+                        let Ok(n @ 1..) = p.body.read(&mut buf[..most]) else { break };
+                        if skip > 0 {
+                            skip -= n as u64;
+                            continue;
+                        }
+                        out.write_all(&buf[..n]).context(FULL)?;
+                        at += n as u64;
+                        done.fetch_add(n as u64, Relaxed);
+                    }
+                    // Read to its end, so the next piece can use the connection.
+                    if at == to && p.some {
+                        let _ = p.body.read(&mut buf);
+                    }
+                }
+                Err(e) if final_no(&e) => anyhow::bail!(server::lost(&e)),
+                Err(_) => {}
+            }
+            tries = if at > had { 0 } else { tries + 1 };
+            anyhow::ensure!(tries < 6, CUT);
+            std::thread::sleep(Duration::from_millis(300 * tries));
+        }
+        Ok(())
+    };
+    let work = |first: Option<server::Part>| -> Result<()> {
+        let run = || -> Result<()> {
+            if first.is_some() {
+                fill(0, first)?;
+            }
+            loop {
+                let at = next.fetch_add(piece, Relaxed);
+                if at >= size || quit.load(Relaxed) {
+                    return Ok(());
+                }
+                fill(at, None)?;
+            }
+        };
+        run().inspect_err(|_| quit.store(true, Relaxed))
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let work = &work;
+        let mut all = vec![s.spawn(move || work(Some(first)))];
+        all.extend((1..size.div_ceil(piece).min(server::PIECES as u64)).map(|_| s.spawn(move || work(None))));
+        while all.iter().any(|t| !t.is_finished()) {
+            if !step(done.load(Relaxed) as f32 / size as f32) {
+                quit.store(true, Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        all.into_iter().try_for_each(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!(CUT))))
+    })?;
+    if done.load(Relaxed) < size {
+        return Ok(false);
+    }
+    std::fs::OpenOptions::new().write(true).open(part)?.sync_all()?;
+    Ok(true)
+}
+
 /// Downloads a game from the player's server.
 fn fetch(db: &mut Connection, id: u32, from: &str, name: &str, dir: &Path, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
-    use std::io::{Read, Write};
     let server = server::get(&folder(db)).filter(|s| from.starts_with(&format!("{}/", s.door.address)));
     let server = server.context("Sign in to its server first, in Power → Your server")?;
     let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
@@ -702,29 +796,12 @@ fn fetch(db: &mut Connection, id: u32, from: &str, name: &str, dir: &Path, mut s
     let to = dir.join(file_name(from));
     anyhow::ensure!(!to.exists(), "A file with this name is already on this device");
     let part = dir.join(format!("{}.part", file_name(from)));
-    let mut copy = || -> Result<bool> {
-        // One byte more shows a file that isn't the one listed.
-        let mut src = server.game(name)?.take(size as u64 + 1);
-        let mut out = std::fs::File::create(&part).context("Couldn't save it. Is this device full?")?;
-        let (mut buf, mut done) = (vec![0u8; 1 << 18], 0);
-        loop {
-            let n = src.read(&mut buf).context("The download was interrupted")?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).context("Couldn't save it. Is this device full?")?;
-            done += n as i64;
-            if !step(done as f32 / size as f32) {
-                return Ok(false);
-            }
+    let how = pull(&server, name, &part, size as u64, &mut step).and_then(|all| {
+        if all {
+            std::fs::rename(&part, &to)?;
         }
-        anyhow::ensure!(done >= size, "The download was interrupted");
-        anyhow::ensure!(done == size, "This game changed on your server. Choose Power → Look for new games");
-        out.sync_all()?;
-        std::fs::rename(&part, &to)?;
-        Ok(true)
-    };
-    let how = copy();
+        Ok(all)
+    });
     if !matches!(how, Ok(true)) {
         let _ = std::fs::remove_file(&part);
         return how;

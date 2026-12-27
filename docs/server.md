@@ -95,4 +95,7 @@ nothing. Leave out games that need more than one file.
 `GET {api}/games/{id}` answers with the file, exactly `size` bytes long. `HEAD` does the same without the file: Deck asks
 that before it deletes its own copy.
 
+Answer `Range: bytes=0-1048575` with 206 and that part of the file. Deck then fetches a game in several pieces at once, and
+carries on where it was after a bad connection. Without it, games still download, only slower.
+
 A server without games answers 404 to the list.
