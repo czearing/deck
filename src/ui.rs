@@ -1,5 +1,6 @@
 mod folders;
 mod home;
+mod frost;
 mod keyboard;
 mod page;
 pub mod play;
@@ -1143,13 +1144,13 @@ impl App {
 
     fn grid(&mut self, ui: &mut Ui, full: Rect) {
         let typing = matches!(self.view, View::Search(_));
-        // The keyboard sits under the results, not over them.
-        let low = if typing { keyboard::area(full).top() - 8.0 } else { full.bottom() - FOOT };
-        let area = Rect::from_min_max(full.min + vec2(0.0, HEAD), pos2(full.right(), low));
+        let area = Rect::from_min_max(full.min + vec2(0.0, HEAD), pos2(full.right(), full.bottom() - FOOT));
+        // The keyboard floats over the results. The selected one stays clear of it.
+        let clear = if typing { area.with_max_y(keyboard::area(full).top() - 8.0) } else { area };
         let p = ui.painter().with_clip_rect(area);
         if self.ids.is_empty() {
             if self.listed {
-                self.empty(&p, area);
+                self.empty(&p, clear);
             }
             return;
         }
@@ -1158,7 +1159,7 @@ impl App {
         let w = (width - GAP * (self.cols - 1) as f32) / self.cols as f32;
         let h = w + 64.0;
         let rows = self.ids.len().div_ceil(self.cols);
-        let max = (rows as f32 * h - area.height() + 12.0).max(0.0);
+        let max = (rows as f32 * h - clear.height() + 12.0).max(0.0);
 
         let drag = ui.interact(area, Id::new("grid"), Sense::click_and_drag());
         let wheel = if drag.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
@@ -1173,7 +1174,7 @@ impl App {
         let mut to = self.top;
         if self.follow {
             let y = (self.at / self.cols) as f32 * h;
-            let low = (y + h - area.height() + 12.0).min(y);
+            let low = (y + h - clear.height() + 12.0).min(y);
             to = self.top.clamp(low, y).clamp(0.0, max);
             // Glide to a near row; a far jump lands at once.
             if (to - self.top).abs() > area.height() * 3.0 {
@@ -1191,7 +1192,7 @@ impl App {
         let ahead = range.end..(range.end + self.cols * 2).min(self.ids.len());
         let near = self.ids[range.start..ahead.end].to_vec();
         self.need(&near);
-        self.screen = self.cols * ((area.height() / h) as usize).max(1);
+        self.screen = self.cols * ((clear.height() / h) as usize).max(1);
         // What's visible is asked for last, so it loads soonest.
         for i in ahead {
             if let Some(a) = self.rows.get(&self.ids[i]).and_then(|g| g.card.as_deref()) {
@@ -1220,7 +1221,7 @@ impl App {
                 self.act_grid(Act::Ok);
             }
         }
-        if max > 0.0 {
+        if max > 0.0 && !typing {
             let track = area.height() - 16.0;
             let size = (track * area.height() / (rows as f32 * h)).max(36.0);
             let y = area.top() + 8.0 + (track - size) * (self.top / max);

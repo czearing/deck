@@ -388,12 +388,30 @@ impl Board {
         self.ease(ui, panel.width());
         let mut p = ui.painter().clone();
         p.set_opacity(self.up);
-        self.draw(&p, panel.translate(vec2(0.0, (1.0 - self.up) * 20.0)), pad);
+        let panel = panel.translate(vec2(0.0, (1.0 - self.up) * 20.0));
+        let p = &p;
+        frost::frost(p, panel, 14.0, self.up);
+        self.draw(p, panel, pad);
         felt
     }
 
+    /// Darkens what's behind it, more towards the bottom.
+    fn fade(&self, ui: &Ui, full: Rect) {
+        let top = area(full).top();
+        let mut fade = Mesh::default();
+        for (y, dark) in [(top - 90.0, 0.0), (top + 60.0, 130.0), (full.bottom() - FOOT, 190.0)] {
+            for x in [full.left(), full.right()] {
+                fade.colored_vertex(pos2(x, y), Color32::from_black_alpha((dark * self.up) as u8));
+            }
+        }
+        for i in 0..4 {
+            fade.add_triangle(i, i + 1, i + 2);
+        }
+        ui.painter().add(fade);
+    }
+
     fn draw(&self, p: &Painter, panel: Rect, pad: bool) {
-        p.rect(panel, 14.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
+        p.rect(panel, 14.0, SURFACE.gamma_multiply(0.6), Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
         let place = |r: Rect| r.translate(panel.min.to_vec2());
         // The top of a key, over the edge it's pushed down to.
         let face = |r: Rect, down: f32| {
@@ -403,8 +421,8 @@ impl Board {
         let on = self.at.filter(|_| !self.direct);
         for i in 0..self.len() {
             let (r, down) = (place(self.rect(i, panel.width())), self.down[i]);
-            p.rect_filled(r, 8.0, BG);
-            p.rect_filled(face(r, down), 8.0, SURFACE_3.lerp_to_gamma(ACCENT, down));
+            p.rect_filled(r, 8.0, BG.gamma_multiply(0.6));
+            p.rect_filled(face(r, down), 8.0, SURFACE_3.gamma_multiply(0.75).lerp_to_gamma(ACCENT, down));
         }
         if let Some(r) = on {
             let i = self.key(self.row, self.col);
@@ -585,7 +603,12 @@ impl App {
 
     pub(super) fn draw_board(&mut self, ui: &mut Ui, full: Rect) {
         let pad = self.input.pad;
+        let search = matches!(self.view, View::Search(_));
         let Some(b) = self.view.board_mut() else { return };
+        // Screens of their own to type on are dark already.
+        if search {
+            b.fade(ui, full);
+        }
         for f in b.show(ui, full, pad) {
             match f {
                 Felt::Down(t) => self.click(t),
