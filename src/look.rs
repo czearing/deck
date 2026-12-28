@@ -393,7 +393,7 @@ fn players(db: &Connection, id: u32, title: &str, system: &str, year: Option<i64
         "NES" | "FDS" => &["nes", "famicom", "fds"],
         "SNES" => &["snes", "sfam"],
         "MSX" => &["msx", "msx2"],
-        "ARC" => &["arcade", "neogeomvs", "neogeoaes"],
+        "ARC" | "NEOGEO" => &["arcade", "neogeomvs", "neogeoaes"],
         _ => &[crate::tag::system(system).map_or("", |s| s.slug)],
     };
     let mut tried: HashSet<String> = HashSet::new();

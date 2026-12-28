@@ -46,7 +46,7 @@ fn systems(db: &Connection) -> Result<HashSet<String>> {
     {
         last.clone_from(&s);
         if s != "STEAM" {
-            have.insert(s);
+            have.insert(filed(&s).into());
         }
     }
     Ok(have)
@@ -260,7 +260,7 @@ fn read(db: &mut Connection, file: &Path, have: &HashSet<String>, ready: &dyn Fn
 }
 
 fn build(db: &mut Connection, file: &Path, have: &HashSet<String>, ready: &dyn Fn()) -> Result<usize> {
-    let systems: HashMap<&str, &str> = tag::SYSTEMS.iter().flat_map(|s| s.listed.iter().map(|l| (*l, s.id))).collect();
+    let systems: HashMap<&str, &str> = tag::SYSTEMS.iter().flat_map(|s| s.listed.iter().map(|l| (*l, filed(s.id)))).collect();
     let mut zip = zip::ZipArchive::new(std::fs::File::open(file)?)?;
     let tx = db.transaction()?;
     let mut of: HashMap<i64, &str> = HashMap::new();
@@ -418,6 +418,11 @@ fn build(db: &mut Connection, file: &Path, have: &HashSet<String>, ready: &dyn F
     Ok(of.len() + own.len())
 }
 
+/// The system a game is under in the guide, where every arcade board is one.
+fn filed(system: &str) -> &str {
+    if tag::arcade(system) { "ARC" } else { system }
+}
+
 /// Systems whose games one list or the other may have put with this one's.
 fn near(system: &str) -> &'static [&'static str] {
     match system {
@@ -557,6 +562,7 @@ pub fn fit(db: &Connection, id: u32) -> Result<()> {
     let (path, title, system, year, had): Row = db
         .prepare_cached("SELECT path,title,system,year,guide FROM game WHERE id=?")?
         .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+    let system = filed(&system);
     let stem = Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mut found = None;
     if system == pc::ID {
@@ -572,26 +578,26 @@ pub fn fit(db: &Connection, id: u32) -> Result<()> {
         }
     } else if let Some((short, v)) = stem.split_once("_v").filter(|p| p.1.starts_with(|c: char| c.is_ascii_digit())) {
         // Amiga games packed for a hard drive: "WingsOfFury_v1.0".
-        found = find(db, &system, short, year, true)?;
+        found = find(db, system, short, year, true)?;
         if let Some(n) = found {
             name(db, id, n, Some(format!("v{}", v.replace('_', " · "))))?;
         }
     }
     if found.is_none() && system != pc::ID {
         let named = tag::split_name(stem).0;
-        found = find(db, &system, &title, year, true)?;
+        found = find(db, system, &title, year, true)?;
         if found.is_none() && named != title {
-            found = find(db, &system, &named, year, true)?;
+            found = find(db, system, &named, year, true)?;
         }
         // One list may leave the subtitle out, which only the year can vouch for.
         let (head, tail) = halves(&title);
         for part in [head, tail] {
             if found.is_none() && !tail.is_empty() {
-                found = find(db, &system, part, year, false)?;
+                found = find(db, system, part, year, false)?;
             }
         }
         if found.is_none() {
-            found = like(db, &system, &title, year)?;
+            found = like(db, system, &title, year)?;
         }
     }
     let Some(n) = found else {

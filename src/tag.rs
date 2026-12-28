@@ -83,7 +83,8 @@ pub const SYSTEMS: &[System] = &[
     sys("SAT", "Saturn", &["chd", "cue", "m3u", "iso"], &[], "Sega - Saturn", &["Sega Saturn"], "saturn"),
     sys("XBOX", "Xbox", &["iso", "xiso"], &["originalxbox"], "Microsoft - Xbox", &["Microsoft Xbox"], "xbox"),
     sys("X360", "Xbox 360", &["iso", "zar"], &[], "Microsoft - Xbox 360", &["Microsoft Xbox 360"], "xbox360"),
-    sys("ARC", "Arcade", &["zip", "7z"], &["mame", "fbneo", "fba", "neogeo", "cps1", "cps2", "cps3"], "FBNeo - Arcade Games", &["Arcade", "SNK Neo Geo MVS", "SNK Neo Geo AES"], "arcade"),
+    sys("ARC", "Arcade", &["zip", "7z"], &["mame", "fbneo", "fba", "cps1", "cps2", "cps3"], "FBNeo - Arcade Games", &["Arcade"], "arcade"),
+    sys("NEOGEO", "Neo Geo", &["zip", "7z"], &[], "FBNeo - Arcade Games", &["SNK Neo Geo MVS", "SNK Neo Geo AES"], "neogeoaes"),
     sys("NGCD", "Neo Geo CD", &["chd", "cue", "m3u"], &[], "SNK - Neo Geo CD", &["SNK Neo Geo CD"], "neo-geo-cd"),
     sys("NGP", "Neo Geo Pocket", &["ngp", "zip", "7z"], &[], "SNK - Neo Geo Pocket", &["SNK Neo Geo Pocket"], "neo-geo-pocket"),
     sys("NGPC", "Neo Geo Pocket Color", &["ngc", "ngpc", "zip", "7z"], &[], "SNK - Neo Geo Pocket Color", &["SNK Neo Geo Pocket Color"], "neo-geo-pocket-color"),
@@ -150,7 +151,7 @@ fn system_of(path: &Path, by_ext: &HashMap<&str, Vec<&'static System>>) -> Optio
             let name = dir.file_name()?.to_str()?;
             all.iter().copied().find(|s| s.owns(name))
         })
-        .filter(|s| s.id != "ARC" || !path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| BOARDS.contains(&n)))
+        .filter(|s| !arcade(s.id) || !path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| BOARDS.contains(&n)))
 }
 
 fn endings() -> &'static HashMap<&'static str, Vec<&'static System>> {
@@ -252,7 +253,7 @@ const YEARS: &[(u16, &[&str])] = &[
     (1993, &["JAG", "3DO"]),
     (1992, &["SV"]),
     (1991, &["SCD", "CDI"]),
-    (1990, &["SNES", "GG"]),
+    (1990, &["SNES", "GG", "NEOGEO"]),
     (1989, &["SGX", "LYNX", "GB"]),
     (1988, &["PCECD", "GEN"]),
     (1987, &["PCE", "X68"]),
@@ -279,6 +280,11 @@ pub fn platform(id: &str) -> &str {
 
 pub fn platform_id(system: &str) -> &str {
     if system == "STEAM" { crate::pc::ID } else { system }
+}
+
+/// Whether a system's games are arcade sets, named by code and sharing files.
+pub fn arcade(system: &str) -> bool {
+    matches!(system, "ARC" | "NEOGEO")
 }
 
 pub fn system(id: &str) -> Option<&'static System> {
@@ -722,8 +728,7 @@ fn offered(g: &Offer) -> Option<&'static str> {
         return None;
     }
     let (sys, sum) = g.id.split_once('-')?;
-    // A server can tell the boards apart.
-    let sys = if matches!(sys, "ARCADE" | "NEOGEO") { "ARC" } else { sys };
+    let sys = if sys == "ARCADE" { "ARC" } else { sys };
     let plain = sum.len() <= 64 && !sum.is_empty() && sum.bytes().all(|b| b.is_ascii_alphanumeric());
     system(sys).map(|s| s.id).filter(|id| plain && *id == sys && !["STEAM", pc::ID].contains(id))
 }
@@ -978,7 +983,7 @@ fn fetch(db: &mut Connection, id: u32, from: &str, name: &str, dir: &Path, mut s
     std::fs::create_dir_all(dir).context("Couldn't make a folder for it")?;
     let to = dir.join(file_name(from));
     // Arcade games share files such as a board's BIOS, so ones already here are used, and stay when a game goes.
-    let arcade = dir.ends_with("ARC");
+    let arcade = dir.file_name().and_then(|n| n.to_str()).is_some_and(arcade);
     let shared = arcade && to.metadata().is_ok_and(|m| m.len() == size as u64);
     anyhow::ensure!(shared || !to.exists(), "A file with this name is already on this device");
     let needs = if arcade { server.needs(name)? } else { vec![] };

@@ -8,6 +8,7 @@ A78: https://commons.wikimedia.org/wiki/File:Atari-7800-Console-FL.jpg
 A800: https://commons.wikimedia.org/wiki/File:Atari-800-Computer-FL.jpg
 JAG: https://commons.wikimedia.org/wiki/File:Atari-Jaguar-Bare-HL.jpg
 LYNX: https://commons.wikimedia.org/wiki/File:Atari-Lynx-I-Handheld.png
+NEOGEO: https://commons.wikimedia.org/wiki/File:Neo-Geo-AES-FL.png
 GB: https://commons.wikimedia.org/wiki/File:Game-Boy-FL.png
 GBA: https://commons.wikimedia.org/wiki/File:Nintendo-Game-Boy-Advance-Milky-Blue-FL.png
 GBC: https://commons.wikimedia.org/wiki/File:Nintendo-Game-Boy-Color-FL.png

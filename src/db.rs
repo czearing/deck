@@ -11,6 +11,9 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_default().join("Deck"))
 }
 
+/// The last step of `upgrade`, which goes up with each one added.
+const VERSION: i64 = 14;
+
 pub fn open(dir: &Path) -> Result<Connection> {
     std::fs::create_dir_all(dir)?;
     let db = Connection::open(dir.join("deck.db"))?;
@@ -19,7 +22,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=1073741824;",
     )?;
     // Each part of Deck that reads the library opens it for itself, so an up-to-date one is ready at once.
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 12 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < VERSION {
         upgrade(&db, dir)?;
     }
     borrow_known(&db, dir)?;
@@ -227,6 +230,18 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 13 {
         // And again, for the arcade games in it.
         db.execute_batch("DELETE FROM kept WHERE name='offers'; PRAGMA user_version=13")?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 14 {
+        // Neo Geo games were among the arcade ones. The next scan sorts out the ones in folders of their own.
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "UPDATE game SET system='NEOGEO' WHERE system='ARC' AND local=0 AND path LIKE 'http%/NEOGEO-%';
+            UPDATE game SET modified=0 WHERE system='ARC' AND path LIKE '%neo%geo%' AND path NOT LIKE 'http%';
+            INSERT OR IGNORE INTO kept SELECT 'emu:NEOGEO',value FROM kept WHERE name='emu:ARC';
+            PRAGMA user_version=14;",
+        )?;
+        crate::versions::settle_all(&tx)?;
+        tx.commit()?;
     }
     Ok(())
 }

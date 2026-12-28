@@ -107,7 +107,7 @@ yourself stay on this device.
 - **Atari** — 2600, 5200, 7800, 8-bit, ST, Jaguar, Lynx
 - **NEC** — TurboGrafx-16 and CD, SuperGrafx, PC-FX, PC-88, PC-98
 - **Computers** — PC, Commodore 64, Amiga, ZX Spectrum, Amstrad CPC, MSX, X68000, DOS
-- **Others** — Arcade, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Vectrex, Supervision
+- **Others** — Arcade, Neo Geo, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Vectrex, Supervision
 
 Deck knows how to start [these emulators](assets/emulators.txt). Any other one works too: put it in an `Emulators` folder
 in your home folder and pick it with **Play with…**, or add it to `emulators.txt` to have it start full screen.
