@@ -45,7 +45,8 @@ even if you started it in Steam. Resume or quit from Deck, or set **More → Beh
 **Hide what you don't play** — **More → Hide from Deck** takes a game out of every list. Hidden games are in
 **Sort and filter → Where → Hidden**, where the same menu brings them back.
 
-**One game, every version** — languages, revisions, translations and hacks with the same title show up as one game.
+**One game, every version** — languages, revisions, translations and hacks show up as one game,
+even under another title.
 **Versions** on its page picks which one to play, and Deck remembers.
 
 **Sounds** — soft ticks as you move around. **Power → Turn sounds off** silences them.

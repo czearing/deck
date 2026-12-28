@@ -591,6 +591,8 @@ pub struct Catalog {
     out: Option<Bits>,
     /// Games with reviews, those with the most first. Read by the first search.
     fame: Vec<u32>,
+    /// Versions with the one shown for them, so a game is found by any of its titles. Read by the first search.
+    stand: Option<Vec<(u32, u32)>>,
 }
 
 /// Far more people review games on Steam than elsewhere, so each site's count is brought to a like scale. Steam's own
@@ -662,7 +664,13 @@ impl Catalog {
         let text = sort_key(&q.text);
         let words: Vec<_> = words(&q.text).map(|w| format!("\"{w}\"*")).collect();
         if !words.is_empty() {
-            sets.push(set(db, "SELECT rowid FROM fts WHERE fts MATCH ?", params![words.join(" ")])?);
+            if self.stand.is_none() {
+                let sql = "SELECT v.id,g.id FROM game v JOIN game g ON g.system=v.system AND g.guide=v.guide AND g.hidden<>2
+                    WHERE v.hidden=2 AND v.system NOT IN ('STEAM','PC')";
+                let all = db.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                self.stand = Some(all);
+            }
+            sets.push(found(set(db, "SELECT rowid FROM fts WHERE fts MATCH ?", params![words.join(" ")])?, &self.stand));
         }
         let base = match q.shelf {
             Shelf::Home | Shelf::All => None,
@@ -690,7 +698,8 @@ impl Catalog {
             set(db, "SELECT id FROM game WHERE sort=?", params![text])?,
             set(db, "SELECT id FROM game WHERE sort>=? AND sort<?", params![text, end])?,
             set(db, "SELECT rowid FROM fts WHERE fts MATCH ?", params![format!("title : ({})", words.join(" "))])?,
-        ];
+        ]
+        .map(|s| found(s, &self.stand));
         if self.fame.is_empty() {
             self.fame = ids(db, FAME, params![])?;
         }
@@ -704,6 +713,16 @@ impl Catalog {
         }
         Ok(tiers.concat())
     }
+}
+
+/// Adds the games shown for the versions in a set.
+fn found(mut set: Bits, stand: &Option<Vec<(u32, u32)>>) -> Bits {
+    for (version, game) in stand.iter().flatten() {
+        if set.has(*version) {
+            set.add(*game);
+        }
+    }
+    set
 }
 
 const ROW: usize = 24;
@@ -800,7 +819,9 @@ pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
         let text = format!("{} {}", r.get::<_, String>(8)?, crate::guide::about(r.get(9)?));
         Ok(Near { id: r.get(0)?, sort: r.get(1)?, fits, series, genre, text })
     })?;
-    let near: Vec<Near> = near.collect::<Result<_, _>>()?;
+    let mut near: Vec<Near> = near.collect::<Result<_, _>>()?;
+    let versions = crate::versions::family(db, id)?;
+    near.retain(|n| !versions.contains(&n.id));
     let own = format!("{sort} {summary} {}", crate::guide::about(more));
     let said = by_words(&own, near.iter().map(|n| format!("{} {}", n.sort, n.text)));
     let mut all: HashMap<u32, (f64, String)> = HashMap::new();
