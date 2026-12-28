@@ -128,6 +128,9 @@ the game off the list until it's played again, and keeps its save. A server with
 The first page has an `ETag` for the whole list; answer 304 when `If-None-Match` still matches, so an unchanged list costs
 nothing. A game that needs more than one file is offered as a folder, below, or left out.
 
+A game that also plays in a browser can have `"cloud": "/play/GBA-…"`, the path of the page it plays on. Deck marks it with a
+cloud and offers to open it. The path is on the server's own address, up to 200 letters, digits and `-_/?=&`.
+
 `GET {api}/games/{id}` answers with the file, exactly `size` bytes long. `HEAD` does the same without the file: Deck asks
 that before it deletes its own copy.
 

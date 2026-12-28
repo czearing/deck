@@ -66,7 +66,7 @@ If one is matched wrongly, rename its folder to the game's title. With a server,
 **Power → Your server**, type its address, then scan the code with your phone and sign in there. Deck fetches the newest
 save before a game starts, and sends yours while you play and when you close it. Without the server you play as usual, and saves go up once it's back.
 What you last played is the same everywhere too. If a game was saved in two places, also before you connected, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
-The server's games show up in your library, and take no space until you download them. Any server that answers
+The server's games show up in your library, and take no space until you download them. Ones with a cloud also play in the browser, with the same save. Any server that answers
 [a few simple requests](docs/server.md) works.
 
 **Put a game on your server** — for games that are a whole folder, such as a recompilation or a DRM-free PC game. Only the

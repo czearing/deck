@@ -19,7 +19,7 @@ pub fn open(dir: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8000; PRAGMA mmap_size=1073741824;",
     )?;
     // Each part of Deck that reads the library opens it for itself, so an up-to-date one is ready at once.
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 11 {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 12 {
         upgrade(&db, dir)?;
     }
     borrow_known(&db, dir)?;
@@ -213,6 +213,17 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
         }
         db.execute_batch("PRAGMA user_version=11")?;
     }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 12 {
+        // The server's list is read again, for which of its games play in a browser.
+        db.execute_batch(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE game ADD cloud TEXT;
+            CREATE INDEX g_cloud ON game(id) WHERE cloud IS NOT NULL;
+            DELETE FROM kept WHERE name='offers';
+            PRAGMA user_version=12;
+            COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -358,6 +369,8 @@ pub struct Game {
     pub score: Option<i64>,
     /// On this device, rather than waiting to be downloaded.
     pub local: bool,
+    /// Where on the server it plays in a browser.
+    pub cloud: Option<String>,
 }
 
 impl Game {
@@ -480,13 +493,14 @@ fn game(r: &Row) -> rusqlite::Result<Game> {
         played: r.get(13)?,
         score: r.get(14)?,
         local: r.get(15)?,
+        cloud: r.get(16)?,
     })
 }
 
 pub fn games(db: &Connection, ids: &[u32]) -> Result<Vec<Game>> {
     let mut q = db.prepare_cached(
         "SELECT id,path,title,system,edition,year,genre,developer,publisher,series,players,art,fav,played,score,
-        local FROM game WHERE id=?",
+        local,cloud FROM game WHERE id=?",
     )?;
     Ok(ids.iter().filter_map(|id| q.query_row([id], game).optional().transpose()).collect::<Result<_, _>>()?)
 }

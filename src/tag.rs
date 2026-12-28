@@ -615,7 +615,7 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
     let data = folder(db);
     let (mut met, mut changed) = (Met::default(), 0);
     loop {
-        let (mut some, mut twins) = (Vec::new(), Vec::new());
+        let (mut some, mut twins, mut clouds) = (Vec::new(), Vec::new(), Vec::new());
         let same = wholes_here(db, &page.games)?;
         for g in page.games {
             let Some(system) = offered(&g) else { continue };
@@ -630,9 +630,13 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
                 continue;
             }
             match have.get(&mark(&g.file, g.size)) {
-                Some(id) => twins.push((*id, g.id)),
+                Some(id) => {
+                    clouds.push((Ok(*id), g.cloud));
+                    twins.push((*id, g.id));
+                }
                 None => {
                     let path = format!("{}/{}/{}", server.door.address, g.id, g.file);
+                    clouds.push((Err(path.clone()), g.cloud));
                     some.push(File { path, name: None, system, size: g.size, modified: 0 });
                 }
             }
@@ -646,6 +650,12 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
         let tx = db.transaction()?;
         for (id, name) in twins {
             tx.prepare_cached("INSERT OR REPLACE INTO kept SELECT 'twin:'||path,? FROM game WHERE id=?")?.execute(params![name, id])?;
+        }
+        for (game, cloud) in clouds {
+            changed += match game {
+                Ok(id) => tx.prepare_cached("UPDATE game SET cloud=? WHERE id=? AND cloud IS NOT ?1")?.execute(params![cloud, id])?,
+                Err(path) => tx.prepare_cached("UPDATE game SET cloud=? WHERE path=? AND cloud IS NOT ?1")?.execute(params![cloud, path])?,
+            };
         }
         tx.commit()?;
         let Some(next) = page.next else { break };

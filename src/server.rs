@@ -70,6 +70,8 @@ pub struct Offer {
     pub size: i64,
     /// The folder it's in and its own, when it's a whole folder. `file` is then the one in there to start.
     pub whole: Option<(String, String)>,
+    /// Where on the server it plays in a browser.
+    pub cloud: Option<String>,
 }
 
 pub struct Offers {
@@ -248,9 +250,16 @@ pub fn leave(data: &Path, db: &Connection) -> Result<()> {
 pub fn forget(db: &Connection, address: &str) -> Result<()> {
     tag::remove_folder(db, Path::new(address))?;
     db.execute("UPDATE game SET origin=NULL WHERE origin>? AND origin<?", params![format!("{address}/"), format!("{address}0")])?;
+    db.execute("UPDATE game SET cloud=NULL WHERE cloud IS NOT NULL", [])?;
     // What was the same here and there means nothing to another server.
     db.execute("DELETE FROM kept WHERE name IN ('offers','states','played') OR name GLOB 'save:*' OR name GLOB 'twin:*' OR name GLOB 'off:*'", [])?;
     Ok(())
+}
+
+/// Whether this is a plain path to a page on the server, as anything else could lead the browser elsewhere.
+fn page(path: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_/?=&".contains(&b);
+    path.len() <= 200 && path.starts_with('/') && !path.starts_with("//") && path.bytes().all(plain)
 }
 
 /// The id in a game's place in the library, `https://host/<id>/…`, if it's on a server.
@@ -320,7 +329,7 @@ impl Server {
         let v: Value = serde_json::from_slice(&read(res)?)?;
         let one = |g: &Value| {
             let s = |k: &str| g[k].as_str().map(str::to_string);
-            Some(Offer { id: s("id")?, file: s("file")?, size: g["size"].as_i64()?, whole: s("in").zip(s("folder")) })
+            Some(Offer { id: s("id")?, file: s("file")?, size: g["size"].as_i64()?, whole: s("in").zip(s("folder")), cloud: s("cloud").filter(|p| page(p)) })
         };
         let games = v["games"].as_array().context("The server's list has no games in it")?.iter().filter_map(one).collect();
         Ok(Some(Offers { games, next: v["next"].as_str().map(Into::into), tag }))

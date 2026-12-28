@@ -54,6 +54,8 @@ pub struct Page {
 #[derive(Clone, PartialEq)]
 enum Spot {
     Main,
+    /// Opens it in the browser, played on the server's page.
+    Cloud,
     Fav,
     /// Languages, revisions, hacks and so on.
     Versions,
@@ -104,7 +106,11 @@ impl Page {
     }
 
     fn spots(&self) -> Vec<Vec<Spot>> {
-        let mut top = vec![Spot::Main, Spot::Fav];
+        let mut top = vec![Spot::Main];
+        if self.g.cloud.is_some() {
+            top.push(Spot::Cloud);
+        }
+        top.push(Spot::Fav);
         if !self.versions.is_empty() {
             top.push(Spot::Versions);
         }
@@ -278,6 +284,14 @@ impl App {
             self.stop.lock().unwrap().remove(&g.id);
             self.getting.insert(g.id, 0.0);
             let _ = self.get.send(g.id);
+        }
+    }
+
+    fn in_browser(&mut self, g: &Game) {
+        let (Some(path), Some(server)) = (&g.cloud, crate::server::get(&self.data)) else { return };
+        match device::open(&format!("{}{path}", server.door.address)) {
+            Ok(()) => self.say("Opening in your browser"),
+            Err(_) => self.say("Your browser couldn't be opened"),
         }
     }
 
@@ -496,6 +510,7 @@ impl App {
                 self.view = View::Game(page);
             }
             Spot::Main => self.main(g),
+            Spot::Cloud => self.in_browser(&g),
             Spot::Versions => {
                 page.over = Over::Versions(page.versions.iter().position(|v| v.id == g.id).unwrap_or(0));
                 self.view = View::Game(page);
@@ -649,6 +664,7 @@ impl App {
         for (i, s) in rows[0].iter().enumerate() {
             let (name, text, fill) = match s {
                 Spot::Main => (main.as_str(), BG, ACCENT),
+                Spot::Cloud => ("Play in the cloud", TEXT, SURFACE_3),
                 Spot::Fav if g.fav => ("In favorites", STAR, SURFACE_3),
                 Spot::Fav => ("Favorite", TEXT, SURFACE_3),
                 Spot::Versions => (many.as_str(), TEXT, SURFACE_3),

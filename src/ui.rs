@@ -295,6 +295,15 @@ fn commas(n: usize) -> String {
     out
 }
 
+/// Marks a cover whose game also plays in a browser.
+fn cloud(p: &Painter, c: Pos2) {
+    p.circle_filled(c, 11.0, BG);
+    for (x, y, r) in [(-3.4, 1.4, 2.8), (0.2, -1.0, 3.9), (3.8, 1.6, 2.6)] {
+        p.circle_filled(c + vec2(x, y), r, TEXT);
+    }
+    p.rect_filled(Rect::from_min_max(c + vec2(-3.4, 0.5), c + vec2(3.8, 4.2)), 0.0, TEXT);
+}
+
 /// A score out of 100 on its color.
 fn chip(p: &Painter, at: Pos2, score: i64, size: f32) -> Rect {
     let g = p.layout_no_wrap(score.to_string(), bold(size), Color32::WHITE);
@@ -1252,13 +1261,18 @@ impl App {
             let bar = Rect::from_min_size(cover.left_bottom() + vec2(10.0, -14.0), vec2(w - 20.0, 5.0));
             p.rect_filled(bar, 2.5, BG);
             p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * f, 5.0)), 2.5, ACCENT);
-        } else if g.local {
-            let c = cover.right_bottom() - vec2(18.0, 18.0);
-            p.circle_filled(c, 11.0, BG);
-            let pen = Stroke::new(1.8, TEXT);
-            p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 3.0)], pen);
-            p.line(vec![c + vec2(-3.5, -0.5), c + vec2(0.0, 3.0), c + vec2(3.5, -0.5)], pen);
-            p.line_segment([c + vec2(-4.5, 6.0), c + vec2(4.5, 6.0)], pen);
+        } else {
+            if g.cloud.is_some() {
+                cloud(p, cover.right_bottom() - vec2(if g.local { 44.0 } else { 18.0 }, 18.0));
+            }
+            if g.local {
+                let c = cover.right_bottom() - vec2(18.0, 18.0);
+                p.circle_filled(c, 11.0, BG);
+                let pen = Stroke::new(1.8, TEXT);
+                p.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 3.0)], pen);
+                p.line(vec![c + vec2(-3.5, -0.5), c + vec2(0.0, 3.0), c + vec2(3.5, -0.5)], pen);
+                p.line_segment([c + vec2(-4.5, 6.0), c + vec2(4.5, 6.0)], pen);
+            }
         }
         if on {
             ring(p, cover, 8.0);
