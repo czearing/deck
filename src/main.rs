@@ -12,6 +12,7 @@ mod libretro;
 mod look;
 mod pc;
 mod running;
+mod saves;
 #[cfg(feature = "script")]
 mod script;
 mod server;

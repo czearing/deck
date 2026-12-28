@@ -60,17 +60,28 @@ Newer systems play in any emulators you install. Deck finds them, starts each ga
 **PC games and ports** — Recompilations, fan ports, itch.io games, anything with its own program. Put each game's folder in
 `Games`, or a shortcut to it if it lives elsewhere. Deck picks the right program, starts it directly and
 pauses, resumes and quits it. A port gets the details of the game it's based on: Ship of Harkinian shows up as Ocarina of Time.
-If one is matched wrongly, rename its folder to the game's title. Saves of PC games aren't synced.
+If one is matched wrongly, rename its folder to the game's title. With a server, its saves are synced too.
 
 **Your server** — go on from where you left off on any device, and download games from your own collection. Choose
 **Power → Your server**, type its address, then scan the code with your phone and sign in there. Deck fetches the newest
-save before a game starts and sends yours when it closes. Without the server you play as usual, and saves go up once it's back.
+save before a game starts, and sends yours while you play and when you close it. Without the server you play as usual, and saves go up once it's back.
 If a game was saved in two places, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
 The server's games show up in your library, and take no space until you download them. Any server that answers
 [a few simple requests](docs/server.md) works.
-Saves are synced for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
+
+**Saves** — With a server connected, these are synced:
+
+- **PC games, ports and other programs.** The first time you close one, Deck finds the folder it saved in and tells you.
+- **Emulators.** Cartridge saves, and the memory cards and save folders of DuckStation, PCSX2, PPSSPP, Dolphin, Cemu and RPCS3.
+  Switch and 3DS emulators have a folder for each game, which Deck finds after you've played it.
+
+If Deck didn't find a game's saves, or found the wrong ones, choose **More → Saves…** on its page and pick the folder.
+That's also where to turn syncing off for a game. Steam syncs its own games. Saves a game keeps in the Windows registry
+can't be synced, and neither can folders over 64 MB.
+
+Single files are synced for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
 TurboGrafx-16 and WonderSwan in Deck's own player and RetroArch, and for the cartridges mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX play.
-Save states, and systems that keep every game on shared cards, such as PS2, aren't synced.
+Save states aren't synced.
 
 <details>
 <summary>Supported systems and library settings</summary>

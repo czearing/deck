@@ -283,6 +283,7 @@ impl Server {
             Err(ureq::Error::Status(403, _)) => Err(Fail::Barred),
             Err(ureq::Error::Status(404 | 410, _)) => Err(Fail::Never),
             Err(ureq::Error::Status(409 | 412, _)) => Err(Fail::Stale),
+            Err(ureq::Error::Status(413, _)) => Err(Fail::Other("it's bigger than your server takes".into())),
             Err(ureq::Error::Status(n, _)) if n < 500 => Err(Fail::Other(format!("the server answered {n}"))),
             Err(_) => Err(Fail::Away),
         }

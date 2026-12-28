@@ -1,6 +1,7 @@
 //! Finds the emulators on this device and starts games in them. Which there are and how each starts is in
 //! `assets/emulators.txt`, which one in the data folder can add to. Deck itself plays what it can. Past that none is
 //! favoured: the last used for a system plays it, and any program can be picked.
+use crate::saves::At;
 use crate::web::fetch;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -31,8 +32,8 @@ pub struct Ready {
     pub key: String,
     pub program: PathBuf,
     pub args: Vec<String>,
-    /// The game's in-game save, there or not, if it's known where that goes.
-    pub save: Option<PathBuf>,
+    /// The game's in-game save, there or not, if it's known where that goes, and whose it is.
+    pub save: Option<(At, String)>,
 }
 
 /// Something in the list of what could play a game.
@@ -148,14 +149,18 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
         _ => a.replace("{rom}", rom),
     };
     let save = save(e, &all, data, &program, system, at);
-    if let Some(to) = save.as_ref().filter(|s| e.name == OWN && !s.exists()) {
+    if let Some(At::File(to)) = save.as_ref().filter(|s| e.name == OWN && !s.path().exists()) {
         // Goes on from where another emulator left off.
         let others = suits.iter().filter(|o| o.name != OWN);
-        let theirs = others.filter_map(|o| self::save(o, &all, data, &pick(o, &here)?, system, at)).filter(|p| p.exists());
+        let theirs = others.filter_map(|o| self::save(o, &all, data, &pick(o, &here)?, system, at)).filter_map(|s| match s {
+            At::File(p) => Some(p).filter(|p| p.exists()),
+            At::Folder(..) => None,
+        });
         if let Some(from) = theirs.max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok()) {
             std::fs::copy(from, to)?;
         }
     }
+    let save = save.map(|s| (s, e.name.clone()));
     Ok(Ok(Ready { name: e.name.clone(), key: e.name.clone(), args: e.run.iter().map(fill).collect(), program, save }))
 }
 
@@ -183,7 +188,7 @@ fn core_for<'a>(e: &'a Emulator, all: &'a [Emulator], system: &str) -> Option<&'
 }
 
 /// Where the emulators in use keep the saves of these games, each a system and a path.
-pub fn saves(data: &Path, db: &Connection, games: &[(String, String)]) -> Vec<Option<PathBuf>> {
+pub fn saves(data: &Path, db: &Connection, games: &[(String, String)]) -> Vec<Option<(At, String)>> {
     let all = catalog(data);
     let mut plays = HashMap::new();
     let mut one = |(system, rom): &(String, String)| {
@@ -194,13 +199,25 @@ pub fn saves(data: &Path, db: &Connection, games: &[(String, String)]) -> Vec<Op
             suits.into_iter().filter(|e| opens(e, rom)).find_map(|e| Some((e, pick(e, &here)?)))
         });
         let (e, program) = found.as_ref()?;
-        save(e, &all, data, program, system, Path::new(rom))
+        Some((save(e, &all, data, program, system, Path::new(rom))?, e.name.clone()))
     };
     games.iter().map(&mut one).collect()
 }
 
+/// Where the emulator in use for a system is.
+pub fn folder(data: &Path, db: &Connection, system: &str) -> Option<PathBuf> {
+    let used = used(db, system);
+    if let Some(p) = used.as_deref().map(Path::new).filter(|p| p.is_absolute()) {
+        return p.parent().map(Into::into);
+    }
+    let all = catalog(data);
+    let suits = suited(&all, system, used.as_deref());
+    let here = programs(&suits);
+    suits.iter().filter(|e| e.name != OWN).find_map(|e| pick(e, &here))?.parent().map(Into::into)
+}
+
 /// Where an emulator keeps a game's save: the newest there is, or else the first place that could take one.
-fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &str, rom: &Path) -> Option<PathBuf> {
+fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &str, rom: &Path) -> Option<At> {
     let text = |p: Option<PathBuf>| p.unwrap_or_default().to_string_lossy().into_owned();
     let mut any = Vec::new();
     for (_, at) in e.saves.iter().filter(|s| s.0.is_empty() || s.0.iter().any(|s| s == system)) {
@@ -216,12 +233,20 @@ fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &st
         at = at.replace("{folder}", &text(rom.parent().map(Into::into)));
         at = at.replace("{program}", &text(program.parent().map(Into::into)));
         at = at.replace("{documents}", &text(dirs::document_dir())).replace("{config}", &text(dirs::data_dir()));
-        any.push(PathBuf::from(at.replace("{home}", &text(dirs::home_dir())).replace("{name}", &rom.file_stem()?.to_string_lossy())));
+        at = at.replace("{local}", &text(dirs::data_local_dir()));
+        let shared = at.ends_with('/');
+        any.push((shared, PathBuf::from(at.replace("{home}", &text(dirs::home_dir())).replace("{name}", &rom.file_stem()?.to_string_lossy()))));
     }
+    // One folder for every game of a system.
+    if any.iter().any(|a| a.0) {
+        let dir = any.iter().find(|a| a.1.is_dir()).or(any.iter().find(|a| a.1.parent().is_some_and(Path::is_dir)))?;
+        return Some(At::Folder(dir.1.components().collect(), None));
+    }
+    let any: Vec<PathBuf> = any.into_iter().map(|a| a.1).collect();
     let time = |p: &PathBuf| p.metadata().ok()?.modified().ok();
     let newest = any.iter().filter(|p| time(p).is_some()).max_by_key(|p| time(p)).cloned();
     let made = |p: &PathBuf| e.saves.iter().any(|s| s.1.contains("{cores}")) || p.parent().is_some_and(Path::is_dir);
-    newest.or_else(|| any.into_iter().find(made))
+    newest.or_else(|| any.into_iter().find(made)).map(At::File)
 }
 
 /// The folder RetroArch has a core keep saves in, which by default is named after the core.
@@ -330,7 +355,7 @@ pub fn among(names: &[String], file: &str) -> bool {
 }
 
 /// Whether `name` fits a pattern where * stands for anything.
-fn fits(pattern: &str, name: &str) -> bool {
+pub fn fits(pattern: &str, name: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == name,
         Some((a, b)) => name.strip_prefix(a).is_some_and(|rest| (0..=rest.len()).any(|i| rest.is_char_boundary(i) && fits(b, &rest[i..]))),

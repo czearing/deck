@@ -158,6 +158,8 @@ enum Told {
     Note(String),
     /// What could play a game.
     Choices(u32, Vec<crate::emu::Choice>),
+    /// Where a game's saves are and could be.
+    Saves(u32, Vec<(String, crate::saves::Pick)>),
     /// This newer build is in place for the next start.
     Updated(u64),
 }
@@ -196,6 +198,8 @@ pub struct App {
     watch: Sender<crate::running::Watch>,
     running: Option<running::Running>,
     starting: Option<running::Starting>,
+    /// The game whose saves are being looked for among the folders.
+    saving: Option<Game>,
     /// When the running game was asked to close, and what to play after it.
     quitting: Option<Instant>,
     next: Option<Game>,
@@ -429,6 +433,7 @@ impl App {
             watch,
             running: None,
             starting: None,
+            saving: None,
             quitting: None,
             next: None,
             calm,
@@ -659,6 +664,7 @@ impl App {
                 Told::Clash(g, times) => self.clash(*g, times),
                 Told::Note(s) => self.say(s),
                 Told::Choices(id, all) => self.offer(id, all),
+                Told::Saves(id, all) => self.offer_saves(id, all),
                 Told::Updated(n) => self.updated = Some(n),
                 Told::Looked(id) => {
                     let shown = self.rows.contains_key(&id) || self.home.more.as_ref().is_some_and(|m| m.0 == id);
@@ -1365,7 +1371,7 @@ impl App {
             View::Server(ref step) => step.hints(self.input.pad),
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
-                Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+                Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Saves(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
                 Over::Read(Some(_), _) => &[["LS", "↑ ↓", "Scroll"], ["LS", "← →", "Next review"], ["B", "Esc", "Close"]],
                 _ => &[["LS", "↑ ↓", "Scroll"], ["B", "Esc", "Close"]],
             },

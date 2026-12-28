@@ -1,18 +1,20 @@
 //! Keeps in-game saves on the user's own server, so a game goes on from where it was left on any device. A save
 //! only moves when it changed: here, it's sent; there, it's fetched; in both, the player picks.
-use crate::emu;
+use crate::pc;
+use crate::saves::{self, blank, hex, sum, At, Files, Save, BIGGEST};
 pub use crate::server::Fail;
 use crate::server::{self, Server};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
 use sha1::{Digest, Sha1};
-use std::io::{ErrorKind, Read};
+use std::collections::{BTreeMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BIGGEST: u64 = 16 << 20;
 /// How many replaced saves are kept for each game.
 const SPARE: usize = 5;
 
@@ -28,7 +30,7 @@ pub enum Pick {
     Ask,
     Mine,
     Theirs,
-    /// Only sends, for when nobody is about to play.
+    /// Only sends, and changes nothing here, for when nobody is about to play.
     Send,
 }
 
@@ -42,9 +44,11 @@ pub enum Done {
 struct Row {
     rev: String,
     hash: String,
-    path: PathBuf,
-    /// The file's time and size, to tell it hasn't changed without reading it.
+    at: At,
+    /// Changes when the save does, to tell without reading it.
     stamp: String,
+    /// The parts of a save games share.
+    parts: BTreeMap<String, String>,
 }
 
 fn now() -> SystemTime {
@@ -55,15 +59,21 @@ fn secs(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-fn hex(b: &[u8]) -> String {
-    Sha1::digest(b).iter().map(|b| format!("{b:02X}")).collect()
-}
-
 /// Asks the server about a save, and remembers whether it's there at all.
 fn ask(server: &Server, method: &str, id: &str, head: Option<(&str, &str)>, body: Option<&[u8]>) -> Result<(ureq::Response, String), Fail> {
     let heads: Vec<_> = head.into_iter().collect();
-    let wait = if method == "HEAD" { 5 } else { 25 };
-    let how = server.call(method, &format!("/saves/{id}"), &heads, body, wait);
+    let wait = match method {
+        "HEAD" => 5,
+        // However big it is, as long as it keeps coming.
+        "GET" => 0,
+        _ => 25 + body.map_or(0, |b| b.len() as u64 >> 17),
+    };
+    let once = || server.call(method, &format!("/saves/{id}"), &heads, body, wait);
+    let how = match once() {
+        // A connection can drop where a new one goes right through.
+        Err(Fail::Away) if method != "HEAD" => once(),
+        how => how,
+    };
     if let Err(Fail::Away) = how {
         return Err(away());
     }
@@ -88,7 +98,7 @@ fn peek(server: &Server, id: &str) -> Result<String, Fail> {
 }
 
 /// The save there, its revision and when it was made. The server may have something only it can use.
-fn fetch(server: &Server, id: &str) -> Result<(String, Option<Vec<u8>>, i64), Fail> {
+fn fetch(server: &Server, id: &str) -> Result<(String, Vec<u8>, i64), Fail> {
     let (res, rev) = ask(server, "GET", id, None, None)?;
     let at = res.header("last-modified").and_then(|t| chrono::DateTime::parse_from_rfc2822(t).ok()).map_or(0, |t| t.timestamp());
     let mut save = Vec::new();
@@ -96,7 +106,7 @@ fn fetch(server: &Server, id: &str) -> Result<(String, Option<Vec<u8>>, i64), Fa
     if save.len() as u64 > BIGGEST {
         return Err(Fail::Other("the server's save is too big".into()));
     }
-    Ok((rev, Some(save).filter(|s| !blank(s)), at))
+    Ok((rev, save, at))
 }
 
 fn send(server: &Server, id: &str, rev: &str, save: &[u8]) -> Result<String, Fail> {
@@ -109,30 +119,6 @@ pub fn check(server: &Server) -> Result<(), Fail> {
     peek(server, &format!("GB-{}", "0".repeat(40))).map(drop)
 }
 
-/// Emulators make the file before there's anything in it.
-fn blank(save: &[u8]) -> bool {
-    save.iter().all(|b| *b == save[0])
-}
-
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::metadata(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Ok(m) if m.len() > BIGGEST => bail!("{} is too big for a save", path.display()),
-        _ => {}
-    }
-    Ok(Some(std::fs::read(path)?).filter(|s| !blank(s)))
-}
-
-fn time(path: &Path) -> Option<SystemTime> {
-    path.metadata().ok()?.modified().ok()
-}
-
-fn stamp(path: &Path) -> String {
-    let Ok(m) = path.metadata() else { return String::new() };
-    let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    format!("{} {}", t.map_or(0, |t| t.as_millis()), m.len())
-}
-
 pub fn kept(db: &Connection, name: &str) -> Option<String> {
     db.query_row("SELECT value FROM kept WHERE name=?", [name], |r| r.get(0)).optional().ok().flatten()
 }
@@ -142,19 +128,17 @@ pub fn keep(db: &Connection, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn row(db: &Connection, rom: &str) -> Option<Row> {
-    let v: serde_json::Value = serde_json::from_str(&kept(db, &format!("save:{rom}"))?).ok()?;
+fn row(db: &Connection, key: &str) -> Option<Row> {
+    let v: Value = serde_json::from_str(&kept(db, &format!("save:{key}"))?).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-    Some(Row { rev: s("rev"), hash: s("hash"), path: s("path").into(), stamp: s("stamp") })
-}
-
-fn note(db: &Connection, rom: &str, rev: &str, hash: &str, path: &Path) -> Result<()> {
-    let v = serde_json::json!({ "rev": rev, "hash": hash, "path": path.to_string_lossy(), "stamp": stamp(path) });
-    keep(db, &format!("save:{rom}"), &v.to_string())
+    let path = PathBuf::from(s("path"));
+    let at = if v["folder"] == true { At::Folder(path, v["only"].as_str().map(Into::into)) } else { At::File(path) };
+    let parts = v["parts"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").into())).collect();
+    Some(Row { rev: s("rev"), hash: s("hash"), at, stamp: s("stamp"), parts })
 }
 
 /// What a game is called on every device, whatever its file is called: its system and the hash of what's in it.
-fn id(db: &Connection, system: &str, rom: &str) -> Result<String> {
+pub fn id(db: &Connection, system: &str, rom: &str) -> Result<String> {
     // The server knows best what it calls its own games.
     let from: Option<String> = db.query_row("SELECT origin FROM game WHERE path=?", [rom], |r| r.get(0)).optional()?.flatten();
     if let Some(id) = from.as_deref().and_then(server::id_in) {
@@ -163,16 +147,16 @@ fn id(db: &Connection, system: &str, rom: &str) -> Result<String> {
     if let Some(id) = kept(db, &format!("twin:{rom}")) {
         return Ok(id);
     }
-    let (name, stamp) = (format!("rom:{rom}"), stamp(Path::new(rom)));
+    let (name, stamp) = (format!("rom:{rom}"), At::File(rom.into()).stamp());
     if let Some(id) = kept(db, &name).and_then(|v| Some(v.strip_prefix(&stamp)?.trim().to_string())) {
         return Ok(id);
     }
-    let id = format!("{system}-{}", sum(system, Path::new(rom), 0)?);
+    let id = format!("{system}-{}", rom_sum(system, Path::new(rom), 0)?);
     keep(db, &name, &format!("{stamp} {id}"))?;
     Ok(id)
 }
 
-fn sum(system: &str, rom: &Path, deep: u32) -> Result<String> {
+fn rom_sum(system: &str, rom: &Path, deep: u32) -> Result<String> {
     const WHOLE: u64 = 64 << 20;
     let size = rom.metadata()?.len();
     let kind = rom.extension().unwrap_or_default().to_string_lossy().to_lowercase();
@@ -193,7 +177,7 @@ fn sum(system: &str, rom: &Path, deep: u32) -> Result<String> {
         "m3u" if deep < 2 => {
             let text = std::fs::read_to_string(rom)?;
             let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).context("an empty list")?;
-            sum(system, &beside(first), deep + 1)
+            rom_sum(system, &beside(first), deep + 1)
         }
         "cue" => {
             let text = String::from_utf8_lossy(&std::fs::read(rom)?).into_owned();
@@ -231,7 +215,7 @@ fn sum(system: &str, rom: &Path, deep: u32) -> Result<String> {
 }
 
 /// Keeps a copy of a save that's about to be replaced.
-fn spare(data: &Path, id: &str, save: &[u8]) -> Result<()> {
+fn spare(data: &Path, id: &str, save: &[u8], kind: &str) -> Result<()> {
     let dir = data.join("saves").join(id);
     std::fs::create_dir_all(&dir)?;
     let mut all: Vec<PathBuf> = std::fs::read_dir(&dir)?.flatten().map(|e| e.path()).collect();
@@ -239,75 +223,108 @@ fn spare(data: &Path, id: &str, save: &[u8]) -> Result<()> {
     if all.last().is_some_and(|p| std::fs::read(p).is_ok_and(|b| b == save)) {
         return Ok(());
     }
-    std::fs::write(dir.join(format!("{:013}.sav", now().duration_since(UNIX_EPOCH)?.as_millis())), save)?;
+    std::fs::write(dir.join(format!("{:013}.{kind}", now().duration_since(UNIX_EPOCH)?.as_millis())), save)?;
     for old in all.iter().take((all.len() + 1).saturating_sub(SPARE)) {
         let _ = std::fs::remove_file(old);
     }
     Ok(())
 }
 
-/// Puts a save in place, whole or not at all.
-fn put(data: &Path, id: &str, at: &Path, save: &[u8]) -> Result<()> {
-    if let Some(old) = read(at)?.filter(|old| old != save) {
-        spare(data, id, &old)?;
-    }
-    std::fs::create_dir_all(at.parent().context("no folder")?)?;
-    let part = at.with_extension("deck-part");
-    std::fs::write(&part, save)?;
-    std::fs::rename(&part, at)?;
-    Ok(())
-}
-
 /// Brings a game's save here and the one on the server together.
-pub fn sync(data: &Path, db: &Connection, system: &str, rom: &str, at: &Path, pick: Pick) -> Result<Done, Fail> {
+pub fn sync(data: &Path, db: &Connection, system: &str, rom: &str, save: &Save, pick: Pick) -> Result<Done, Fail> {
     let Some(server) = server::get(data) else { return Ok(Done::Fine) };
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let game = Game { data, db, rom, id: id(db, system, rom)?, server };
-    match game.step(at, pick) {
-        Err(Fail::Stale) => game.step(at, if pick == Pick::Send { pick } else { Pick::Ask }),
+    let id = match &save.id {
+        Some(id) => id.clone(),
+        None => id(db, system, rom)?,
+    };
+    let game = Game { data, db, key: &save.key, shared: save.shared, id, server };
+    match game.step(&save.at, pick) {
+        Err(Fail::Stale) => game.step(&save.at, if pick == Pick::Send { pick } else { Pick::Ask }),
         done => done,
     }
+}
+
+/// Finds out from the server where a PC game that hasn't been played here keeps its saves.
+pub fn place(data: &Path, db: &Connection, rom: &str) -> Result<bool, Fail> {
+    let Some(server) = server::get(data) else { return Ok(false) };
+    let id = saves::id_of(data, rom);
+    if peek(&server, &id)? == "new" {
+        return Ok(false);
+    }
+    Ok(saves::adopt(data, db, rom, &fetch(&server, &id)?.1)?)
 }
 
 struct Game<'a> {
     data: &'a Path,
     db: &'a Connection,
-    rom: &'a str,
+    key: &'a str,
+    /// Its save is every game's of its system.
+    shared: bool,
     id: String,
     server: Server,
 }
 
 impl Game<'_> {
-    fn step(&self, at: &Path, mut pick: Pick) -> Result<Done, Fail> {
-        let mut row = row(self.db, self.rom);
+    fn note(&self, rev: &str, at: &At, stamp: &str, save: Option<&Files>) -> Result<()> {
+        let mut v = at.text();
+        (v["rev"], v["hash"], v["stamp"]) = (rev.into(), save.map(sum).unwrap_or_default().into(), stamp.into());
+        if let Some(save) = save.filter(|_| self.shared) {
+            v["parts"] = serde_json::to_value(saves::parts(save))?;
+        }
+        keep(self.db, &format!("save:{}", self.key), &v.to_string())
+    }
+
+    fn spare(&self, at: &At, save: &Files) -> Result<()> {
+        let kind = if matches!(at, At::File(_)) { "sav" } else { "zip" };
+        spare(self.data, &self.id, &at.pack(save, &Value::Null)?, kind)
+    }
+
+    /// Puts a save in place, and keeps a copy of the one there.
+    fn put(&self, at: &At, save: &Files) -> Result<()> {
+        if let Some(old) = at.read()?.filter(|old| sum(old) != sum(save)) {
+            self.spare(at, &old)?;
+        }
+        at.write(save)
+    }
+
+    fn step(&self, at: &At, mut pick: Pick) -> Result<Done, Fail> {
+        let mut row = row(self.db, self.key);
         // Another emulator plays it now, and keeps its saves elsewhere.
-        if let Some(r) = row.as_ref().filter(|r| r.path != at && r.path.is_file()) {
+        let moved = |r: &&Row| r.at != *at && matches!((&r.at, at), (At::File(p), At::File(_)) if p.is_file());
+        if let Some(r) = row.as_ref().filter(moved) {
             if pick == Pick::Send {
                 return Ok(Done::Fine);
             }
-            let was = r.path.clone();
+            let was = r.at.clone();
             if let Ok(clash @ Done::Clash(..)) = self.step(&was, pick) {
                 return Ok(clash);
             }
             if pick == Pick::Theirs {
                 pick = Pick::Ask;
             }
-            row = self::row(self.db, self.rom);
-            if let (Some(old), Some(r)) = (read(&was)?, &row) {
-                let here = read(at)?;
-                if here.is_none() || here.as_ref() == Some(&old) || time(&was) > time(at) {
-                    put(self.data, &self.id, at, &old)?;
-                    note(self.db, self.rom, &r.rev, &r.hash, at)?;
-                    row = self::row(self.db, self.rom);
+            row = self::row(self.db, self.key);
+            if let (Some(old), Some(r)) = (was.read()?, &row) {
+                let here = at.read()?;
+                if here.as_ref().is_none_or(|h| sum(h) == sum(&old)) || was.time() > at.time() {
+                    self.put(at, &old)?;
+                    let same = r.hash == sum(&old);
+                    self.note(&r.rev, at, &at.stamp(), Some(&old).filter(|_| same))?;
+                    row = self::row(self.db, self.key);
                 } else {
                     // Played there more recently, but not from this save.
                     row = None;
                 }
             }
         }
-        let here = read(at)?;
-        let mine = here.as_deref().map(hex).unwrap_or_default();
-        let changed = here.is_some() && row.as_ref().is_none_or(|r| r.hash != mine);
+        let stamp = at.stamp();
+        // A folder that's as it was needn't be read, unless the server has something else.
+        let still = matches!(at, At::Folder(..)) && !stamp.is_empty() && row.as_ref().is_some_and(|r| r.at == *at && r.stamp == stamp);
+        if still && pick == Pick::Send {
+            return Ok(Done::Fine);
+        }
+        let mut here = if still { None } else { at.read()? };
+        let mut changed = here.as_ref().is_some_and(|h| row.as_ref().is_none_or(|r| r.hash != sum(h)));
         if pick == Pick::Send && !changed {
             return Ok(Done::Fine);
         }
@@ -316,39 +333,92 @@ impl Game<'_> {
             return Err(Fail::Away);
         }
         let rev = peek(&self.server, &self.id)?;
-        let send = |save: &[u8]| -> Result<Done, Fail> {
-            let rev = self::send(&self.server, &self.id, &rev, save)?;
-            note(self.db, self.rom, &rev, &mine, at)?;
-            Ok(Done::Fine)
-        };
         let same = row.as_ref().is_some_and(|r| r.rev == rev);
+        if still {
+            if same {
+                return Ok(Done::Fine);
+            }
+            here = at.read()?;
+            changed = here.as_ref().is_some_and(|h| row.as_ref().is_none_or(|r| r.hash != sum(h)));
+        }
+        let send = |rev: &str, save: &Files, places: &Value| -> Result<String, Fail> {
+            self::send(&self.server, &self.id, rev, &at.pack(save, places)?)
+        };
+        let places = |note: &Value| saves::places(self.db, self.key, note);
         match &here {
             None if rev == "new" => return Ok(Done::Fine),
-            Some(save) if rev == "new" => return send(save),
-            Some(_) if same && !changed => return Ok(Done::Fine),
-            Some(save) if same => return send(save),
+            Some(_) if same && !changed => {
+                self.note(&rev, at, &stamp, here.as_ref())?;
+                return Ok(Done::Fine);
+            }
+            Some(save) if same || rev == "new" => {
+                let rev = send(&rev, save, &places(&Value::Null))?;
+                self.note(&rev, at, &stamp, Some(save))?;
+                return Ok(Done::Fine);
+            }
             _ => {}
         }
         let (rev, there, when) = fetch(&self.server, &self.id)?;
-        let Some(there) = there else {
+        if there.is_empty() {
             // Nothing an emulator can use. Playing here sends a save that anything can.
-            note(self.db, self.rom, &rev, &mine, at)?;
+            self.note(&rev, at, &stamp, here.as_ref())?;
+            return Ok(Done::Fine);
+        }
+        let (there, note) = at.open(there)?;
+        let places = places(&note);
+        if blank(&there) {
+            self.note(&rev, at, &stamp, here.as_ref())?;
+            return Ok(Done::Fine);
+        }
+        let Some(save) = here else {
+            self.put(at, &there)?;
+            self.note(&rev, at, &at.stamp(), Some(&there))?;
             return Ok(Done::Fine);
         };
-        let theirs = hex(&there);
-        if theirs == mine {
-            note(self.db, self.rom, &rev, &mine, at)?;
-        } else if let (Some(save), Pick::Mine) = (&here, pick) {
-            spare(self.data, &self.id, &there)?;
-            return send(save);
-        } else if !changed || pick == Pick::Theirs {
-            put(self.data, &self.id, at, &there)?;
-            note(self.db, self.rom, &rev, &theirs, at)?;
+        let theirs = sum(&there);
+        if theirs == sum(&save) {
+            self.note(&rev, at, &stamp, Some(&save))?;
+            return Ok(Done::Fine);
+        }
+        let mine = match pick {
+            Pick::Mine => Some(true),
+            Pick::Theirs => Some(false),
+            _ => None,
+        };
+        let new = match self.shared {
+            true => saves::merge(&row.map(|r| r.parts).unwrap_or_default(), &save, &there, mine),
+            false if !changed => Some(there.clone()),
+            false => mine.map(|m| if m { save.clone() } else { there.clone() }),
+        };
+        let Some(new) = new else {
+            return Ok(Done::Clash(at.time().map_or(0, secs), when));
+        };
+        let mut rev = rev;
+        if sum(&new) != theirs {
+            self.spare(at, &there)?;
+            rev = send(&rev, &new, &places)?;
+        }
+        if sum(&new) == sum(&save) {
+            self.note(&rev, at, &stamp, Some(&save))?;
+        } else if pick == Pick::Send {
+            // What came from elsewhere is put in place before the next game starts.
+            self.note("", at, &stamp, Some(&save))?;
         } else {
-            return Ok(Done::Clash(time(at).map_or(0, secs), when));
+            if at.stamp() != stamp {
+                return Err(Fail::Other("the save changed while it was being synced".into()));
+            }
+            self.put(at, &new)?;
+            self.note(&rev, at, &at.stamp(), Some(&new))?;
         }
         Ok(Done::Fine)
     }
+}
+
+/// Whether a save has changed since it was last on the server, and the game has stopped writing it.
+pub fn due(db: &Connection, save: &Save) -> bool {
+    let stamp = save.at.stamp();
+    let quiet = save.at.time().and_then(|t| t.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(5));
+    !stamp.is_empty() && quiet && row(db, &save.key).is_none_or(|r| r.stamp != stamp)
 }
 
 /// Sends what the server missed while it was away, or before Deck knew it. Costs next to nothing when that's nothing.
@@ -359,23 +429,28 @@ pub fn catch_up(data: &Path, db: &Connection) -> Result<(), Fail> {
     }
     LATE.store(false, Relaxed);
     let all: Vec<(String, String)> = db
-        .prepare("SELECT system,path FROM game WHERE played>0 AND local=1 AND system NOT IN ('STEAM','PC') ORDER BY played DESC LIMIT 300")?
+        .prepare("SELECT system,path FROM game WHERE played>0 AND local=1 AND system<>'STEAM' ORDER BY played DESC LIMIT 300")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let fresh = |rom: &str| row(db, rom).is_some_and(|r| !r.stamp.is_empty() && r.stamp == stamp(&r.path));
-    let due: Vec<_> = all.into_iter().filter(|g| !fresh(&g.1)).collect();
-    for ((system, rom), at) in due.iter().zip(emu::saves(data, db, &due)) {
-        let Some(at) = at else { continue };
-        match sync(data, db, system, rom, &at, Pick::Send) {
+    // Emulators are only looked for when some game's save changed, or never was on the server.
+    let fresh = |g: &(String, String)| {
+        let own = row(db, &g.1).or_else(|| row(db, &format!("@{}", g.0)));
+        own.map_or(g.0 == pc::ID && !saves::known(db, &g.1), |r| !r.stamp.is_empty() && r.stamp == r.at.stamp())
+    };
+    let due: Vec<_> = all.into_iter().filter(|g| !fresh(g)).collect();
+    let (mut met, mut bad) = (HashSet::new(), None);
+    for ((system, rom), save) in due.iter().zip(saves::of(data, db, &due)) {
+        let Some(save) = save.filter(|s| met.insert(s.key.clone())) else { continue };
+        match sync(data, db, system, rom, &save, Pick::Send) {
             Err(e @ (Fail::Away | Fail::Key | Fail::Barred)) => {
                 LATE.store(true, Relaxed);
                 return Err(e);
             }
-            Err(Fail::Other(e)) => eprintln!("save of {rom}: {e}"),
+            Err(Fail::Other(e)) => bad = Some(format!("{}: {e}", Path::new(rom).file_stem().unwrap_or_default().to_string_lossy())),
             _ => {}
         }
     }
-    Ok(())
+    bad.map_or(Ok(()), |e| Err(Fail::Other(e)))
 }
 
 /// Forgets that the server was away and that all was sent, as the player asked to try now.

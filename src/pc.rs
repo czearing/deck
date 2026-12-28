@@ -188,14 +188,14 @@ fn tidy(raw: &str) -> (String, String, bool) {
 }
 
 /// The game a port is of, from the user's list and then Deck's.
-fn known(data: &Path, names: &[String]) -> Option<(String, Option<String>)> {
+fn known(data: &Path, names: &[String]) -> Option<(String, Option<String>, String)> {
     let own = std::fs::read_to_string(data.join("ports.txt")).unwrap_or_default();
     let names: Vec<String> = names.iter().map(|n| key(n)).collect();
     own.lines().chain(include_str!("../assets/ports.txt").lines()).filter(|l| !l.starts_with('#')).find_map(|l| {
         let (from, to) = l.split_once('=')?;
         from.split(',').map(key).find(|n| !n.is_empty() && names.contains(n))?;
         let (title, system) = to.split_once('|').map_or((to, None), |(t, s)| (t, Some(s.trim().to_uppercase())));
-        Some((title.trim().to_string(), system))
+        Some((title.trim().to_string(), system, key(from.split(',').next()?)))
     })
 }
 
@@ -227,7 +227,7 @@ pub fn name(data: &Path, path: &str) -> Name {
     let recomp = raws.iter().any(|r| r.to_lowercase().contains("recomp"));
     let mut edition = port.then(|| if recomp { "Recompiled" } else { "PC port" }.to_string());
     let mut of = None;
-    if let Some((game, system)) = known(data, &names) {
+    if let Some((game, system, _)) = known(data, &names) {
         // What it calls itself tells it from the original and from other ports of it.
         edition = tries.iter().max_by_key(|t| t.len()).filter(|t| key(t) != key(&game)).cloned();
         title.clone_from(&game);
@@ -235,6 +235,33 @@ pub fn name(data: &Path, path: &str) -> Name {
     }
     let edition = [edition, tags].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     Name { title, edition: Some(edition).filter(|e| !e.is_empty()), tries, of, port }
+}
+
+/// What its folder and its program are called, without versions and the like.
+fn wholes(data: &Path, path: &str) -> Vec<String> {
+    let at = Path::new(path);
+    let folder = folder(&tag::roots(data), at);
+    let raws = [folder.as_deref().and_then(Path::file_name), at.file_stem()];
+    let plain = |n: &String| INNER.iter().chain(&["launcher", "main", "start", "play", "run", "client"]).any(|p| n.eq_ignore_ascii_case(p));
+    raws.into_iter().flatten().map(|n| tidy(&n.to_string_lossy()).0).filter(|n| !n.is_empty() && !plain(n)).collect()
+}
+
+/// What a program is on every device, whichever version of it that has.
+pub fn code(data: &Path, path: &str) -> String {
+    let all = wholes(data, path);
+    known(data, &all).map(|k| k.2).or(all.first().map(|n| key(n))).unwrap_or_default()
+}
+
+/// Names its saves could be under.
+pub fn names(data: &Path, path: &str) -> Vec<String> {
+    let stem = Path::new(path).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let all = wholes(data, path);
+    let more: Vec<String> = all.iter().map(|n| tidy(n).1).chain([stem]).collect();
+    let mut all: Vec<String> = all.iter().chain(&more).map(|n| key(n)).chain([code(data, path)]).filter(|n| n.len() > 2).collect();
+    all.sort();
+    all.dedup();
+    all.retain(|n| !INNER.contains(&n.as_str()));
+    all
 }
 
 /// Where a game's programs are, to know them by when a launcher starts another.

@@ -47,14 +47,39 @@ fn named(p: &Path) -> String {
 
 impl App {
     pub(super) fn folders(&mut self) {
+        self.saving = None;
         self.view = View::Folders(List(tag::folders(&self.db).unwrap_or_default()), 0);
     }
 
+    /// Looks for where a game keeps its saves.
+    pub(super) fn seek_saves(&mut self, g: Game) {
+        self.saving = Some(g);
+        self.seek(None);
+    }
+
+    /// Goes back to where looking for a folder began.
+    fn sought_enough(&mut self) {
+        match self.saving.take() {
+            Some(g) => self.open(g),
+            None => self.folders(),
+        }
+    }
+
+    fn found(&mut self, p: PathBuf) {
+        match self.saving.take() {
+            Some(g) => self.saves_in(g, p),
+            None => self.view = View::Folders(Kind(p), 0),
+        }
+    }
+
     fn seek(&mut self, at: Option<PathBuf>) {
+        let (saving, data) = (self.saving.clone(), self.data.clone());
         let (to, tell, ctx) = (at.clone(), self.tell.clone(), self.ctx.clone());
         // A sleeping drive or a network that's away can take a while to answer.
         std::thread::spawn(move || {
-            let all = to.as_deref().map_or_else(starts, inside);
+            let its = || saving.map_or(vec![], |g| crate::saves::starts(&data, &g.system, &g.path));
+            let mut seen = HashSet::new();
+            let all = to.as_deref().map_or_else(|| its().into_iter().chain(starts()).filter(|p| seen.insert(p.clone())).collect(), inside);
             let _ = tell.send(Told::Folders(to, all));
             ctx.request_repaint();
         });
@@ -86,7 +111,7 @@ impl App {
                     self.seek(up);
                 }
                 Kind(_) | Typed(_) => self.seek(None),
-                _ => self.folders(),
+                _ => self.sought_enough(),
             },
             _ => {}
         }
@@ -104,7 +129,10 @@ impl App {
                 Some(None) => return self.view = View::Folders(Typed(String::new()), 0),
                 None => return,
             },
-            Seek(Some(p), Some(_)) if i == 0 => return self.view = View::Folders(Kind(p.clone()), 0),
+            Seek(Some(p), Some(_)) if i == 0 => {
+                let p = p.clone();
+                return self.found(p);
+            }
             Seek(_, all) => match all.as_ref().and_then(|a| a.get(i.wrapping_sub(1))) {
                 Some(p) => return self.seek(Some(p.clone())),
                 None => return,
@@ -114,7 +142,7 @@ impl App {
                 if !p.is_absolute() || !p.is_dir() {
                     return self.say("There's no folder there, or it isn't connected");
                 }
-                return self.view = View::Folders(Kind(p), 0);
+                return self.found(p);
             }
             Kind(p) => (0, p.clone(), "Added. Looking for games there"),
             One(p, true) if i == 0 => (1, p.clone(), "Downloads go there from now on"),
@@ -143,7 +171,7 @@ impl App {
         let title = match place {
             List(_) => "Game folders".to_string(),
             One(p, _) | Kind(p) | Seek(Some(p), _) => p.display().to_string(),
-            Seek(None, _) => "Where are your games?".into(),
+            Seek(None, _) => self.saving.as_ref().map_or("Where are your games?".into(), |g| format!("Where are {}'s saves?", g.title)),
             Typed(_) if cfg!(windows) => r"Type a folder's address, such as \\server\games".into(),
             Typed(_) => "Type a folder's address".into(),
         };
@@ -152,6 +180,7 @@ impl App {
         let picked = titled(ui, full, &title, &names, at);
         match picked {
             Picked::One(i) => self.pick_folder(i),
+            Picked::Close if self.saving.is_some() => self.sought_enough(),
             Picked::Close => self.view = View::Grid,
             Picked::No => {}
         }

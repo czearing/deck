@@ -2,6 +2,7 @@
 use super::*;
 use crate::device::{self, Power};
 use crate::emu::{self, Choice, Does};
+use crate::saves;
 use crate::versions::{self, Version};
 use crate::{look, tag};
 use std::rc::Rc;
@@ -18,6 +19,8 @@ pub enum Over {
     Swap(usize),
     /// What could play it, and where to get more.
     With(usize, Vec<Choice>),
+    /// Where its saves are, and where else they could be.
+    Saves(usize, Vec<(String, saves::Pick)>),
     /// Its other versions, to change to one.
     Versions(usize),
     /// It was saved in two places: this one's, or the server's.
@@ -38,6 +41,8 @@ pub struct Page {
     pub over: Over,
     running: bool,
     awake: bool,
+    /// There's a server to sync its saves with.
+    server: bool,
     /// Quitting was asked for once.
     sure: bool,
     /// How far down the page is, and how far along its reviews, pictures and games like it are.
@@ -62,6 +67,8 @@ enum Spot {
     Hide,
     /// Picks what plays its system.
     With,
+    /// Picks where its saves are.
+    Saves,
     /// Whether it stands still while Deck is in front.
     Awake,
     Text,
@@ -84,6 +91,7 @@ impl Page {
             Over::With(at, _) => (5, *at),
             Over::Versions(at) => (6, *at),
             Over::Keep(at, _) => (7, *at),
+            Over::Saves(at, _) => (8, *at),
         };
         [1, over, 0, at]
     }
@@ -116,6 +124,7 @@ impl Page {
         [
             (self.running, Spot::Quit),
             (self.g.local && !self.running && self.g.steam().is_none() && self.g.system != crate::pc::ID, Spot::With),
+            (self.g.local && !self.running && self.g.steam().is_none() && self.server, Spot::Saves),
             (self.g.local, Spot::Awake),
             (self.g.played > 0 && !self.running, Spot::Forget),
             (!self.running, Spot::Hide),
@@ -241,7 +250,7 @@ impl App {
         }
         let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
         let versions = versions::of(&self.db, g.id).unwrap_or_default().into();
-        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 3], follow: true }));
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: crate::server::get(&self.data).is_some(), g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 3], follow: true }));
     }
 
     /// Plays a game that's here, and downloads one that isn't.
@@ -277,6 +286,14 @@ impl App {
         if let View::Game(page) = &mut self.view {
             if page.g.id == id && page.over == Over::No && !all.is_empty() {
                 page.over = Over::With(0, all);
+            }
+        }
+    }
+
+    pub(super) fn offer_saves(&mut self, id: u32, all: Vec<(String, saves::Pick)>) {
+        if let View::Game(page) = &mut self.view {
+            if page.g.id == id && page.over == Over::No && !all.is_empty() {
+                page.over = Over::Saves(0, all);
             }
         }
     }
@@ -388,6 +405,23 @@ impl App {
             self.view = View::Game(page);
             return;
         }
+        if let Over::Saves(at, all) = &mut page.over {
+            match a {
+                Act::Up => *at = at.saturating_sub(1),
+                Act::Down => *at = (*at + 1).min(all.len() - 1),
+                Act::Ok => {
+                    let pick = all[*at].1.clone();
+                    page.over = Over::No;
+                    let g = page.g.clone();
+                    self.view = View::Game(page);
+                    return self.settle_saves(g, pick);
+                }
+                Act::Back => page.over = Over::No,
+                _ => {}
+            }
+            self.view = View::Game(page);
+            return;
+        }
         if page.over != Over::No {
             match (&mut page.over, a) {
                 (_, Act::Back | Act::Ok) => page.over = Over::No,
@@ -452,7 +486,7 @@ impl App {
 
     fn press(&mut self, spot: Spot, mut page: Box<Page>) {
         let g = page.g.clone();
-        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide | Spot::With) || spot == Spot::Quit && page.sure {
+        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide | Spot::With | Spot::Saves) || spot == Spot::Quit && page.sure {
             page.over = Over::No;
             self.view = View::Game(page.clone());
         }
@@ -472,6 +506,7 @@ impl App {
                 self.view = View::Game(page);
             }
             Spot::With => self.play_with(g),
+            Spot::Saves => self.saves_of(g),
             Spot::Remove => self.take_off(&g),
             Spot::Forget => {
                 self.say("Removed from Continue. Your save is kept.");
@@ -841,6 +876,7 @@ impl App {
                     Spot::Quit if page.sure => "Quit without saving?",
                     Spot::Quit => "Quit game",
                     Spot::With => "Play with…",
+                    Spot::Saves => "Saves…",
                     Spot::Awake if page.awake => "Behind Deck: keeps running",
                     Spot::Awake => "Behind Deck: paused",
                     Spot::Forget => "Remove from Continue",
@@ -908,6 +944,19 @@ impl App {
             }
             if let Picked::One(i) = picked {
                 self.take(all[i].does.clone(), page.g.clone());
+            }
+            return;
+        }
+        if let Over::Saves(at, all) = &page.over {
+            let names: Vec<&str> = all.iter().map(|c| c.0.as_str()).collect();
+            let picked = menu(ui, full, &names, *at);
+            if !matches!(picked, Picked::No) {
+                if let View::Game(p) = &mut self.view {
+                    p.over = Over::No;
+                }
+            }
+            if let Picked::One(i) = picked {
+                self.settle_saves(page.g.clone(), all[i].1.clone());
             }
             return;
         }

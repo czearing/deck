@@ -5,11 +5,17 @@ use crate::emu::{self, Choice, Ready};
 use crate::pc;
 use crate::server;
 use crate::running::{self, Watch};
+use crate::saves::{self, Learned};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::SystemTime;
 
 pub struct Running {
     pub id: u32,
     pub title: String,
+    since: SystemTime,
+    /// Its save is looked after until this is dropped.
+    _kept: Sender<()>,
 }
 
 pub struct Starting {
@@ -52,16 +58,25 @@ impl App {
             let (g, data, tell) = (g.clone(), self.data.clone(), self.tell.clone());
             std::thread::spawn(move || {
                 let how = db::open(&data).and_then(|db| {
-                    if g.system == pc::ID {
-                        return Ok(Ok(Ok(pc::ready(&g.path)?)));
+                    let program = g.system == pc::ID;
+                    let how = if program { Ok(pc::ready(&g.path)?) } else { emu::ready(&data, &db, &g.system, &g.path)? };
+                    let Ok(ready) = &how else { return Ok(Ok(how)) };
+                    if server::get(&data).is_none() {
+                        return Ok(Ok(how));
                     }
-                    let how = emu::ready(&data, &db, &g.system, &g.path)?;
-                    if let Ok(Ready { save: Some(at), .. }) = &how {
-                        match cloud::sync(&data, &db, &g.system, &g.path, at, pick) {
-                            Ok(Done::Clash(mine, theirs)) => return Ok(Err([mine, theirs])),
-                            Err(Fail::Other(e)) => eprintln!("save of {}: {e}", g.title),
-                            _ => {}
+                    let sync = || {
+                        if program && saves::unknown(&db, &g.path) {
+                            cloud::place(&data, &db, &g.path)?;
                         }
+                        match saves::pick(&data, &db, &g.system, &g.path, ready.save.clone()) {
+                            Some(save) => cloud::sync(&data, &db, &g.system, &g.path, &save, pick),
+                            None => Ok(Done::Fine),
+                        }
+                    };
+                    match sync() {
+                        Ok(Done::Clash(mine, theirs)) => return Ok(Err([mine, theirs])),
+                        Err(Fail::Other(e)) => drop(tell.send(Told::Note(format!("This save couldn't be synced: {e}")))),
+                        _ => {}
                     }
                     Ok(Ok(how))
                 });
@@ -147,24 +162,93 @@ impl App {
         self.start_from(&g, [Pick::Mine, Pick::Theirs][at]);
     }
 
-    /// Sends the save of a game that just closed.
-    fn send_save(&self, id: u32) {
-        let Some(g) = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()) else { return };
-        if g.steam().is_some() || g.system == pc::ID || server::get(&self.data).is_none() {
-            return;
+    /// A game whose save is Deck's to sync.
+    fn synced(&self, id: u32) -> Option<Game> {
+        let g = db::games(&self.db, &[id]).ok()?.pop()?;
+        (g.steam().is_none() && server::get(&self.data).is_some()).then_some(g)
+    }
+
+    /// Sends a running game's save now and then, as the device may go to sleep or run out before it's closed.
+    fn look_after(&self, id: u32) -> Sender<()> {
+        let (kept, over) = std::sync::mpsc::channel();
+        if let Some(g) = self.synced(id) {
+            let data = self.data.clone();
+            std::thread::spawn(move || {
+                let mut save = None;
+                while over.recv_timeout(Duration::from_secs(60)) == Err(RecvTimeoutError::Timeout) {
+                    let Ok(db) = db::open(&data) else { continue };
+                    let save = save.get_or_insert_with(|| saves::of(&data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten());
+                    let Some(save) = save else { return };
+                    // What goes wrong is said once the game is closed.
+                    if cloud::due(&db, save) {
+                        let _ = cloud::sync(&data, &db, &g.system, &g.path, save, Pick::Send);
+                    }
+                }
+            });
         }
+        kept
+    }
+
+    /// Sends the save of a game that just closed, and finds out where that is the first time.
+    fn send_save(&self, id: u32, since: SystemTime) {
+        let Some(g) = self.synced(id) else { return };
         let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let Ok(db) = db::open(&data) else { return };
-            let Some(at) = emu::saves(&data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten() else { return };
-            let note = match cloud::sync(&data, &db, &g.system, &g.path, &at, Pick::Send) {
+            let new = saves::learn(&data, &db, &g.system, &g.path, since).unwrap_or(Learned::Nothing);
+            let say = |note: String| {
+                let _ = tell.send(Told::Note(note));
+                ctx.request_repaint();
+            };
+            if let Learned::Lost = new {
+                return say(format!("Deck couldn't find {}'s saves. Pick them in More → Saves.", g.title));
+            }
+            let Some(save) = saves::of(&data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten() else { return };
+            say(match cloud::sync(&data, &db, &g.system, &g.path, &save, Pick::Send) {
                 Ok(Done::Clash(..)) => format!("{} was also saved elsewhere. Pick a save when you next play it.", g.title),
                 Err(Fail::Away) => "Your server is away. This save goes up once it's back.".into(),
                 Err(Fail::Key) => server::AGAIN.into(),
-                Err(Fail::Other(e)) => return eprintln!("save of {}: {e}", g.title),
+                Err(Fail::Other(e)) => format!("{}'s save couldn't be synced: {e}", g.title),
+                _ if matches!(new, Learned::Found) => format!("Found {}'s saves. They're synced from now on.", g.title),
                 _ => return,
-            };
-            let _ = tell.send(Told::Note(note));
+            });
+        });
+    }
+
+    /// Lists where a game's saves are and could be, once that's been looked for.
+    pub(super) fn saves_of(&self, g: Game) {
+        let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let all = db::open(&data).map(|db| saves::choices(&data, &db, &g.system, &g.path)).unwrap_or_default();
+            let _ = tell.send(Told::Saves(g.id, all));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Does what was picked in that list.
+    pub(super) fn settle_saves(&mut self, g: Game, pick: saves::Pick) {
+        match pick {
+            saves::Pick::Leave => return,
+            saves::Pick::Look => return self.seek_saves(g),
+            _ => {}
+        }
+        let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tell.send(Told::Note(settled(&data, &g, &pick)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Goes with a folder found by hand. One of an emulator may be for more than this game.
+    pub(super) fn saves_in(&mut self, g: Game, dir: PathBuf) {
+        self.open(g.clone());
+        let (data, tell, ctx) = (self.data.clone(), self.tell.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tell.send(match saves::chosen(&data, &g.system, &g.path, &dir) {
+                Ok(place) if g.system == pc::ID => Told::Note(settled(&data, &g, &saves::Pick::Use(place))),
+                Ok(place) => Told::Saves(g.id, saves::scopes(&g.system, &place)),
+                Err(e) => Told::Note(e.to_string()),
+            });
             ctx.request_repaint();
         });
     }
@@ -214,7 +298,11 @@ impl App {
     pub(super) fn changed(&mut self, id: Option<u32>) {
         let was = self.running.take();
         self.running = id.and_then(|id| {
-            self.db.query_row("SELECT title FROM game WHERE id=?", [id], |r| Ok(Running { id, title: r.get(0)? })).ok()
+            self.db.query_row("SELECT title FROM game WHERE id=?", [id], |r| r.get(0)).ok().map(|title| {
+                // One that was running before Deck was may have saved a while ago.
+                let ours = self.starting.as_ref().filter(|s| s.id == id).map_or(Duration::from_secs(600), |s| s.since.elapsed());
+                Running { id, title, since: SystemTime::now() - ours, _kept: self.look_after(id) }
+            })
         });
         let ids: Vec<u32> = was.iter().chain(&self.running).map(|r| r.id).collect();
         for id in ids {
@@ -224,7 +312,7 @@ impl App {
             });
         }
         if let Some(r) = was.filter(|r| Some(r.id) != id) {
-            self.send_save(r.id);
+            self.send_save(r.id, r.since);
         }
         self.quitting = None;
         if let (None, Some(g)) = (&self.running, self.next.take()) {
@@ -290,5 +378,26 @@ impl App {
         };
         p.text(full.center() + vec2(0.0, 10.0), Align2::CENTER_TOP, what, plain(16.0), TEXT_2);
         self.foot(p, full, &[["B", "Esc", "Back to Deck"]]);
+    }
+}
+
+/// Keeps where a game's saves are and syncs them right away. Gives what to tell the player.
+fn settled(data: &std::path::Path, g: &Game, pick: &saves::Pick) -> String {
+    let how = || {
+        let db = db::open(data)?;
+        saves::settle(data, &db, &g.system, &g.path, pick)?;
+        cloud::retry();
+        match saves::of(data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten() {
+            Some(save) => cloud::sync(data, &db, &g.system, &g.path, &save, Pick::Ask).map(Some),
+            None => Ok(None),
+        }
+    };
+    match how() {
+        Ok(None) => "Its saves stay on this device".into(),
+        Ok(Some(Done::Clash(..))) => "It was also saved elsewhere. Pick a save when you next play it.".into(),
+        Ok(_) => "Its saves are synced".into(),
+        Err(Fail::Away) => "Your server is away. Its saves go up once it's back.".into(),
+        Err(Fail::Other(e)) => e.to_string(),
+        Err(e) => server::lost(&e).into(),
     }
 }

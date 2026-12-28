@@ -61,9 +61,13 @@ hex digits.
   and of what's inside a zip.
 - A disc goes by its first track.
 
+Saves that aren't one game's single file have ids of the same shape, such as `PC-` or `PS2-` and 40 hex digits, that
+stand for a program or a shared memory card. They aren't in the list of games. The system is 2 to 8 capitals and digits.
+
 ## Saves
 
-A save is the file an emulator keeps, sent as raw bytes. Its `ETag` changes whenever the save does, which is how two
+A save is the file an emulator keeps, sent as raw bytes, or a zip when a game keeps a folder of them. A server needn't
+look inside. Its `ETag` changes whenever the save does, which is how two
 devices avoid overwriting each other.
 
 `GET {api}/saves/{id}` answers 200 with the save, its `ETag` and `Last-Modified`, or 404 when there's none. `HEAD` does
@@ -75,7 +79,8 @@ the same without the save. An empty body means something is saved that only the 
 - `If-None-Match: *` for a first save
 
 It answers 204 with the new `ETag`, or 412 if the save there changed in the meantime. Deck then fetches it and lets the
-player pick. Take saves up to 16 MB, also for games the server doesn't have.
+player pick. Take saves up to 64 MB, also for games the server doesn't have, and
+answer 413 to bigger ones.
 
 ## Games
 
