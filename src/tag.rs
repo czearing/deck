@@ -833,7 +833,7 @@ fn pull(server: &Server, name: &str, files: &[(PathBuf, u64)], step: &mut impl F
             match got.take().map_or_else(|| server.part(&line, name, at, to), Ok) {
                 Ok(mut p) => {
                     let same = p.size.is_none_or(|n| n == size);
-                    anyhow::ensure!(same, "This game changed on your server. Choose Power → Look for new games");
+                    anyhow::ensure!(same, "This game changed on your server. Try again in a moment");
                     let mut skip = at - p.from;
                     while at < to && !quit.load(Relaxed) {
                         let most = if skip > 0 { skip } else { to - at }.min(buf.len() as u64) as usize;
@@ -898,7 +898,7 @@ fn pull(server: &Server, name: &str, files: &[(PathBuf, u64)], step: &mut impl F
 
 fn server_of(db: &Connection, from: &str) -> Result<Server> {
     let server = server::get(&folder(db)).filter(|s| from.starts_with(&format!("{}/", s.door.address)));
-    server.context("Sign in to its server first, in Power → Your server")
+    server.context("Sign in to its server first, in Settings → Server")
 }
 
 /// Downloads a game that's a whole folder.
@@ -915,7 +915,7 @@ fn fetch_whole(db: &mut Connection, id: u32, from: &str, name: &str, root: &Path
     let files = server.files(name)?;
     let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
     let same = files.iter().any(|f| f.0 == run) && files.iter().map(|f| f.1 as u128).sum::<u128>() == size as u128;
-    ensure!(same, "This game changed on your server. Choose Power → Look for new games");
+    ensure!(same, "This game changed on your server. Try again in a moment");
     let _ = std::fs::remove_dir_all(&part);
     let mut get = || -> Result<bool> {
         let new: Vec<(PathBuf, u64)> = files.iter().map(|f| (whole::join(&part, &f.0), f.1)).collect();

@@ -19,10 +19,6 @@ mod os {
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
     }
 
-    pub fn step_aside(ctx: &Context) {
-        ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-    }
-
     pub fn notch() -> f32 {
         0.0
     }
@@ -75,18 +71,12 @@ mod os {
         window.makeFirstResponder(Some(view));
     }
 
-    pub fn step_aside(_: &Context) {
-        if let Some(main) = MainThreadMarker::new() {
-            NSApplication::sharedApplication(main).hide(None);
-        }
-    }
-
     pub fn notch() -> f32 {
         WAS.lock().unwrap().map_or(0.0, |w| w.2)
     }
 }
 
-pub use os::{begin, step_aside, toggle};
+pub use os::{begin, toggle};
 
 /// Keeps clear of a camera at the top of the screen.
 pub fn margin(ctx: &Context) {

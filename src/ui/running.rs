@@ -211,7 +211,7 @@ impl App {
                 ctx.request_repaint();
             };
             if let Learned::Lost = new {
-                return say(format!("Deck couldn't find {}'s saves. Pick them in More → Saves.", g.title));
+                return say(format!("Deck couldn't find {}'s saves. Pick them in Advanced → Save location.", g.title));
             }
             let Some(save) = saves::of(&data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten() else { return };
             say(match cloud::sync(&data, &db, &g.system, &g.path, &save, Pick::Send) {

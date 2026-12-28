@@ -1,7 +1,9 @@
 mod folders;
 mod home;
 mod frost;
+mod icon;
 mod keyboard;
+mod menu;
 mod page;
 pub mod play;
 mod running;
@@ -127,6 +129,7 @@ enum View {
     Filter { facet: usize, at: usize, top: f32 },
     Search(keyboard::Board),
     Power(usize),
+    Settings(menu::Settings),
     /// The folders games are in, and the item selected.
     Folders(folders::Place, usize),
     Server(server::Step),
@@ -195,6 +198,8 @@ pub struct App {
     tagging: u32,
     note: Option<(String, Instant)>,
     focused: bool,
+    /// When games were last looked for.
+    scanned: Instant,
     /// Clock and charge, and when they're next read.
     status: String,
     read: Option<Instant>,
@@ -355,6 +360,7 @@ fn theme(ctx: &Context) {
     for (name, bytes) in [
         ("inter", &include_bytes!("../assets/Inter-Regular.ttf")[..]),
         ("bold", &include_bytes!("../assets/Inter-SemiBold.ttf")[..]),
+        ("icon", &include_bytes!("../assets/Lucide.ttf")[..]),
     ] {
         fonts.font_data.insert(name.into(), std::sync::Arc::new(FontData::from_static(bytes)));
     }
@@ -362,6 +368,7 @@ fn theme(ctx: &Context) {
         (FontFamily::Proportional, "inter"),
         (FontFamily::Monospace, "inter"),
         (FontFamily::Name("bold".into()), "bold"),
+        (FontFamily::Name("icon".into()), "icon"),
     ] {
         fonts.families.insert(family, vec![font.into()]);
     }
@@ -459,6 +466,7 @@ impl App {
             tagging: 0,
             note: None,
             focused: true,
+            scanned: Instant::now(),
             status: String::new(),
             read: None,
             #[cfg(feature = "script")]
@@ -478,6 +486,7 @@ impl App {
             device::spare(!focused);
             if focused {
                 let _ = self.check.send(Check::Steam);
+                self.look_again();
                 let _ = self.watch.send(crate::running::Watch::Look);
                 self.read = None;
             } else {
@@ -509,6 +518,14 @@ impl App {
         }
         if let Some(left) = self.note.as_ref().and_then(|n| Duration::from_secs(4).checked_sub(n.1.elapsed())) {
             ctx.request_repaint_after(left);
+        }
+    }
+
+    /// Looks for new games, here and on the server, unless it just did.
+    fn look_again(&mut self) {
+        if self.scanned.elapsed() > Duration::from_secs(600) {
+            self.scanned = Instant::now();
+            let _ = self.check.send(Check::Files);
         }
     }
 
@@ -666,7 +683,11 @@ impl App {
                             self.relist();
                         }
                         Ok(false) => self.say("Download stopped"),
-                        Err(e) => self.say(e),
+                        Err(e) => {
+                            self.say(e);
+                            // It may have changed on the server.
+                            let _ = self.check.send(Check::Files);
+                        }
                     }
                 }
                 Told::Running(id) => self.changed(id),
@@ -820,6 +841,7 @@ impl App {
             View::Filter { facet, at, .. } => [2, 0, *facet, *at],
             View::Search(_) => [3, 0, 0, 0],
             View::Power(at) => [4, 0, 0, *at],
+            View::Settings(s) => [4, 1, 0, s.at],
             View::Folders(_, at) => [5, 0, 0, *at],
             View::Server(step) => step.place(),
         }
@@ -846,6 +868,7 @@ impl App {
             View::Search(_) => {}
             View::Folders(..) => self.act_folders(a),
             View::Server(_) => self.act_server(a),
+            View::Settings(_) => self.act_settings(a),
             _ if a == Act::Search && !matches!(self.view, View::Power(_)) => self.search(),
             View::Power(at) => self.act_power(a, at, ctx),
             _ if a == Act::Power => self.view = View::Power(0),
@@ -984,6 +1007,7 @@ impl App {
             View::Filter { .. } => self.filter(ui, full),
             View::Search(_) => self.draw_board(ui, full),
             View::Power(at) => self.power(ui, full, at, ctx),
+            View::Settings(_) => self.draw_settings(ui, full),
             View::Folders(..) => self.draw_folders(ui, full),
             View::Server(_) => self.draw_server(ui, full),
         }
@@ -1365,13 +1389,14 @@ impl App {
                 ["Y", "Tab", "Sort and filter"],
                 ["LT RT", "PgUp PgDn", jump],
                 ["Menu", "F", "Favorite"],
-                ["View", "P", "Power"],
+                ["View", "P", "Menu"],
             ],
             View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
-            View::Folders(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
+            View::Settings(_) | View::Folders(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
             View::Server(ref step) => step.hints(),
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
+                Over::Advanced(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
                 Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Saves(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
                 Over::Read(Some(_), _) => &[["LS", "↑ ↓", "Scroll"], ["LS", "← →", "Next review"], ["B", "Esc", "Close"]],
                 _ => &[["LS", "↑ ↓", "Scroll"], ["B", "Esc", "Close"]],
@@ -1381,7 +1406,7 @@ impl App {
             View::Search(_) => &[],
         };
         self.foot(p, full, all);
-        if matches!(self.view, View::Power(_)) {
+        if matches!(self.view, View::Settings(_)) {
             let at = pos2(full.right() - GUTTER, full.bottom() - FOOT / 2.0);
             p.text(at, Align2::RIGHT_CENTER, crate::update::version(), plain(13.0), TEXT_3);
         }

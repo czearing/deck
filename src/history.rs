@@ -88,6 +88,8 @@ pub fn forget(db: &Connection, game: u32) -> Result<()> {
         AND system<>'STEAM' AND EXISTS (SELECT 1 FROM kept WHERE name='played')",
         [format!("{:?}", versions::family(db, game)?)],
     )?;
+    // Steam goes on saying when it was played.
+    db.execute("INSERT OR REPLACE INTO kept SELECT 'unplayed:'||path,unixepoch() FROM game WHERE id=? AND system='STEAM'", [game])?;
     db.execute("UPDATE game SET played=0 WHERE id=?", [game])?;
     Ok(())
 }

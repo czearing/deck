@@ -1,6 +1,6 @@
 //! Where games are kept: adding, choosing and removing folders with nothing but a controller.
 use super::keyboard::{Entry, FOLDER};
-use super::page::{titled, Picked};
+use super::menu::{menu, Picked, Row};
 use super::*;
 use std::path::Path;
 
@@ -106,7 +106,7 @@ impl App {
                 self.pick_folder(at);
             }
             Act::Back => match place {
-                List(_) => self.view = View::Grid,
+                List(_) => self.settings(1),
                 Seek(Some(p), _) => {
                     let up = p.parent().map(PathBuf::from);
                     self.seek(up);
@@ -141,7 +141,7 @@ impl App {
             Typed(_) => return,
             Kind(p) => (0, p.clone(), "Added. Looking for games there"),
             One(p, true) if i == 0 => (1, p.clone(), "Downloads go there from now on"),
-            One(p, _) => (2, p.clone(), "Removed from Deck. Its files are untouched"),
+            One(p, _) => (2, p.clone(), "Removed. Its files are untouched"),
         };
         let what = move |db: &rusqlite::Connection| match how {
             0 => tag::add_folder(db, &p, i == 0),
@@ -178,9 +178,8 @@ impl App {
                 return self.draw_entry(ui, full, "The folder's address", &format!("Such as {like}."));
             }
         };
-        let (names, at) = (items(place), *at);
-        let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let picked = titled(ui, full, &title, &names, at);
+        let (rows, at) = (items(place), *at);
+        let picked = menu(ui, full, &title, &rows, at);
         match picked {
             Picked::One(i) => self.pick_folder(i),
             Picked::Close if self.saving.is_some() => self.sought_enough(),
@@ -191,24 +190,28 @@ impl App {
 }
 
 /// What there is to pick from.
-fn items(place: &Place) -> Vec<String> {
+fn items(place: &Place) -> Vec<Row> {
+    let folder = |p: &PathBuf| Row::new(icon::FOLDER, named(p));
     match place {
         List(all) => {
             let several = all.iter().filter(|f| f.1).count() > 1;
-            let one = |(i, (p, local)): (usize, &(PathBuf, bool))| match local {
-                // The ones to play from come first.
-                true if i == 0 && several => format!("{} · downloads go here", p.display()),
-                true => p.display().to_string(),
-                false => format!("{} · to download from", p.display()),
+            let one = |(i, (p, local)): (usize, &(PathBuf, bool))| {
+                let row = Row::new(icon::FOLDER, p.display().to_string());
+                match local {
+                    // The ones to play from come first.
+                    true if i == 0 && several => row.says("Downloads go here"),
+                    true => row,
+                    false => row.says("Download only"),
+                }
             };
-            all.iter().enumerate().map(one).chain(["Add a folder".into()]).collect()
+            all.iter().enumerate().map(one).chain([Row::new(icon::ADD, "Add a folder")]).collect()
         }
-        One(_, true) => vec!["Put downloads here".into(), "Remove from Deck".into()],
-        One(_, false) => vec!["Remove from Deck".into()],
-        Seek(_, None) => vec!["Looking…".into()],
-        Seek(None, Some(all)) => all.iter().map(|p| named(p)).chain(["Type an address".into()]).collect(),
-        Seek(_, Some(all)) => ["Use this folder".into()].into_iter().chain(all.iter().map(|p| named(p))).collect(),
-        Kind(_) => vec!["Play games from here".into(), "Only download games from here".into()],
+        One(_, true) => vec![Row::new(icon::GET, "Put downloads here"), Row::new(icon::REMOVE, "Remove")],
+        One(_, false) => vec![Row::new(icon::REMOVE, "Remove")],
+        Seek(_, None) => vec![Row::new(icon::WAIT, "Looking…")],
+        Seek(None, Some(all)) => all.iter().map(folder).chain([Row::new(icon::TYPE, "Type an address")]).collect(),
+        Seek(_, Some(all)) => [Row::new(icon::CHECK, "Use this folder")].into_iter().chain(all.iter().map(folder)).collect(),
+        Kind(_) => vec![Row::new(icon::PLAY, "Play games from here"), Row::new(icon::GET, "Only download games from here")],
         Typed(_) => vec![],
     }
 }

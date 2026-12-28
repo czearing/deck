@@ -78,7 +78,7 @@ fn add(data: &Path, args: &[String]) -> Result<()> {
     let system = tag::system_in(&Path::new(&to).join(&run)).unwrap_or(pc::ID);
     let keep = keep.map(|k| saves::chosen(data, system, &game, &std::path::absolute(k)?)).transpose()?;
 
-    let server = server::get(data).context("Sign in first: open Deck and choose Power → Your server")?;
+    let server = server::get(data).context("Sign in first: open Deck and choose Settings → Server")?;
     let links = if links > 0 { format!(", leaving out {links} links") } else { String::new() };
     say!("{name} → {to} on {}, as {}\n{} files, {}{links}. Play opens {run}.\n", server.door.name, server.user, files.len(), human(size));
     send(&server, &dir, name, &to, &run, &files, &stamp, size)?;
@@ -92,7 +92,7 @@ fn add(data: &Path, args: &[String]) -> Result<()> {
     if let Some(place) = keep {
         saves::settle(data, &db, system, &game, &saves::Pick::Use(place))?;
     }
-    say!("\r{:<70}\nAdded. It's in Deck on every device after Power → Look for new games.\n", "100%");
+    say!("\r{:<70}\nAdded. Deck shows it on every device soon.\n", "100%");
     Ok(())
 }
 

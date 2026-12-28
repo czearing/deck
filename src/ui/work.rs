@@ -129,7 +129,7 @@ pub fn downloads(data: PathBuf, gets: Receiver<u32>, stop: Stop, tell: Sender<To
         while let Ok(id) = gets.recv() {
             let mut told: Option<Instant> = None;
             let how = db::open(&data).and_then(|mut db| {
-                let root = tag::roots(&data).into_iter().next().context("Choose where downloads go in Power → Game folders")?;
+                let root = tag::roots(&data).into_iter().next().context("Choose where downloads go in Settings → Game folders")?;
                 tag::download(&mut db, id, &root, |f| {
                     if told.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
                         told = Some(Instant::now());

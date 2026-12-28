@@ -277,7 +277,16 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
     let here = installed(steam);
     let owned = account(steam).map(|p| read(&p)).unwrap_or_default();
     let owned = &owned["userlocalconfigstore"]["software"]["valve"]["steam"]["apps"];
-    let played = |id: u32| number(&owned[id.to_string()]["lastplayed"]);
+    // When games were marked as unplayed, which counts until they're played again.
+    let off: HashMap<String, i64> = db
+        .prepare("SELECT substr(name,16),CAST(value AS INTEGER) FROM kept WHERE name GLOB 'unplayed:steam:*'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let played = |id: u32| {
+        let id = id.to_string();
+        let at = number(&owned[&id]["lastplayed"]);
+        if off.get(&id).is_some_and(|off| at <= *off) { 0 } else { at }
+    };
     let mut ids: Vec<u32> = owned.as_object().into_iter().flat_map(|o| o.keys()).filter_map(|k| k.parse().ok()).collect();
     ids.extend(here.keys());
     ids.sort_unstable();

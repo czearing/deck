@@ -508,6 +508,7 @@ impl App {
     pub(super) fn put_away(&mut self) {
         match self.view {
             View::Folders(..) => self.seek(None),
+            View::Server(_) => self.settings(0),
             _ => self.view = View::Grid,
         }
     }

@@ -15,7 +15,7 @@ const FILE: &str = "server.json";
 const MOST: u64 = 64 << 20;
 /// How many pieces of a game to fetch at once. One connection rarely gets all of the speed there is.
 pub const PIECES: usize = 8;
-pub const AGAIN: &str = "Sign in to your server again in Power → Your server";
+pub const AGAIN: &str = "Sign in to your server again in Settings → Server";
 
 /// The server stopped taking the token.
 static SHUT: AtomicBool = AtomicBool::new(false);

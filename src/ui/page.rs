@@ -1,6 +1,7 @@
-//! A game's own page and the power menu.
+//! A game's own page.
+use super::menu::{menu, Picked, Row};
 use super::*;
-use crate::device::{self, Power};
+use crate::device;
 use crate::emu::{self, Choice, Does};
 use crate::saves;
 use crate::versions::{self, Version};
@@ -13,8 +14,10 @@ pub enum Over {
     Shot(usize),
     /// The whole description, or one of the reviews, scrolled this far.
     Read(Option<usize>, f32),
-    /// What's seldom done with a game.
+    /// What else can be done with a game.
     More(usize),
+    /// What only needs setting when something is off.
+    Advanced(usize),
     /// Another game is running: quit it for this one, or go back to it.
     Swap(usize),
     /// What could play it, and where to get more.
@@ -68,9 +71,10 @@ enum Spot {
     Quit,
     Remove,
     /// Takes it out of Continue; its save stays.
-    Forget,
-    /// Keeps it out of every list, or puts it back.
-    Hide,
+    Unplayed,
+    /// Puts it back in the lists it was kept out of.
+    Show,
+    Advanced,
     /// Picks what plays its system.
     With,
     /// Picks where its saves are.
@@ -98,6 +102,7 @@ impl Page {
             Over::Versions(at) => (6, *at),
             Over::Keep(at, _) => (7, *at),
             Over::Saves(at, _) => (8, *at),
+            Over::Advanced(at) => (9, *at),
         };
         [1, over, 0, at]
     }
@@ -133,16 +138,39 @@ impl Page {
         let gone = self.g.steam().is_some() || self.more.origin.is_some();
         [
             (self.running, Spot::Quit),
-            (self.g.local && !self.running && self.g.steam().is_none() && self.g.system != crate::pc::ID, Spot::With),
-            (self.g.local && !self.running && self.g.steam().is_none() && self.server, Spot::Saves),
-            (self.g.local, Spot::Awake),
-            (self.g.played > 0 && !self.running, Spot::Forget),
-            (!self.running, Spot::Hide),
+            (self.g.played > 0 && !self.running, Spot::Unplayed),
+            (self.more.hidden && !self.running, Spot::Show),
+            (!self.advanced().is_empty(), Spot::Advanced),
             (self.g.local && !self.running && gone, Spot::Remove),
         ]
         .into_iter()
         .filter_map(|(has, s)| has.then_some(s))
         .collect()
+    }
+
+    fn advanced(&self) -> Vec<Spot> {
+        let idle = self.g.local && !self.running && self.g.steam().is_none();
+        [(idle && self.g.system != crate::pc::ID, Spot::With), (idle && self.server, Spot::Saves), (self.g.local, Spot::Awake)]
+            .into_iter()
+            .filter_map(|(has, s)| has.then_some(s))
+            .collect()
+    }
+
+    /// What the open list of things to do holds, and which is selected.
+    fn listed(&self) -> Option<(Vec<Spot>, usize)> {
+        match self.over {
+            Over::More(at) => Some((self.extras(), at)),
+            Over::Advanced(at) => Some((self.advanced(), at)),
+            _ => None,
+        }
+    }
+
+    /// Closes the open list, or goes back to the one it was opened from.
+    fn up(&mut self) {
+        self.over = match self.over {
+            Over::Advanced(_) => Over::More(self.extras().iter().position(|s| *s == Spot::Advanced).unwrap_or(0)),
+            _ => Over::No,
+        };
     }
 
     fn spot(&self) -> Option<Spot> {
@@ -166,28 +194,6 @@ pub(super) fn crop(size: Vec2, r: Rect) -> Rect {
     Rect::from_center_size(pos2(0.5, 0.5), vec2(r.width() / (size.x * k), r.height() / (size.y * k)))
 }
 
-const UPDATE: &str = "Restart Deck to update";
-
-const RESUME: &str = "Resume game";
-const QUIT: &str = "Quit game";
-
-const SERVER: &str = "Your server";
-
-const SOUND: &str = "Turn sounds on";
-const QUIET: &str = "Turn sounds off";
-
-fn power_menu(updated: bool, running: bool, sounds: bool) -> Vec<&'static str> {
-    let mut v = if running { vec![RESUME, QUIT] } else { vec![] };
-    if updated {
-        v.push(UPDATE);
-    }
-    v.extend(["Sleep", "Restart", "Shut down", "Desktop", "Game folders", SERVER, "Look for new games", if sounds { QUIET } else { SOUND }, "Close Deck"]);
-    if device::CAN_BOOT {
-        v.push("Start with this device");
-    }
-    v
-}
-
 impl App {
     /// Reads a game again after it changed.
     pub(super) fn refresh(&mut self, id: u32) {
@@ -205,7 +211,7 @@ impl App {
             if let Over::Versions(at) = page.over {
                 page.over = if page.versions.is_empty() { Over::No } else { Over::Versions(at.min(page.versions.len() - 1)) };
             }
-            if std::mem::replace(&mut page.running, running) != running && matches!(page.over, Over::More(_) | Over::Swap(_)) {
+            if std::mem::replace(&mut page.running, running) != running && matches!(page.over, Over::More(_) | Over::Advanced(_) | Over::Swap(_)) {
                 page.over = Over::No;
             }
             page.sure = false;
@@ -339,7 +345,7 @@ impl App {
         }
         let id = g.id;
         self.write(move |db| tag::remove(db, id), move |app, ()| {
-            app.say("Removed. Your save is kept.");
+            app.say("Uninstalled. Your save is kept.");
             app.refresh(id);
             app.facets.remove(&Facet::Place);
             app.relist();
@@ -349,18 +355,20 @@ impl App {
     pub(super) fn act_game(&mut self, a: Act, mut page: Box<Page>) {
         let (shots, reviews) = (page.more.shots.len(), page.more.reviews.len());
         page.follow = true;
-        if let Over::More(at) = page.over {
-            let all = page.extras();
-            match a {
-                Act::Up => page.over = Over::More(at.saturating_sub(1)),
-                Act::Down => page.over = Over::More((at + 1).min(all.len().saturating_sub(1))),
+        if let Some((all, at)) = page.listed() {
+            let to = match a {
+                Act::Up => at.saturating_sub(1),
+                Act::Down => (at + 1).min(all.len().saturating_sub(1)),
                 Act::Ok => return self.press(all[at].clone(), page),
-                Act::Back => page.over = Over::No,
-                _ => {}
+                _ => at,
+            };
+            if let Over::More(at) | Over::Advanced(at) = &mut page.over {
+                *at = to;
             }
-            if a != Act::Ok {
-                page.sure = false;
+            if a == Act::Back {
+                page.up();
             }
+            page.sure = false;
             self.view = View::Game(page);
             return;
         }
@@ -506,13 +514,17 @@ impl App {
 
     fn press(&mut self, spot: Spot, mut page: Box<Page>) {
         let g = page.g.clone();
-        if matches!(spot, Spot::Remove | Spot::Forget | Spot::Hide | Spot::With | Spot::Saves) || spot == Spot::Quit && page.sure {
+        if matches!(spot, Spot::Remove | Spot::Unplayed | Spot::Show | Spot::With | Spot::Saves) || spot == Spot::Quit && page.sure {
             page.over = Over::No;
             self.view = View::Game(page.clone());
         }
         match spot {
             Spot::More => {
                 page.over = Over::More(0);
+                self.view = View::Game(page);
+            }
+            Spot::Advanced => {
+                page.over = Over::Advanced(0);
                 self.view = View::Game(page);
             }
             Spot::Main => self.main(g),
@@ -529,20 +541,18 @@ impl App {
             Spot::With => self.play_with(g),
             Spot::Saves => self.saves_of(g),
             Spot::Remove => self.take_off(&g),
-            Spot::Forget => {
-                self.say("Removed from Continue. Your save is kept.");
+            Spot::Unplayed => {
+                self.say("Marked as unplayed. Your save is kept.");
                 self.write(move |db| crate::history::forget(db, g.id), move |app, ()| {
                     let _ = app.check.send(Check::Steam);
                     app.refresh(g.id);
                     app.relist();
                 });
             }
-            Spot::Hide => {
-                let hide = !page.more.hidden;
-                self.say(if hide { "Hidden. It's in Sort and filter, under Where." } else { "Back in your games" });
+            Spot::Show => {
+                self.say("Back in your games");
                 self.view = View::Grid;
-                let sql = "UPDATE game SET hidden=? WHERE id=?";
-                self.write(move |db| Ok(db.execute(sql, rusqlite::params![hide, g.id])?), |app, _| {
+                self.write(move |db| Ok(db.execute("UPDATE game SET hidden=0 WHERE id=?", [g.id])?), |app, _| {
                     app.facets.clear();
                     app.relist();
                 });
@@ -674,23 +684,27 @@ impl App {
         let many = format!("{} versions", page.versions.len());
         let mut x = left;
         for (i, s) in rows[0].iter().enumerate() {
-            let (name, text, fill) = match s {
-                Spot::Main => (main.as_str(), BG, ACCENT),
-                Spot::Get => (gets.as_str(), TEXT, SURFACE_3),
-                Spot::Fav if g.fav => ("In favorites", STAR, SURFACE_3),
-                Spot::Fav => ("Favorite", TEXT, SURFACE_3),
-                Spot::Versions => (many.as_str(), TEXT, SURFACE_3),
-                _ => ("More", TEXT, SURFACE_3),
+            let (icon, name, text, fill) = match s {
+                Spot::Main if page.running || g.local || streams => (icon::PLAY, main.as_str(), BG, ACCENT),
+                Spot::Main => (icon::GET, main.as_str(), BG, ACCENT),
+                Spot::Get => (icon::GET, gets.as_str(), TEXT, SURFACE_3),
+                Spot::Fav if g.fav => (icon::STAR, "In favorites", STAR, SURFACE_3),
+                Spot::Fav => (icon::STAR, "Favorite", TEXT, SURFACE_3),
+                Spot::Versions => (icon::VERSIONS, many.as_str(), TEXT, SURFACE_3),
+                _ => (icon::MORE, "", TEXT, SURFACE_3),
             };
             let t = p.layout_no_wrap(name.to_string(), bold(15.0), text);
-            let wide = (t.size().x + 44.0).max(if *s == Spot::Main { 170.0 } else { 100.0 });
+            let inside = if name.is_empty() { 18.0 } else { t.size().x + 27.0 };
+            let wide = (inside + 36.0).max(if *s == Spot::Main { 170.0 } else { 46.0 });
             let r = Rect::from_min_size(pos2(x, y), vec2(wide, 46.0));
             p.rect_filled(r, 10.0, fill);
             if let Some(f) = get.filter(|_| *s == if streams { Spot::Get } else { Spot::Main }) {
                 let bar = Rect::from_min_size(r.left_bottom() + vec2(12.0, -8.0), vec2((r.width() - 24.0) * f, 3.0));
                 p.rect_filled(bar, 1.5, text);
             }
-            p.galley(r.center() - t.size() / 2.0, t, text);
+            let from = r.center().x - inside / 2.0;
+            menu::icon(&p, pos2(from + 9.0, r.center().y), icon, 18.0, text);
+            p.galley(pos2(from + 27.0, r.center().y - t.size().y / 2.0), t, text);
             if on.as_ref() == Some(s) {
                 mark = Some((r, 10.0));
             }
@@ -913,24 +927,20 @@ impl App {
 
     /// What's open over the page.
     fn over(&mut self, ui: &mut Ui, full: Rect, page: &Page) {
-        if let Over::More(at) = page.over {
-            let all = page.extras();
-            let names: Vec<&str> = all
-                .iter()
-                .map(|s| match s {
-                    Spot::Quit if page.sure => "Quit without saving?",
-                    Spot::Quit => "Quit game",
-                    Spot::With => "Play with…",
-                    Spot::Saves => "Saves…",
-                    Spot::Awake if page.awake => "Behind Deck: keeps running",
-                    Spot::Awake => "Behind Deck: paused",
-                    Spot::Forget => "Remove from Continue",
-                    Spot::Hide if page.more.hidden => "Show in Deck again",
-                    Spot::Hide => "Hide from Deck",
-                    _ => "Remove from device",
-                })
-                .collect();
-            match menu(ui, full, &names, at) {
+        if let Some((all, at)) = page.listed() {
+            let row = |s: &Spot| match s {
+                Spot::Quit if page.sure => Row::new(icon::STOP, "Quit without saving?"),
+                Spot::Quit => Row::new(icon::STOP, "Quit game"),
+                Spot::Unplayed => Row::new(icon::UNPLAYED, "Mark as unplayed"),
+                Spot::Show => Row::new(icon::SHOW, "Show in Deck again"),
+                Spot::Advanced => Row::new(icon::TUNE, "Advanced").opens(),
+                Spot::With => Row::new(icon::PAD, "Emulator").opens(),
+                Spot::Saves => Row::new(icon::SAVE, "Save location").opens(),
+                Spot::Awake => Row::new(icon::BEHIND, "Keep running in background").switch(page.awake),
+                _ => Row::new(icon::REMOVE, "Uninstall"),
+            };
+            let title = if matches!(page.over, Over::Advanced(_)) { "Advanced" } else { "" };
+            match menu(ui, full, title, &all.iter().map(row).collect::<Vec<_>>(), at) {
                 Picked::One(i) => self.press(all[i].clone(), Box::new(page.clone())),
                 Picked::Close => {
                     if let View::Game(p) = &mut self.view {
@@ -941,67 +951,42 @@ impl App {
             }
             return;
         }
-        if let (Over::Swap(at), Some(r)) = (&page.over, &self.running) {
-            let quit = if r.title.chars().count() > 22 { "Quit the running game first".into() } else { format!("Quit {} first", r.title) };
-            let picked = menu(ui, full, &[&quit, "Go back to it"], *at);
-            if !matches!(picked, Picked::No) {
-                if let View::Game(p) = &mut self.view {
-                    p.over = Over::No;
-                }
+        let list: Option<(String, Vec<Row>, usize)> = match &page.over {
+            Over::Swap(at) => self.running.as_ref().map(|r| {
+                let rows = vec![Row::new(icon::STOP, "Quit it and play this"), Row::new(icon::PLAY, "Go back to it")];
+                (format!("{} is running", r.title), rows, *at)
+            }),
+            Over::Versions(at) => {
+                let one = |v: &Version| Row::new(if v.id == page.g.id { icon::CHECK } else { icon::VERSIONS }, &v.name);
+                Some(("Versions".into(), page.versions.iter().map(one).collect(), *at))
             }
-            if let Picked::One(i) = picked {
-                self.swap(i, page.g.clone());
+            Over::Keep(at, names) => Some(("Which save?".into(), names.iter().map(|n| Row::new(icon::SAVE, n)).collect(), *at)),
+            Over::With(at, all) => {
+                let one = |c: &Choice| Row::new(if matches!(c.does, Does::Get(_)) { icon::LINK } else { icon::PAD }, &c.label);
+                Some(("Emulator".into(), all.iter().map(one).collect(), *at))
             }
-            return;
-        }
-        if let Over::Versions(at) = page.over {
-            let names: Vec<&str> = page.versions.iter().map(|v| v.name.as_str()).collect();
-            match menu(ui, full, &names, at) {
-                Picked::One(i) => self.change(Box::new(page.clone()), page.versions[i].id),
-                Picked::Close => {
-                    if let View::Game(p) = &mut self.view {
-                        p.over = Over::No;
-                    }
-                }
-                Picked::No => {}
+            Over::Saves(at, all) => {
+                let one = |c: &(String, saves::Pick)| Row::new(if matches!(c.1, saves::Pick::Look) { icon::OPEN } else { icon::SAVE }, &c.0);
+                Some(("Save location".into(), all.iter().map(one).collect(), *at))
             }
-            return;
-        }
-        if let Over::Keep(at, names) = &page.over {
-            let picked = menu(ui, full, &[&names[0], &names[1]], *at);
-            if !matches!(picked, Picked::No) {
-                if let View::Game(p) = &mut self.view {
-                    p.over = Over::No;
-                }
+            _ => None,
+        };
+        if let Some((title, rows, at)) = list {
+            let picked = menu(ui, full, &title, &rows, at);
+            if matches!(picked, Picked::No) {
+                return;
             }
-            if let Picked::One(i) = picked {
-                self.keep(i, page.g.clone());
+            if let View::Game(p) = &mut self.view {
+                p.over = Over::No;
             }
-            return;
-        }
-        if let Over::With(at, all) = &page.over {
-            let names: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
-            let picked = menu(ui, full, &names, *at);
-            if !matches!(picked, Picked::No) {
-                if let View::Game(p) = &mut self.view {
-                    p.over = Over::No;
-                }
-            }
-            if let Picked::One(i) = picked {
-                self.take(all[i].does.clone(), page.g.clone());
-            }
-            return;
-        }
-        if let Over::Saves(at, all) = &page.over {
-            let names: Vec<&str> = all.iter().map(|c| c.0.as_str()).collect();
-            let picked = menu(ui, full, &names, *at);
-            if !matches!(picked, Picked::No) {
-                if let View::Game(p) = &mut self.view {
-                    p.over = Over::No;
-                }
-            }
-            if let Picked::One(i) = picked {
-                self.settle_saves(page.g.clone(), all[i].1.clone());
+            let (Picked::One(i), g) = (picked, page.g.clone()) else { return };
+            match &page.over {
+                Over::Swap(_) => self.swap(i, g),
+                Over::Versions(_) => self.change(Box::new(page.clone()), page.versions[i].id),
+                Over::Keep(..) => self.keep(i, g),
+                Over::With(_, all) => self.take(all[i].does.clone(), g),
+                Over::Saves(_, all) => self.settle_saves(g, all[i].1.clone()),
+                _ => {}
             }
             return;
         }
@@ -1050,139 +1035,6 @@ impl App {
         }
     }
 
-    pub(super) fn act_power(&mut self, a: Act, at: usize, ctx: &Context) {
-        match a {
-            Act::Up => self.view = View::Power(at.saturating_sub(1)),
-            Act::Down => self.view = View::Power((at + 1).min(self.powers().len() - 1)),
-            Act::Ok => self.do_power(at, ctx),
-            Act::Back | Act::Power => self.view = View::Grid,
-            _ => {}
-        }
-    }
-
-    fn powers(&self) -> Vec<&'static str> {
-        power_menu(self.updated.is_some(), self.running.is_some(), self.sounds.on)
-    }
-
-    fn do_power(&mut self, i: usize, ctx: &Context) {
-        self.view = View::Grid;
-        let done = match self.powers()[i] {
-            RESUME => {
-                self.back_to();
-                Ok(())
-            }
-            QUIT => {
-                let id = self.running.as_ref().map(|r| r.id);
-                if let Some(g) = id.and_then(|id| db::games(&self.db, &[id]).ok()?.pop()) {
-                    self.open(g);
-                    if let View::Game(page) = &mut self.view {
-                        page.over = Over::More(0);
-                    }
-                }
-                Ok(())
-            }
-            UPDATE => {
-                self.restart(ctx);
-                Ok(())
-            }
-            "Sleep" => device::power(Power::Sleep),
-            "Restart" => device::power(Power::Restart),
-            "Shut down" => device::power(Power::Off),
-            "Desktop" => {
-                device::desktop();
-                crate::full::step_aside(ctx);
-                Ok(())
-            }
-            "Game folders" => {
-                self.folders();
-                Ok(())
-            }
-            "Look for new games" => {
-                let _ = self.check.send(Check::Files);
-                self.say("Looking for new games");
-                Ok(())
-            }
-            SERVER => {
-                self.server();
-                Ok(())
-            }
-            SOUND | QUIET => self.sounds.turn().map_err(Into::into),
-            "Close Deck" => {
-                device::desktop();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-                Ok(())
-            }
-            _ => {
-                let on = !device::boots();
-                self.say(if on { "Deck will open when you sign in" } else { "Deck won't open by itself" });
-                device::boot(if on { "on" } else { "off" })
-            }
-        };
-        if let Err(e) = done {
-            self.say(e.to_string());
-        }
-    }
-
-    pub(super) fn power(&mut self, ui: &mut Ui, full: Rect, at: usize, ctx: &Context) {
-        let items = self.powers();
-        let picked = menu(ui, full, &items, at);
-        match picked {
-            Picked::One(i) => self.do_power(i, ctx),
-            Picked::Close => self.view = View::Grid,
-            Picked::No => {}
-        }
-    }
-}
-
-pub(super) enum Picked {
-    No,
-    One(usize),
-    Close,
-}
-
-/// A short list of things to do, in the middle of the screen.
-pub(super) fn menu(ui: &mut Ui, full: Rect, items: &[&str], at: usize) -> Picked {
-    let p = ui.painter().clone();
-    let shade = ui.interact(full, Id::new("shade"), Sense::click());
-    p.rect_filled(full, 0.0, Color32::from_black_alpha(170));
-    // As wide as its longest name, and no taller than the screen: past that it moves with the selection.
-    let widest = items.iter().map(|n| p.layout_no_wrap(n.to_string(), bold(15.0), TEXT).size().x).fold(0.0, f32::max);
-    let wide = (widest + 48.0).clamp(316.0, (full.width() - 120.0).min(720.0));
-    let fits = (((full.height() - 100.0) / 56.0) as usize).clamp(1, items.len().max(1));
-    let from = at.saturating_sub(fits / 2).min(items.len().saturating_sub(fits));
-    let panel = Rect::from_center_size(full.center(), vec2(wide + 44.0, fits as f32 * 56.0 + 36.0));
-    p.rect(panel, 16.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
-    let mut hit = Picked::No;
-    for (i, name) in items.iter().enumerate().skip(from).take(fits) {
-        let r = Rect::from_min_size(panel.min + vec2(22.0, 22.0 + (i - from) as f32 * 56.0), vec2(wide, 48.0));
-        p.rect_filled(r, 10.0, if i == at { ACCENT } else { SURFACE_3 });
-        let color = if i == at { BG } else { TEXT };
-        let long = p.layout_no_wrap(name.to_string(), bold(15.0), color).size().x > wide - 24.0;
-        if long {
-            line(&p, r.min + vec2(12.0, 14.0), name, bold(15.0), color, wide - 24.0);
-        } else {
-            centered(&p, r, name, bold(15.0), color);
-        }
-        if ui.interact(r, Id::new(("item", i)), Sense::click()).clicked() {
-            hit = Picked::One(i);
-        }
-    }
-    if shade.clicked() && shade.interact_pointer_pos().is_some_and(|c| !panel.contains(c)) {
-        return Picked::Close;
-    }
-    hit
-}
-
-/// A menu that says what it's about, just above it.
-pub(super) fn titled(ui: &mut Ui, full: Rect, title: &str, items: &[&str], at: usize) -> Picked {
-    let picked = menu(ui, full, items, at);
-    let p = ui.painter();
-    let width = full.width() - 80.0;
-    let shown = (((full.height() - 100.0) / 56.0) as usize).clamp(1, items.len().max(1));
-    let top = full.center().y - (shown as f32 * 56.0 + 36.0) / 2.0;
-    let wide = p.layout_no_wrap(title.into(), bold(18.0), TEXT).size().x.min(width);
-    line(p, pos2(full.center().x - wide / 2.0, top - 34.0), title, bold(18.0), TEXT, width);
-    picked
 }
 
 /// Who wrote a review, and what they and others make of it.

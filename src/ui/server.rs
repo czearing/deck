@@ -1,12 +1,12 @@
 //! Connecting to the player's own server, with a controller and a phone or a keyboard.
 use super::keyboard::{Entry, ADDRESS};
-use super::page::{titled, Picked};
+use super::menu::{menu, Picked, Row};
 use super::*;
 use crate::cloud;
 use crate::server::{self, Fail, Server};
 use std::sync::Weak;
 
-const SYNC: &str = "Sync saves now";
+const SYNC: &str = "Sync now";
 const AGAIN: &str = "Sign in again";
 const OUT: &str = "Sign out";
 
@@ -41,7 +41,7 @@ impl Step {
             Type(_) => &[],
             Look(_) => &[["B", "Esc", "Cancel"]],
             Allow { .. } => &[["A", "Enter", "Open in browser"], ["B", "Esc", "Cancel"]],
-            On { .. } => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+            On { .. } => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
         }
     }
 }
@@ -104,7 +104,7 @@ impl App {
     pub(super) fn act_server(&mut self, a: Act) {
         let View::Server(step) = &mut self.view else { return };
         match step {
-            _ if a == Act::Back => self.view = View::Grid,
+            _ if a == Act::Back => self.settings(0),
             Allow { url, .. } if a == Act::Ok => {
                 if device::open(url).is_err() {
                     self.say("Your browser couldn't be opened");
@@ -202,7 +202,7 @@ impl App {
                     self.say("Your browser couldn't be opened");
                 }
             }
-            On { title, items, at } => match titled(ui, full, title, items, *at) {
+            On { title, items, at } => match menu(ui, full, title, &items.iter().map(|i| Row::new(symbol(i), *i)).collect::<Vec<_>>(), *at) {
                 Picked::One(i) => {
                     let what = items[i];
                     self.do_server(what);
@@ -211,6 +211,14 @@ impl App {
                 Picked::No => {}
             },
         }
+    }
+}
+
+fn symbol(item: &str) -> char {
+    match item {
+        AGAIN => icon::KEY,
+        OUT => icon::EXIT,
+        _ => icon::SYNC,
     }
 }
 

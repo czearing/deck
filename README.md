@@ -20,7 +20,7 @@ A home screen for Steam and retro games, built for handhelds.
 ## Install
 
 **Windows** — Extract `Deck-windows.zip` to its own folder, such as `C:\Deck`, and run `deck.exe`.
-Choose **Power → Start with this device** to open Deck at sign-in.
+Turn on **Settings → Open when device starts** to open Deck at sign-in.
 
 **macOS (Apple silicon)** — Unzip `Deck-macos.zip` and drag `Deck.app` into **Applications**.
 
@@ -32,7 +32,7 @@ Windows may flag the unsigned executable. The Mac app is not notarized.
 On Windows, `deck boot shell` opens Deck instead of the desktop. `deck boot off` restores the desktop and turns off
 launch at sign-in.
 
-Release builds update automatically when Home is idle, never mid-game. Choose **Power → Restart Deck to update**
+Release builds update automatically when Home is idle, never mid-game. Choose **Restart Deck to update** in the menu
 to apply a pending update. If the new build fails to start, Deck restores the previous one.
 
 </details>
@@ -40,23 +40,20 @@ to apply a pending update. If the new build fails to start, Deck restores the pr
 ## Add your games
 
 **Steam** — Deck reads your Steam library without an extra account or server. Switch back to Deck and the game pauses,
-even if you started it in Steam. Resume or quit from Deck, or set **More → Behind Deck** to **keeps running** for online games.
-
-**Hide what you don't play** — **More → Hide from Deck** takes a game out of every list. Hidden games are in
-**Sort and filter → Where → Hidden**, where the same menu brings them back.
+even if you started it in Steam. Resume or quit from Deck, or turn on **Advanced → Keep running in background** in its **⋯** menu for online games.
 
 **One game, every version** — languages, revisions, translations and hacks show up as one game,
 even under another title.
 **Versions** on its page picks which one to play, and Deck remembers.
 
-**Sounds** — soft ticks as you move around. **Power → Turn sounds off** silences them.
+**Sounds** — soft ticks as you move around. **Settings → Sounds** silences them.
 
 **Retro** — Put games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac.
 Deck plays most systems up to the PlayStation by itself, with nothing to install: it downloads the small libretro core a system needs the first time.
 **View + Menu** (or Esc) pauses, with save states, fast forward and picture settings. **View + RT** fast forwards. Your place is
 kept every minute and when you leave. PlayStation, Sega CD and other disc systems may need a BIOS from your own console: put it in the `bios` folder of Deck's data folder.
 Newer systems play in any emulators you install. Deck finds them, starts each game full screen, and pauses, resumes, and quits it like any other game.
-**More → Play with…** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
+**⋯ → Advanced → Emulator** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
 
 **PC games and ports** — Recompilations, fan ports, itch.io games, anything with its own program. Put each game's folder in
 `Games`, or a shortcut to it if it lives elsewhere. Deck picks the right program, starts it directly and
@@ -64,7 +61,7 @@ pauses, resumes and quits it. A port gets the details of the game it's based on:
 If one is matched wrongly, rename its folder to the game's title. With a server, its saves are synced too.
 
 **Your server** — go on from where you left off on any device, and download games from your own collection. Choose
-**Power → Your server**, type its address, then scan the code with your phone and sign in there. Deck fetches the newest
+**Settings → Server**, type its address, then scan the code with your phone and sign in there. Deck fetches the newest
 save before a game starts, and sends yours while you play and when you close it. Without the server you play as usual, and saves go up once it's back.
 What you last played is the same everywhere too. If a game was saved in two places, also before you connected, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
 The server's games show up in your library, and take no space until you download them. Ones with a cloud play right away on the server, inside Deck and with the same save: **View + Menu** leaves. **Download** one to play it on the device instead. Without internet, Deck shows only what's on the device. Any server that answers
@@ -88,7 +85,7 @@ its saves, if Deck doesn't find them by itself. What starts a game is kept in a 
 - **Emulators.** Cartridge saves, and the memory cards and save folders of DuckStation, PCSX2, PPSSPP, Dolphin, Cemu and RPCS3.
   Switch and 3DS emulators have a folder for each game, which Deck finds after you've played it.
 
-If Deck didn't find a game's saves, or found the wrong ones, choose **More → Saves…** on its page and pick the folder.
+If Deck didn't find a game's saves, or found the wrong ones, choose **⋯ → Advanced → Save location** on its page and pick the folder.
 That's also where to turn syncing off for a game. Steam syncs its own games. Saves a game keeps in the Windows registry
 can't be synced, and neither can folders over 64 MB.
 
@@ -117,7 +114,7 @@ Disc games, zipped games, and arcade games go in a folder named after their syst
 
 Home lists the platforms you have games for, newest first. Steam and other PC games are one platform. Each game's page shows similar games from your library under **More like this**.
 
-Add as many folders as you like in **Power → Game folders**: other drives, SD cards, network shares. Each holds games to play,
+Add as many folders as you like in **Settings → Game folders**: other drives, SD cards, network shares. Each holds games to play,
 or games to download to this device first. PC games are only read from folders to play from.
 
 Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Application Support/Deck` on Mac:
@@ -128,7 +125,7 @@ Create any of these files in `%LOCALAPPDATA%\Deck` on Windows or `~/Library/Appl
 
 On Windows, a game started from Deck that opens in a resizable window is made to fill the screen after a few seconds.
 
-Choose **Power → Look for new games** to rescan. Deck downloads the LaunchBox Games Database (about 110 MB, checked
+New games show up by themselves. Deck downloads the LaunchBox Games Database (about 110 MB, checked
 monthly) and describes every retro and PC game from it at once, offline. Steam games are described from Steam, and reviews come from
 Steam and Backloggd as you open games. Run `deck fetch` to do it all in one pass.
 
@@ -143,7 +140,7 @@ Steam and Backloggd as you open games. Run `deck fetch` to do it all in one pass
 | Search | X | `/` |
 | Sort and filter | Y | `Tab` |
 | Favorite | Menu | `F` |
-| Power menu | View | `P` |
+| Menu and settings | View | `P` |
 
 While typing, X deletes (hold it to keep going), Y is the wide key on the left (a space, or `.com`), Menu is done and LT
 changes the letters where there are more. By touch, slide to another key to correct a letter before letting go.
