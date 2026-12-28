@@ -690,44 +690,54 @@ fn picks(db: &Connection, f: Facet, v: &str, day: u64, seen: &mut Vec<String>) -
     Ok(out)
 }
 
-/// Games like this one, closest first.
+/// Games like this one, closest first. What each is about counts the most, wherever it's kept: genres are broad, and
+/// Steam's are often wrong.
 pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
-    let sql = "SELECT sort,COALESCE(tags,''),system,genre,developer,series,year,COALESCE(summary,'') FROM game WHERE id=?";
-    type One = (String, String, String, Option<String>, Option<String>, Option<String>, Option<i64>, String);
-    let (sort, tags, system, genre, developer, series, year, summary): One = db.query_row(sql, [id], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+    let sql = "SELECT g.sort,COALESCE(g.tags,''),g.system,g.genre,g.developer,g.series,g.year,COALESCE(g.summary,''),k.genre,k.more
+        FROM game g LEFT JOIN guide k ON k.id=g.guide WHERE g.id=?";
+    type Text = Option<String>;
+    type One = (String, String, String, Text, Text, Text, Option<i64>, String, Text, Option<Vec<u8>>);
+    let (sort, tags, system, genre, developer, series, year, summary, second, more): One = db.query_row(sql, [id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
     })?;
-    // Its series, its makers' other games, and the best of its genre and of its system.
-    let sql = "SELECT id,sort,rank,series=?1 AND ?1<>'',developer=?2 AND ?2<>'',genre=?3 AND ?3<>'',system=?5,abs(year-?4),
-            COALESCE(summary,'') FROM game
-        WHERE hidden=0 AND id<>?6 AND id IN (
+    // Its series, its makers' other games, and the best of its genres and of its system.
+    let sql = "SELECT g.id,g.sort,g.rank,g.series=?1 AND ?1<>'',g.developer=?2 AND ?2<>'',g.genre IN (?3,?7) OR k.genre IN (?3,?7),
+            g.system=?5,abs(g.year-?4),COALESCE(g.summary,''),k.more,g.system='STEAM' FROM game g LEFT JOIN guide k ON k.id=g.guide
+        WHERE g.hidden=0 AND g.id<>?6 AND g.id IN (
             SELECT * FROM (SELECT id FROM game WHERE series=?1 AND ?1<>'' AND hidden=0 LIMIT 200)
             UNION SELECT * FROM (SELECT id FROM game WHERE developer=?2 AND ?2<>'' AND hidden=0 LIMIT 300)
             UNION SELECT * FROM (SELECT id FROM game WHERE genre=?3 AND rank IS NOT NULL AND hidden=0 ORDER BY rank DESC LIMIT 1500)
+            UNION SELECT * FROM (SELECT id FROM game WHERE genre=?7 AND rank IS NOT NULL AND hidden=0 ORDER BY rank DESC LIMIT 1000)
             UNION SELECT * FROM (SELECT id FROM game WHERE system=?5 AND rank IS NOT NULL AND hidden=0 ORDER BY rank DESC LIMIT 500))";
     struct Near {
         id: u32,
         sort: String,
         fits: f64,
-        kin: bool,
+        series: bool,
+        genre: bool,
         text: String,
     }
+    let steam = system == "STEAM";
     let mut q = db.prepare_cached(sql)?;
-    let near = q.query_map(params![series, developer, genre, year, system, id], |r| {
-        let on = |i| -> rusqlite::Result<f64> { Ok(r.get::<_, Option<bool>>(i)?.unwrap_or(false) as u8 as f64) };
-        let (series, maker, genre, system) = (on(3)?, on(4)?, on(5)?, on(6)?);
+    let near = q.query_map(params![series, developer, genre, year, system, id, second], |r| {
+        let on = |i| -> rusqlite::Result<bool> { Ok(r.get::<_, Option<bool>>(i)?.unwrap_or(false)) };
+        let (series, maker, system) = (on(3)?, on(4)?, on(6)?);
+        let genre = on(5)? && on(10)? == steam;
         let years = r.get::<_, Option<i64>>(7)?.unwrap_or(10).min(10) as f64;
         let good = r.get::<_, Option<i64>>(2)?.unwrap_or(0) as f64 / 1000.0;
-        let fits = series * 1.2 + maker * 0.25 + genre * 0.4 + system * 0.1 + good * 0.3 - years * 0.02;
-        Ok(Near { id: r.get(0)?, sort: r.get(1)?, fits, kin: series + genre > 0.0, text: r.get(8)? })
+        let part = |on: bool, much: f64| if on { much } else { 0.0 };
+        let fits = part(series, 1.2) + part(maker, 0.15) + part(genre, 0.2) + part(system, 0.1) + good * 0.3 - years * 0.02;
+        let text = format!("{} {}", r.get::<_, String>(8)?, crate::guide::about(r.get(9)?));
+        Ok(Near { id: r.get(0)?, sort: r.get(1)?, fits, series, genre, text })
     })?;
     let near: Vec<Near> = near.collect::<Result<_, _>>()?;
-    let said = by_words(&format!("{sort} {summary}"), near.iter().map(|n| format!("{} {}", n.sort, n.text)));
+    let own = format!("{sort} {summary} {}", crate::guide::about(more));
+    let said = by_words(&own, near.iter().map(|n| format!("{} {}", n.sort, n.text)));
     let mut all: HashMap<u32, (f64, String)> = HashMap::new();
     for (n, said) in near.into_iter().zip(said) {
-        // Players' tags say more than a genre does, so with those only its series comes from here.
-        if if tags.is_empty() { n.kin || said > 0.2 } else { n.fits >= 1.0 } {
-            all.insert(n.id, (n.fits + said * 2.5, n.sort));
+        // Players' tags say more than a genre does, so with those a genre alone isn't enough.
+        if n.series || said > 0.12 || tags.is_empty() && n.genre {
+            all.insert(n.id, (n.fits + said * 9.0, n.sort));
         }
     }
     if !tags.is_empty() {
@@ -743,10 +753,12 @@ pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
 
 /// How alike each text is to this one, from 0 to 1. Words few of them use count the most.
 fn by_words(own: &str, all: impl Iterator<Item = String>) -> Vec<f64> {
-    let split = |text: &str| -> HashSet<String> {
-        let text = text.to_lowercase();
-        words(&text).filter(|w| w.len() > 3).map(|w| w.strip_suffix('s').unwrap_or(w).to_string()).collect()
+    // Boxer, boxers and boxing are one word.
+    let stem = |w: &str| {
+        let w = w.strip_suffix('s').unwrap_or(w);
+        ["ing", "er", "ed", "e"].iter().find_map(|e| w.strip_suffix(e).filter(|w| w.len() > 2)).unwrap_or(w).to_string()
     };
+    let split = |text: &str| -> HashSet<String> { words(&text.to_lowercase()).filter(|w| w.len() > 3).map(stem).collect() };
     let own = split(own);
     let all: Vec<HashSet<String>> = all.map(|t| split(&t)).collect();
     let mut count: HashMap<&str, f64> = HashMap::new();
