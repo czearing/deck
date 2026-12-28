@@ -46,7 +46,7 @@ impl Art {
         let _ = std::fs::create_dir_all(&cache);
         let trim_dir = cache.clone();
         std::thread::spawn(move || trim(&trim_dir));
-        for _ in 0..4 {
+        for _ in 0..8 {
             let (queue, tx, ctx, data) = (queue.clone(), tx.clone(), ctx.clone(), data.to_path_buf());
             std::thread::spawn(move || loop {
                 let key = {
@@ -132,6 +132,12 @@ impl Art {
 
 /// A picture at the size it's shown. Shrunk ones are kept, so the original is only worked through once.
 fn load(data: &Path, art: &str, size: Size, max: u32) -> Option<ColorImage> {
+    if let Some((id, art)) = art.strip_prefix("cover:").and_then(|c| c.split_once('|')) {
+        let img = cover(data, id).and_then(|b| image::load_from_memory(&b).ok());
+        let Some(img) = img else { return load(data, Some(art).filter(|a| !a.is_empty())?, size, max) };
+        let img = if img.width().max(img.height()) > max { img.thumbnail(max, max) } else { img }.to_rgba8();
+        return Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img));
+    }
     let small = data.join("cache").join(format!("{}.{max}.jpg", plain(art)));
     let made = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
     if let Some(at) = made(&small).filter(|_| size != Size::Full) {
@@ -200,6 +206,27 @@ fn read(data: &Path, art: &str) -> Option<Vec<u8>> {
         }
     };
     Some(bytes)
+}
+
+/// The server's own cover of a game. An empty file notes that it has none, for a week.
+fn cover(data: &Path, id: &str) -> Option<Vec<u8>> {
+    let file = data.join("cache").join(format!("cover_{}.webp", plain(id)));
+    if let Ok(b) = std::fs::read(&file) {
+        let old = || file.metadata().ok()?.modified().ok()?.elapsed().ok().map(|t| t.as_secs() > 7 * 86400);
+        if !b.is_empty() || old() != Some(true) {
+            return Some(b).filter(|b| !b.is_empty());
+        }
+    }
+    if !crate::net::online() {
+        return None;
+    }
+    let got = match crate::server::get(data)?.cover(id) {
+        Ok(b) => b,
+        Err(crate::server::Fail::Never) => vec![],
+        Err(_) => return None,
+    };
+    let _ = std::fs::write(&file, &got);
+    Some(got).filter(|b| !b.is_empty())
 }
 
 fn plain(key: &str) -> String {

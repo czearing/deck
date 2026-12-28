@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const FILE: &str = "server.json";
@@ -359,6 +360,25 @@ impl Server {
         let all = all.context("The server left out what's in this game")?;
         whole::check(&all)?;
         Ok(all)
+    }
+
+    /// The small cover it has for a game.
+    pub fn cover(&self, id: &str) -> Result<Vec<u8>, Fail> {
+        static LINE: OnceLock<ureq::Agent> = OnceLock::new();
+        let line = LINE.get_or_init(|| web().max_idle_connections_per_host(PIECES).redirects(0).build());
+        Ok(read(self.call_on(line, "GET", &format!("/games/{id}/cover"), &[], None, 15)?)?)
+    }
+
+    /// The files a game needs beside its own, in the order they're numbered.
+    pub fn needs(&self, id: &str) -> Result<Vec<(String, u64)>> {
+        let res = match self.call("GET", &format!("/games/{id}/needs"), &[], None, 30) {
+            Err(Fail::Never) => return Ok(vec![]),
+            how => how.map_err(|e| anyhow::anyhow!(lost(&e)))?,
+        };
+        let v: Value = serde_json::from_slice(&read(res)?)?;
+        let one = |f: &Value| Some((f["file"].as_str().filter(|n| tag::plain_name(n))?.to_string(), f["size"].as_u64().filter(|n| *n > 0)?));
+        let all: Option<Vec<_>> = v["files"].as_array().and_then(|l| l.iter().map(one).collect());
+        all.context("The server left out what this game needs")
     }
 
     /// Starts sending a folder, or goes on with it: the upload's id, how big its pieces are, and the ones already there.

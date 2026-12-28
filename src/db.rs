@@ -224,6 +224,10 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
             COMMIT;",
         )?;
     }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 13 {
+        // And again, for the arcade games in it.
+        db.execute_batch("DELETE FROM kept WHERE name='offers'; PRAGMA user_version=13")?;
+    }
     Ok(())
 }
 
@@ -371,6 +375,8 @@ pub struct Game {
     pub local: bool,
     /// Where on the server it plays in a browser.
     pub cloud: Option<String>,
+    /// The picture for its card: the server's small one if it's from there.
+    pub card: Option<String>,
 }
 
 impl Game {
@@ -476,9 +482,15 @@ pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
 }
 
 fn game(r: &Row) -> rusqlite::Result<Game> {
+    let (path, art): (String, Option<String>) = (r.get(1)?, r.get(11)?);
+    let from: Option<String> = r.get(17)?;
+    let card = match crate::server::id_in(from.as_deref().unwrap_or(&path)) {
+        Some(id) => Some(format!("cover:{id}|{}", art.as_deref().unwrap_or(""))),
+        None => art.clone(),
+    };
     Ok(Game {
         id: r.get(0)?,
-        path: r.get(1)?,
+        path,
         title: r.get(2)?,
         system: r.get(3)?,
         edition: r.get(4)?,
@@ -488,19 +500,20 @@ fn game(r: &Row) -> rusqlite::Result<Game> {
         publisher: r.get(8)?,
         series: r.get(9)?,
         players: r.get(10)?,
-        art: r.get(11)?,
+        art,
         fav: r.get(12)?,
         played: r.get(13)?,
         score: r.get(14)?,
         local: r.get(15)?,
         cloud: r.get(16)?,
+        card,
     })
 }
 
 pub fn games(db: &Connection, ids: &[u32]) -> Result<Vec<Game>> {
     let mut q = db.prepare_cached(
         "SELECT id,path,title,system,edition,year,genre,developer,publisher,series,players,art,fav,played,score,
-        local,cloud FROM game WHERE id=?",
+        local,cloud,origin FROM game WHERE id=?",
     )?;
     Ok(ids.iter().filter_map(|id| q.query_row([id], game).optional().transpose()).collect::<Result<_, _>>()?)
 }

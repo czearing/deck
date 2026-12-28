@@ -1246,7 +1246,7 @@ impl App {
         self.screen = self.cols * ((area.height() / h) as usize).max(1);
         // What's visible is asked for last, so it loads soonest.
         for i in ahead {
-            if let Some(a) = self.rows.get(&self.ids[i]).and_then(|g| g.art.as_deref()) {
+            if let Some(a) = self.rows.get(&self.ids[i]).and_then(|g| g.card.as_deref()) {
                 self.art.get(a, Size::Card);
             }
         }
@@ -1278,7 +1278,7 @@ impl App {
     fn tile(&mut self, p: &Painter, g: &Game, min: Pos2, w: f32, on: bool, named: bool) {
         let cover = Rect::from_min_size(min, vec2(w, w));
         p.rect(cover, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        match g.art.as_deref().and_then(|a| self.art.get(a, Size::Card)) {
+        match g.card.as_deref().and_then(|a| self.art.get(a, Size::Card)) {
             Some(t) => image(p, &t, fit(cover.shrink(1.0), t.size_vec2()), 7.0),
             None => {
                 let y = if named && g.score.is_some() { 40.0 } else { 14.0 };

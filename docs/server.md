@@ -126,7 +126,7 @@ the game off the list until it's played again, and keeps its save. A server with
 
 `file` is the name it gets on the device and `size` is in bytes. `next` is a path to the rest, left out on the last page.
 The first page has an `ETag` for the whole list; answer 304 when `If-None-Match` still matches, so an unchanged list costs
-nothing. A game that needs more than one file is offered as a folder, below, or left out.
+nothing. A game that needs more than one file is an arcade game or a folder, both below, or left out.
 
 A game that also plays in a browser can have `"cloud": "/play/GBA-…"`, the path of the page it plays on. Deck marks it with a
 cloud, and **Play** opens that page inside Deck. The path is on the server's own address, up to 200 letters, digits and
@@ -143,7 +143,22 @@ that before it deletes its own copy.
 Answer `Range: bytes=0-1048575` with 206 and that part of the file. Deck then fetches a game in several pieces at once, and
 carries on where it was after a bad connection. Without it, games still download, only slower.
 
+`GET {api}/games/{id}/cover` answers with a small picture of its box, as WebP, JPEG or PNG, about 640 pixels on its longest
+side, or 404. Deck shows it in lists, where it's far quicker than the full-size scans it finds by itself.
+
 A server without games answers 404 to the list.
+
+### Arcade games
+
+Arcade ids start with `ARC-`, `ARCADE-` or `NEOGEO-`, then the SHA-1 of the zip, and `file` is the name FinalBurn Neo knows
+the set by. Many need others beside them, such as `neogeo.zip`. `GET {api}/games/{id}/needs` lists those, in any order:
+
+```json
+{ "files": [{ "file": "neogeo.zip", "size": 1951000 }] }
+```
+
+`GET {api}/games/{id}/needs/{n}` answers with one of them, counted from 0, whole or in ranges as for any game. Deck skips the
+ones it already has.
 
 ### Games that are folders
 

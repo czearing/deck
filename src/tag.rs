@@ -703,6 +703,12 @@ fn wholes_here(db: &Connection, games: &[Offer]) -> Result<HashMap<String, usize
     Ok(out)
 }
 
+/// Whether a name can be a file's on any device, and only that.
+pub fn plain_name(name: &str) -> bool {
+    let bad = |c: char| c.is_control() || "/\\:*?\"<>|".contains(c);
+    !name.is_empty() && name.len() <= 240 && !name.contains(bad) && !name.starts_with('.') && !name.ends_with(['.', ' '])
+}
+
 /// The system of a game on offer, if Deck knows it and its name can be a file's on any device.
 fn offered(g: &Offer) -> Option<&'static str> {
     if let Some((shelf, name)) = &g.whole {
@@ -712,11 +718,12 @@ fn offered(g: &Offer) -> Option<&'static str> {
         let link = g.file.to_lowercase().ends_with(".lnk");
         return if safe && !link { system_in(&Path::new(shelf).join(name).join(&g.file)) } else { None };
     }
-    let bad = |c: char| c.is_control() || "/\\:*?\"<>|".contains(c);
-    if g.file.is_empty() || g.file.len() > 240 || g.file.contains(bad) || g.file.starts_with('.') || g.file.ends_with(['.', ' ']) || g.size <= 0 {
+    if !plain_name(&g.file) || g.size <= 0 {
         return None;
     }
     let (sys, sum) = g.id.split_once('-')?;
+    // A server can tell the boards apart.
+    let sys = if matches!(sys, "ARCADE" | "NEOGEO") { "ARC" } else { sys };
     let plain = sum.len() <= 64 && !sum.is_empty() && sum.bytes().all(|b| b.is_ascii_alphanumeric());
     system(sys).map(|s| s.id).filter(|id| plain && *id == sys && !["STEAM", pc::ID].contains(id))
 }
@@ -970,17 +977,31 @@ fn fetch(db: &mut Connection, id: u32, from: &str, name: &str, dir: &Path, mut s
     let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
     std::fs::create_dir_all(dir).context("Couldn't make a folder for it")?;
     let to = dir.join(file_name(from));
-    anyhow::ensure!(!to.exists(), "A file with this name is already on this device");
-    let part = dir.join(format!("{}.part", file_name(from)));
-    let how = pull(&server, name, &[(part.clone(), size as u64)], &mut step).and_then(|all| {
-        if all {
-            std::fs::rename(&part, &to)?;
+    // Arcade games share files such as a board's BIOS, so ones already here are used, and stay when a game goes.
+    let arcade = dir.ends_with("ARC");
+    let shared = arcade && to.metadata().is_ok_and(|m| m.len() == size as u64);
+    anyhow::ensure!(shared || !to.exists(), "A file with this name is already on this device");
+    let needs = if arcade { server.needs(name)? } else { vec![] };
+    let needs = needs.into_iter().enumerate().map(|(i, (file, n))| (format!("{name}/needs/{i}"), dir.join(file), n));
+    let mut left: Vec<(String, PathBuf, u64)> = needs.filter(|f| !f.1.exists()).collect();
+    // The game goes last, so it isn't there until all it needs is.
+    if !shared {
+        left.push((name.into(), to.clone(), size as u64));
+    }
+    let (total, mut done) = (left.iter().map(|f| f.2).sum::<u64>() as f32, 0);
+    for (name, to, n) in &left {
+        let part = dir.join(format!("{}.part", file_name(&to.to_string_lossy())));
+        let how = pull(&server, name, &[(part.clone(), *n)], &mut |f| step((done as f32 + f * *n as f32) / total)).and_then(|all| {
+            if all {
+                std::fs::rename(&part, to)?;
+            }
+            Ok(all)
+        });
+        if !matches!(how, Ok(true)) {
+            let _ = std::fs::remove_file(&part);
+            return how;
         }
-        Ok(all)
-    });
-    if !matches!(how, Ok(true)) {
-        let _ = std::fs::remove_file(&part);
-        return how;
+        done += n;
     }
     landed(db, id, from, &to, size as u64)?;
     Ok(true)

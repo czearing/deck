@@ -616,7 +616,7 @@ impl App {
             p.add(fade);
         }
         let cover = Rect::from_min_size(pos2(full.left() + GUTTER, top + 40.0), COVER);
-        let small = g.art.as_deref().and_then(|a| self.art.get(a, Size::Card));
+        let small = g.card.as_deref().and_then(|a| self.art.get(a, Size::Card));
         let art = if let Some(t) = g.art.as_deref().and_then(|a| self.art.get(a, Size::Full)).or(small) {
             let r = fit(cover, t.size_vec2());
             let r = r.translate(cover.min - r.min);
