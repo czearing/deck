@@ -2,7 +2,7 @@
 //! program in it is one game, and is described as the game it's a port of when it's named after one.
 use crate::emu::{self, Ready};
 use crate::guide::key;
-use crate::{tag, versions};
+use crate::{tag, versions, whole};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,11 @@ fn kind(path: &Path) -> Option<usize> {
     KINDS.iter().position(|k| *k == ext)
 }
 
+/// Whether this device can start it by itself.
+pub fn runs(path: &Path) -> bool {
+    kind(path).is_some()
+}
+
 /// A program that reports crashes, which can outlive its game.
 pub fn crash(path: &Path) -> bool {
     let name = low(path.file_stem());
@@ -66,6 +71,9 @@ fn shelf(roots: &[PathBuf], dir: &Path) -> bool {
 
 /// The folder that's a game's own, if it has one.
 fn folder(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    if let Some(dir) = whole::of(path) {
+        return Some(dir);
+    }
     let mut dir = path.parent()?;
     while !shelf(roots, dir) && INNER.contains(&low(dir.file_name()).as_str()) {
         dir = dir.parent()?;

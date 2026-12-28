@@ -69,6 +69,18 @@ If a game was saved in two places, Deck asks which to use. The last few replaced
 The server's games show up in your library, and take no space until you download them. Any server that answers
 [a few simple requests](docs/server.md) works.
 
+**Put a game on your server** — for games that are a whole folder, such as a recompilation or a DRM-free PC game. Only the
+server's admins can, and it never replaces a game.
+
+```
+deck add "My Game" --to Switch --run recomp/game.exe
+```
+
+`--to` is any folder on the server and `--run` is the file that starts the game. The folder goes up as it is, whatever is in it,
+and other devices download all of it. If it stops halfway, run it again to go on. `--saves <folder>` says where the game keeps
+its saves, if Deck doesn't find them by itself. What starts a game is kept in a `deck.txt` in its folder, as
+`run = recomp/game.exe`, so you can also copy a folder to the server yourself and write that.
+
 **Saves** — With a server connected, these are synced:
 
 - **PC games, ports and other programs.** The first time you close one, Deck finds the folder it saved in and tells you.

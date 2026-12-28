@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod add;
 mod art;
 mod cloud;
 mod db;
@@ -24,6 +25,7 @@ mod ui;
 mod update;
 mod versions;
 mod web;
+mod whole;
 #[cfg(windows)]
 mod xbox;
 
@@ -47,6 +49,7 @@ fn main() -> Result<()> {
         }
         ["pack", to] => println!("{} releases", db::pack(&db::open(&data)?, Path::new(to))?),
         ["boot", how @ ("on" | "off" | "shell")] => device::boot(how)?,
+        ["add", ..] => add::main(&data, &args[1..]),
         ["version"] => println!("{}", update::version()),
         ["play", system, core, bios, rom, ref more @ ..] => {
             ui::play::open(&data, system, Path::new(core), Path::new(bios), Path::new(rom), more.contains(&"--window"))?

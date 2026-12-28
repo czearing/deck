@@ -2,12 +2,12 @@
 //! untagged ones by content hash, so it can stop anywhere and carry on next time.
 use crate::db::sort_key;
 use crate::server::{self, Fail, Offer, Server};
-use crate::{cloud, guide, pc, versions};
-use anyhow::{Context, Result};
+use crate::{cloud, guide, pc, versions, whole};
+use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
@@ -151,6 +151,29 @@ fn system_of(path: &Path, by_ext: &HashMap<&str, Vec<&'static System>>) -> Optio
             all.iter().copied().find(|s| s.owns(name))
         })
         .filter(|s| s.id != "ARC" || !path.file_stem().and_then(|n| n.to_str()).is_some_and(|n| BOARDS.contains(&n)))
+}
+
+fn endings() -> &'static HashMap<&'static str, Vec<&'static System>> {
+    static ALL: std::sync::OnceLock<HashMap<&str, Vec<&System>>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let mut all: HashMap<&str, Vec<&'static System>> = HashMap::new();
+        SYSTEMS.iter().for_each(|s| s.exts.iter().for_each(|e| all.entry(e).or_default().push(s)));
+        all
+    })
+}
+
+/// What a folder's own game is for, if this device can tell what to do with it.
+pub fn system_in(run: &Path) -> Option<&'static str> {
+    if pc::runs(run) { Some(pc::ID) } else { system_of(run, endings()).map(|s| s.id) }
+}
+
+/// What to call a folder's own game. A program's folder is told apart from other versions of the game as any port is.
+fn name_in(data: &Path, run: &str, system: &str) -> (String, Option<String>) {
+    if system == pc::ID {
+        let pc::Name { title, edition, .. } = pc::name(data, run);
+        return (title, edition);
+    }
+    split_name(whole::of(Path::new(run)).as_deref().and_then(Path::file_name).and_then(|n| n.to_str()).unwrap_or(run))
 }
 
 /// Arcade boards' own files, which sit beside the games that need them.
@@ -486,10 +509,7 @@ fn forget(db: &Connection, root: &Path, local: bool, met: &Met) -> Result<usize>
 /// Lists new and changed files and forgets missing ones, first on this device and then in `sources`. A folder that
 /// isn't there (an unplugged drive) is left alone.
 pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Result<usize> {
-    let mut by_ext: HashMap<&str, Vec<&'static System>> = HashMap::new();
-    for s in SYSTEMS {
-        s.exts.iter().for_each(|e| by_ext.entry(e).or_default().push(s));
-    }
+    let by_ext = endings();
     let data = folder(db);
     let programs = pc::Seek::new(&data, roots);
     let changed_names = std::fs::metadata(data.join("ports.txt")).and_then(|m| m.modified()).map_or(0, secs);
@@ -517,8 +537,23 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
             };
             let path = entry.path();
             let is_dir = entry.file_type().is_dir();
+            // On its way here.
+            if is_dir && path.extension().is_some_and(|e| e == &whole::PART[1..]) {
+                all.skip_current_dir();
+                continue;
+            }
+            if let Some(run) = Some(path).filter(|_| local && is_dir && entry.depth() > 0).and_then(whole::run) {
+                all.skip_current_dir();
+                if let (Some(system), Some(p), Ok(meta)) = (system_in(&run), run.to_str(), run.metadata()) {
+                    let name = Some(name_in(&data, p, system));
+                    let modified = meta.modified().map_or(0, secs);
+                    let modified = if system == pc::ID { modified.max(changed_names) } else { modified };
+                    some.push(File { path: p.into(), name, system, size: meta.len() as i64, modified });
+                }
+                continue;
+            }
             if local {
-                let game = programs.at(root, path, is_dir, |f| system_of(f, &by_ext).is_some());
+                let game = programs.at(root, path, is_dir, |f| system_of(f, by_ext).is_some());
                 if is_dir && (game.is_some() || path.extension().is_some_and(|e| e == "app")) {
                     all.skip_current_dir();
                 }
@@ -532,7 +567,7 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
             if !entry.file_type().is_file() || path.file_name().and_then(|n| n.to_str()).is_none_or(later_disc) {
                 continue;
             }
-            let Some(system) = system_of(path, &by_ext) else { continue };
+            let Some(system) = system_of(path, by_ext) else { continue };
             let (Ok(meta), Some(p)) = (entry.metadata(), path.to_str()) else { continue };
             let size = meta.len() as i64;
             // Already downloaded, or put on the device by hand.
@@ -577,11 +612,23 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
             have.insert(mark(file_name(r.get_ref(0)?.as_str()?), r.get(1)?), r.get(2)?);
         }
     }
+    let data = folder(db);
     let (mut met, mut changed) = (Met::default(), 0);
     loop {
         let (mut some, mut twins) = (Vec::new(), Vec::new());
+        let same = wholes_here(db, &page.games)?;
         for g in page.games {
             let Some(system) = offered(&g) else { continue };
+            if let Some((shelf, name)) = &g.whole {
+                if let Some(id) = same.get(&g.id) {
+                    twins.push((*id, g.id));
+                } else {
+                    let path = format!("{}/{}/{shelf}/{name}/{}", server.door.address, g.id, g.file);
+                    let name = Some(name_in(&data, &path, system));
+                    some.push(File { path, name, system, size: g.size, modified: 0 });
+                }
+                continue;
+            }
             match have.get(&mark(&g.file, g.size)) {
                 Some(id) => twins.push((*id, g.id)),
                 None => {
@@ -620,8 +667,41 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
     Ok(changed)
 }
 
+/// The games on this device that are the same whole folders as ones on offer, by the ids of those.
+fn wholes_here(db: &Connection, games: &[Offer]) -> Result<HashMap<String, usize>> {
+    let mut by_file: HashMap<String, Vec<(String, &str)>> = HashMap::new();
+    for g in games {
+        if let Some((_, name)) = &g.whole {
+            let end = format!("/{name}/{}", g.file).to_lowercase();
+            by_file.entry(file_name(&end).into()).or_default().push((end, &g.id));
+        }
+    }
+    let mut out = HashMap::new();
+    if by_file.is_empty() {
+        return Ok(out);
+    }
+    let mut q = db.prepare("SELECT path,id FROM game WHERE local=1")?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let path = r.get_ref(0)?.as_str()?.to_lowercase();
+        let Some(all) = by_file.get(file_name(&path)) else { continue };
+        let path = path.replace('\\', "/");
+        for (_, id) in all.iter().filter(|(end, _)| path.ends_with(end)) {
+            out.insert(id.to_string(), r.get(1)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The system of a game on offer, if Deck knows it and its name can be a file's on any device.
 fn offered(g: &Offer) -> Option<&'static str> {
+    if let Some((shelf, name)) = &g.whole {
+        let id = g.id.strip_prefix("FOLDER-").is_some_and(|sum| sum.len() == 40 && sum.bytes().all(|b| b.is_ascii_hexdigit()));
+        let safe = id && whole::shelf(shelf) && whole::shelf(name) && whole::inside(&g.file) && g.size > 0;
+        // A shortcut leads to something on whoever's device it's from.
+        let link = g.file.to_lowercase().ends_with(".lnk");
+        return if safe && !link { system_in(&Path::new(shelf).join(name).join(&g.file)) } else { None };
+    }
     let bad = |c: char| c.is_control() || "/\\:*?\"<>|".contains(c);
     if g.file.is_empty() || g.file.len() > 240 || g.file.contains(bad) || g.file.starts_with('.') || g.file.ends_with(['.', ' ']) || g.size <= 0 {
         return None;
@@ -637,6 +717,9 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
     let (from, system): (String, String) =
         db.query_row("SELECT path,system FROM game WHERE id=? AND local=0", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if let Some(name) = server::id_in(&from) {
+        if whole::of(Path::new(&from)).is_some() {
+            return fetch_whole(db, id, &from, name, root, step);
+        }
         return fetch(db, id, &from, name, &root.join(&system), step);
     }
     let from_at = Path::new(&from);
@@ -694,14 +777,17 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
     Ok(true)
 }
 
-/// Fetches a file in pieces, several at once if its server can. False if `step` stopped it.
-fn pull(server: &Server, name: &str, part: &Path, size: u64, step: &mut impl FnMut(f32) -> bool) -> Result<bool> {
+/// Fetches a game's files in pieces, several at once if its server can. False if `step` stopped it.
+fn pull(server: &Server, name: &str, files: &[(PathBuf, u64)], step: &mut impl FnMut(f32) -> bool) -> Result<bool> {
     const FULL: &str = "Couldn't save it. Is this device full?";
     const CUT: &str = "The download was interrupted";
     let final_no = |e: &Fail| matches!(e, Fail::Key | Fail::Barred | Fail::Never | Fail::Stale);
     let line = server::line();
+    let size: u64 = files.iter().map(|f| f.1).sum();
     let piece = (size / server::PIECES as u64).clamp(512 << 10, 8 << 20);
-    std::fs::File::create(part).and_then(|f| f.set_len(size)).context(FULL)?;
+    for (at, size) in files {
+        std::fs::File::create(at).and_then(|f| f.set_len(*size)).context(FULL)?;
+    }
     let mut tries = 0;
     let first = loop {
         match server.part(&line, name, 0, piece.min(size)) {
@@ -718,8 +804,7 @@ fn pull(server: &Server, name: &str, part: &Path, size: u64, step: &mut impl FnM
     // Fills one piece, carrying on from where it was if the connection drops or goes quiet.
     let fill = |mut at: u64, mut got: Option<server::Part>| -> Result<()> {
         let to = (at + piece).min(size);
-        let mut out = std::fs::OpenOptions::new().write(true).open(part).context(FULL)?;
-        out.seek(SeekFrom::Start(at))?;
+        let mut out = whole::Spread::new(files);
         let (mut buf, mut tries) = (vec![0u8; 64 << 10], 0);
         while at < to && !quit.load(Relaxed) {
             let had = at;
@@ -735,7 +820,7 @@ fn pull(server: &Server, name: &str, part: &Path, size: u64, step: &mut impl FnM
                             skip -= n as u64;
                             continue;
                         }
-                        out.write_all(&buf[..n]).context(FULL)?;
+                        out.write(at, &buf[..n]).context(FULL)?;
                         at += n as u64;
                         done.fetch_add(n as u64, Relaxed);
                     }
@@ -783,20 +868,101 @@ fn pull(server: &Server, name: &str, part: &Path, size: u64, step: &mut impl FnM
     if done.load(Relaxed) < size {
         return Ok(false);
     }
-    std::fs::OpenOptions::new().write(true).open(part)?.sync_all()?;
+    for (at, _) in files.iter().filter(|f| f.1 > 1 << 20 || files.len() == 1) {
+        std::fs::OpenOptions::new().write(true).open(at)?.sync_all()?;
+    }
     Ok(true)
+}
+
+fn server_of(db: &Connection, from: &str) -> Result<Server> {
+    let server = server::get(&folder(db)).filter(|s| from.starts_with(&format!("{}/", s.door.address)));
+    server.context("Sign in to its server first, in Power → Your server")
+}
+
+/// Downloads a game that's a whole folder.
+fn fetch_whole(db: &mut Connection, id: u32, from: &str, name: &str, root: &Path, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
+    const THERE: &str = "A folder with this name is already on this device";
+    let server = server_of(db, from)?;
+    let away = whole::of(Path::new(from)).context("It has no folder")?;
+    let own = |p: &Path| p.file_name().and_then(|n| n.to_str()).filter(|n| whole::shelf(n)).map(str::to_string);
+    let (folder, shelf) = own(&away).zip(away.parent().and_then(own)).context("Its folder can't have that name")?;
+    let run = from.strip_prefix(&format!("{}/", away.display())).context("Nothing in it can be started")?;
+    let dir = root.join(shelf);
+    let (to, part) = (dir.join(&folder), dir.join(format!(".{folder}{}", whole::PART)));
+    ensure!(!to.join(whole::MARK).exists() && !whole::join(&to, run).exists(), THERE);
+    let files = server.files(name)?;
+    let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
+    let same = files.iter().any(|f| f.0 == run) && files.iter().map(|f| f.1 as u128).sum::<u128>() == size as u128;
+    ensure!(same, "This game changed on your server. Choose Power → Look for new games");
+    let _ = std::fs::remove_dir_all(&part);
+    let mut get = || -> Result<bool> {
+        let new: Vec<(PathBuf, u64)> = files.iter().map(|f| (whole::join(&part, &f.0), f.1)).collect();
+        for (at, _) in &new {
+            std::fs::create_dir_all(at.parent().unwrap_or(&part)).context("Couldn't make a folder for it")?;
+        }
+        if !pull(&server, name, &new, &mut step)? {
+            return Ok(false);
+        }
+        // What's left there from before is the player's, such as saves, so it stays. What starts it goes last, so it
+        // isn't there until all of it is.
+        let mut kept = Vec::new();
+        for last in [false, true] {
+            for (rel, _) in files.iter().filter(|f| (f.0 == run) == last) {
+                let at = whole::join(&to, rel);
+                if at.exists() {
+                    kept.push(rel.as_str());
+                } else {
+                    std::fs::create_dir_all(at.parent().unwrap_or(&to))?;
+                    std::fs::rename(whole::join(&part, rel), at).context("Couldn't put it in its folder")?;
+                }
+            }
+        }
+        #[cfg(unix)]
+        std::fs::set_permissions(whole::join(&to, run), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        whole::write(&to, run, &kept)?;
+        Ok(true)
+    };
+    let how = get();
+    let _ = std::fs::remove_dir_all(&part);
+    if matches!(how, Ok(true)) {
+        let run = whole::join(&to, run);
+        landed(db, id, from, &run, run.metadata()?.len())?;
+    }
+    how
+}
+
+/// Deletes the files of a whole folder that came from the server and haven't changed since. Its saves can be in there.
+fn remove_whole(db: &Connection, id: u32, path: &Path, origin: &str, name: &str) -> Result<()> {
+    let files = server_of(db, origin)?.files(name)?;
+    let dir = whole::of(path).context("Its deck.txt is gone, so Deck can't tell what's the game's. Delete its folder yourself.")?;
+    let kept = whole::kept(&dir)?;
+    let landed = dir.join(whole::MARK).metadata()?.modified()?;
+    std::fs::remove_file(path).context("Couldn't delete it. Is it still running?")?;
+    for (rel, size) in files.iter().filter(|f| !kept.contains(&f.0)) {
+        let at = whole::join(&dir, rel);
+        if at.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == *size && m.modified().is_ok_and(|t| t <= landed)) {
+            let _ = std::fs::remove_file(at);
+        }
+    }
+    std::fs::remove_file(dir.join(whole::MARK))?;
+    // Only empty ones go.
+    for d in walkdir::WalkDir::new(&dir).contents_first(true).into_iter().flatten().filter(|d| d.file_type().is_dir()) {
+        let _ = std::fs::remove_dir(d.path());
+    }
+    gone(db, id, origin, 0)?;
+    db.execute("UPDATE game SET size=? WHERE id=?", params![files.iter().map(|f| f.1 as i64).sum::<i64>(), id])?;
+    Ok(())
 }
 
 /// Downloads a game from the player's server.
 fn fetch(db: &mut Connection, id: u32, from: &str, name: &str, dir: &Path, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
-    let server = server::get(&folder(db)).filter(|s| from.starts_with(&format!("{}/", s.door.address)));
-    let server = server.context("Sign in to its server first, in Power → Your server")?;
+    let server = server_of(db, from)?;
     let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
     std::fs::create_dir_all(dir).context("Couldn't make a folder for it")?;
     let to = dir.join(file_name(from));
     anyhow::ensure!(!to.exists(), "A file with this name is already on this device");
     let part = dir.join(format!("{}.part", file_name(from)));
-    let how = pull(&server, name, &part, size as u64, &mut step).and_then(|all| {
+    let how = pull(&server, name, &[(part.clone(), size as u64)], &mut step).and_then(|all| {
         if all {
             std::fs::rename(&part, &to)?;
         }
@@ -834,6 +1000,9 @@ pub fn remove(db: &Connection, id: u32) -> Result<()> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if let Some(name) = server::id_in(&origin) {
+        if whole::of(Path::new(&origin)).is_some() {
+            return remove_whole(db, id, Path::new(&path), &origin, name);
+        }
         let server = server::get(&folder(db)).context("Sign in to its server first, so you can get it back")?;
         server.has(name)?;
         std::fs::remove_file(&path).context("Couldn't delete its file")?;
@@ -886,7 +1055,7 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
     // Read outside the transaction, so a slow drive doesn't hold up the library.
     let read: Vec<_> = todo
         .iter()
-        .map(|(_, p, sys, local, _)| if let Some((_, sum)) = server::id_in(p).and_then(|id| id.split_once('-')) {
+        .map(|(_, p, sys, local, _)| if let Some((_, sum)) = server::id_in(p).and_then(|id| id.split_once('-')).filter(|id| id.0 != "FOLDER") {
             vec![sum.to_uppercase()]
         } else if *local && sys != pc::ID { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
         .collect();

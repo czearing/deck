@@ -1,9 +1,10 @@
 //! The player's own server: finding it, signing in to it, and asking it for saves and games. Any server that answers as
 //! `docs/server.md` says will do.
-use crate::tag;
+use crate::{tag, whole};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -67,6 +68,8 @@ pub struct Offer {
     pub id: String,
     pub file: String,
     pub size: i64,
+    /// The folder it's in and its own, when it's a whole folder. `file` is then the one in there to start.
+    pub whole: Option<(String, String)>,
 }
 
 pub struct Offers {
@@ -87,6 +90,11 @@ pub struct Part {
 /// Connections for a download, kept open between its pieces. One that goes quiet is soon given up for a new one.
 pub fn line() -> ureq::Agent {
     web().timeout_read(Duration::from_secs(4)).max_idle_connections_per_host(PIECES).redirects(0).build()
+}
+
+/// Connections for sending a game.
+pub fn up() -> ureq::Agent {
+    web().timeout_read(Duration::from_secs(120)).max_idle_connections_per_host(PIECES).redirects(0).build()
 }
 
 fn web() -> ureq::AgentBuilder {
@@ -245,9 +253,9 @@ pub fn forget(db: &Connection, address: &str) -> Result<()> {
     Ok(())
 }
 
-/// The id in a game's place in the library, `https://host/<id>/<file>`, if it's on a server.
+/// The id in a game's place in the library, `https://host/<id>/…`, if it's on a server.
 pub fn id_in(path: &str) -> Option<&str> {
-    path.contains("://").then(|| path.rsplit('/').nth(1)).flatten().filter(|id| id.contains('-'))
+    path.split_once("://")?.1.split('/').nth(1).filter(|id| id.contains('-'))
 }
 
 impl Server {
@@ -310,7 +318,10 @@ impl Server {
         }
         let tag = res.header("etag").map(str::to_string);
         let v: Value = serde_json::from_slice(&read(res)?)?;
-        let one = |g: &Value| Some(Offer { id: g["id"].as_str()?.into(), file: g["file"].as_str()?.into(), size: g["size"].as_i64()? });
+        let one = |g: &Value| {
+            let s = |k: &str| g[k].as_str().map(str::to_string);
+            Some(Offer { id: s("id")?, file: s("file")?, size: g["size"].as_i64()?, whole: s("in").zip(s("folder")) })
+        };
         let games = v["games"].as_array().context("The server's list has no games in it")?.iter().filter_map(one).collect();
         Ok(Some(Offers { games, next: v["next"].as_str().map(Into::into), tag }))
     }
@@ -323,6 +334,38 @@ impl Server {
         let size = if some { res.header("content-range").and_then(|r| r.rsplit('/').next()) } else { res.header("content-length") };
         let size = size.and_then(|n| n.parse().ok());
         Ok(Part { some, from: if some { from } else { 0 }, size, body: res.into_reader() })
+    }
+
+    /// What a game that's a whole folder is made of, in the order its bytes come. Nothing in it can land elsewhere.
+    pub fn files(&self, id: &str) -> Result<Vec<(String, u64)>> {
+        let res = self.call("GET", &format!("/games/{id}/files"), &[], None, 60).map_err(|e| anyhow::anyhow!(lost(&e)))?;
+        let v: Value = serde_json::from_slice(&read(res)?)?;
+        let one = |f: &Value| Some((f["path"].as_str()?.to_string(), f["size"].as_u64()?));
+        let all: Option<Vec<_>> = v["files"].as_array().and_then(|l| l.iter().map(one).collect());
+        let all = all.context("The server left out what's in this game")?;
+        whole::check(&all)?;
+        Ok(all)
+    }
+
+    /// Starts sending a folder, or goes on with it: the upload's id, how big its pieces are, and the ones already there.
+    pub fn begin(&self, line: &ureq::Agent, to: &str, name: &str, run: &str, files: &[(String, u64)], stamp: &str) -> Result<(String, u64, HashSet<u64>), Fail> {
+        let files: Vec<Value> = files.iter().map(|(p, n)| json!({ "path": p, "size": n })).collect();
+        let ask = json!({ "in": to, "folder": name, "run": run, "files": files, "stamp": stamp }).to_string();
+        let v: Value = serde_json::from_slice(&read(self.call_on(line, "POST", "/uploads", &[], Some(ask.as_bytes()), 0)?)?)?;
+        let id = text(&v, "id")?;
+        let piece = v["piece"].as_u64().filter(|n| (1 << 16..=64 << 20).contains(n)).context("The server left out how to send it")?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Fail::Other("the server's answer made no sense".into()));
+        }
+        Ok((id, piece, v["have"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect()))
+    }
+
+    pub fn put(&self, line: &ureq::Agent, id: &str, n: u64, body: &[u8]) -> Result<(), Fail> {
+        self.call_on(line, "PUT", &format!("/uploads/{id}/{n}"), &[], Some(body), 0).map(drop)
+    }
+
+    pub fn finish(&self, line: &ureq::Agent, id: &str) -> Result<(), Fail> {
+        self.call_on(line, "POST", &format!("/uploads/{id}"), &[], Some(b"{}"), 0).map(drop)
     }
 
     pub fn has(&self, id: &str) -> Result<()> {

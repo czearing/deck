@@ -15,6 +15,10 @@ Only the first request is at a fixed address. The rest are under the `api` it na
 | `PUT {api}/saves/{id}`   | Sends a save                                    |
 | `GET {api}/games`        | Lists games. Optional                           |
 | `GET {api}/games/{id}`   | Downloads a game. Optional                      |
+| `GET {api}/games/{id}/files` | Lists what's in a game that's a folder. Optional |
+| `POST {api}/uploads`     | Starts adding a game. Optional, admins only     |
+| `PUT {api}/uploads/{id}/{n}` | Sends a piece of it                         |
+| `POST {api}/uploads/{id}` | Finishes it                                    |
 
 ## Finding the server
 
@@ -95,7 +99,7 @@ answer 413 to bigger ones.
 
 `file` is the name it gets on the device and `size` is in bytes. `next` is a path to the rest, left out on the last page.
 The first page has an `ETag` for the whole list; answer 304 when `If-None-Match` still matches, so an unchanged list costs
-nothing. Leave out games that need more than one file.
+nothing. A game that needs more than one file is offered as a folder, below, or left out.
 
 `GET {api}/games/{id}` answers with the file, exactly `size` bytes long. `HEAD` does the same without the file: Deck asks
 that before it deletes its own copy.
@@ -104,3 +108,44 @@ Answer `Range: bytes=0-1048575` with 206 and that part of the file. Deck then fe
 carries on where it was after a bad connection. Without it, games still download, only slower.
 
 A server without games answers 404 to the list.
+
+### Games that are folders
+
+Some games are a whole folder, such as a PC game. They're listed with the folder they're in and their own:
+
+```json
+{ "id": "FOLDER-…", "file": "recomp/game.exe", "size": 9626175, "in": "Switch", "folder": "My Game" }
+```
+
+The id is `FOLDER-` and 40 hex digits that stay the same for that game. `file` is the one that starts it, with `/` between
+folders, and `size` is that of all its files together. `GET {api}/games/{id}/files` lists those:
+
+```json
+{ "files": [{ "path": "original/game.nsp", "size": 3000 }, { "path": "recomp/game.exe", "size": 9623175 }] }
+```
+
+`GET {api}/games/{id}` then answers with their bytes one after another in that order, whole or in ranges as for any game.
+Deck refuses a list with a path that could lead out of the game's folder.
+
+## Adding games
+
+`deck add` sends a folder to the server. What's in it runs on other people's devices, so take it only from an account that
+runs the server, check that on every request, and answer 403 to anyone else.
+
+1. `POST {api}/uploads` with the same fields as above:
+
+   ```json
+   { "in": "Switch", "folder": "My Game", "run": "recomp/game.exe", "files": [{ "path": "…", "size": 3000 }], "stamp": "…" }
+   ```
+
+   It answers `{ "id": "…", "piece": 8388608, "have": [0, 1] }`: how many bytes a piece is, and the ones already there. The
+   same request again goes on with the same upload. `stamp` changes when the files do.
+
+2. `PUT {api}/uploads/{id}/{n}` for every other piece, counted from 0, of all the files' bytes one after another. The last is
+   shorter. It answers 204.
+
+3. `POST {api}/uploads/{id}` puts the game in the library, or answers 400 if a piece is missing.
+
+Answer 409 when there's a game with that name already, 413 when there's no room, and 404 if the server doesn't take games.
+Don't trust any name: refuse `..`, `\`, `:`, control characters, names Windows keeps for devices, and folders of the
+server's own. Keep a game out of the library until all of it is there.
