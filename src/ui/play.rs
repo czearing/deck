@@ -90,13 +90,29 @@ impl Playing {
         }
         // Some cores can only take a state once they've run.
         g.core.run(true, false);
+        let mut back = false;
         if let Ok((sum, disc, state)) = g.read("auto") {
             // A save from elsewhere is newer than where this device left off.
             if sum == g.sum() {
-                g.take(disc, &state);
+                back = g.take(disc, &state);
             }
         }
+        if !back {
+            g.skip();
+        }
         Ok(g)
+    }
+
+    /// Hurries through the dark, silent start some games have, which looks like they're stuck.
+    fn skip(&mut self) {
+        let from = Instant::now();
+        for _ in 0..(self.core.fps * 20.0) as u32 {
+            let dark = libretro::with(|h| h.frame.dark() && std::mem::take(&mut h.sound).iter().all(|s| s.abs() < 64));
+            if !dark || from.elapsed() > Duration::from_secs(3) {
+                return;
+            }
+            self.core.run(true, true);
+        }
     }
 
     fn file(&self, ext: &str) -> PathBuf {

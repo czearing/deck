@@ -85,6 +85,15 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Nothing but black.
+    pub fn dark(&self) -> bool {
+        match self.pixels {
+            // The fourth byte is unused, and can hold anything.
+            Pixels::Xrgb8888 => self.data.chunks_exact(4).all(|p| p[..3] == [0; 3]),
+            _ => self.data.iter().all(|b| *b == 0),
+        }
+    }
+
     pub fn rgba(&self) -> Vec<u8> {
         let wide = |v: u16, n: u32| (v as u32 * 255 / ((1 << n) - 1)) as u8;
         match self.pixels {
