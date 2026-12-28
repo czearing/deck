@@ -55,12 +55,23 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
                 }
                 steam_was = now;
             }
-            match crate::cloud::catch_up(&data, &db) {
-                Err(crate::cloud::Fail::Key) => say(Told::Note(server::AGAIN.into())),
-                Err(crate::cloud::Fail::Other(e)) => eprintln!("saves: {e}"),
-                _ => {}
-            }
+            let meet = |db: &rusqlite::Connection, all: bool| {
+                match crate::history::sync(&data, db, all) {
+                    Ok(true) => say(Told::Changed),
+                    Err(server::Fail::Other(e)) => eprintln!("history: {e}"),
+                    _ => {}
+                }
+                match crate::cloud::catch_up(&data, db) {
+                    Ok(0) => {}
+                    Ok(1) => say(Told::Note("A game was also saved elsewhere. Pick a save when you next play it.".into())),
+                    Ok(n) => say(Told::Note(format!("{n} games were also saved elsewhere. Pick a save when you next play each."))),
+                    Err(server::Fail::Key) => say(Told::Note(server::AGAIN.into())),
+                    Err(server::Fail::Other(e)) => eprintln!("saves: {e}"),
+                    _ => {}
+                }
+            };
             if matches!(c, Check::Steam) {
+                meet(&db, false);
                 return Ok(());
             }
             let (roots, sources) = (tag::roots(&data), tag::sources(&data));
@@ -86,6 +97,8 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
             if found > 0 {
                 say(Told::Changed);
             }
+            // Only now are the server's games here to say when they were played.
+            meet(&db, true);
             let mut told = Instant::now();
             let mut left: u32 = db.query_row("SELECT count(*) FROM game WHERE state=0", [], |r| r.get(0))?;
             while left > 0 {

@@ -189,6 +189,8 @@ unsafe extern "C" fn environment(what: c_uint, data: *mut c_void) -> bool {
                 // "What it's called; usual|other|other"
                 let (key, all) = (text((*at).key), text((*at).value).to_string_lossy().into_owned());
                 let usual = all.split_once("; ").map_or("", |v| v.1).split('|').next().unwrap_or("");
+                // A frame around the game only makes it smaller.
+                let usual = if key.as_bytes() == b"mgba_sgb_borders" { "OFF" } else { usual };
                 host(|h| _ = h.options.entry(key).or_insert_with(|| CString::new(usual).unwrap_or_default()));
                 at = at.add(1);
             }

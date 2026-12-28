@@ -510,7 +510,8 @@ impl App {
             Spot::Remove => self.take_off(&g),
             Spot::Forget => {
                 self.say("Removed from Continue. Your save is kept.");
-                self.write(move |db| Ok(db.execute("UPDATE game SET played=0 WHERE id=?", [g.id])?), move |app, _| {
+                self.write(move |db| crate::history::forget(db, g.id), move |app, ()| {
+                    let _ = app.check.send(Check::Steam);
                     app.refresh(g.id);
                     app.relist();
                 });

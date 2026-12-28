@@ -134,12 +134,16 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
     let Some((e, program)) = suits.iter().filter(|e| opens(e, rom)).find_map(|e| Some((e, pick(e, &here)?))) else {
         return Ok(Err(choices(data, db, system)));
     };
+    let at = Path::new(rom);
+    let save = save(e, &all, data, &program, system, at);
     let mut core_at = String::new();
     if e.run.iter().any(|a| a == "{core}") {
-        let known = core_for(e, &all, system).with_context(|| format!("{} has no core for this system", e.name))?;
+        let mut known = core_for(e, &all, system).with_context(|| format!("{} has no core for this system", e.name))?;
+        if let Some(At::Own(p, _)) = &save {
+            known = crate::saves::core(p, known);
+        }
         core_at = core(&cores(e, &program, data)?, known)?.to_string_lossy().into_owned();
     }
-    let at = Path::new(rom);
     let fill = |a: &String| match a.as_str() {
         "{core}" => core_at.clone(),
         "{folder}" => at.parent().unwrap_or(at).to_string_lossy().into_owned(),
@@ -148,13 +152,12 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
         "{name}" => at.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         _ => a.replace("{rom}", rom),
     };
-    let save = save(e, &all, data, &program, system, at);
-    if let Some(At::File(to)) = save.as_ref().filter(|s| e.name == OWN && !s.path().exists()) {
+    if let Some(At::Own(to, _)) = save.as_ref().filter(|s| !s.path().exists()) {
         // Goes on from where another emulator left off.
         let others = suits.iter().filter(|o| o.name != OWN);
         let theirs = others.filter_map(|o| self::save(o, &all, data, &pick(o, &here)?, system, at)).filter_map(|s| match s {
             At::File(p) => Some(p).filter(|p| p.exists()),
-            At::Folder(..) => None,
+            _ => None,
         });
         if let Some(from) = theirs.max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok()) {
             std::fs::copy(from, to)?;
@@ -246,7 +249,11 @@ fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &st
     let time = |p: &PathBuf| p.metadata().ok()?.modified().ok();
     let newest = any.iter().filter(|p| time(p).is_some()).max_by_key(|p| time(p)).cloned();
     let made = |p: &PathBuf| e.saves.iter().any(|s| s.1.contains("{cores}")) || p.parent().is_some_and(Path::is_dir);
-    newest.or_else(|| any.into_iter().find(made)).map(At::File)
+    let at = newest.or_else(|| any.into_iter().find(made))?;
+    Some(match core_for(e, all, system).filter(|_| e.name == OWN) {
+        Some(core) => At::Own(at, core.into()),
+        None => At::File(at),
+    })
 }
 
 /// The folder RetroArch has a core keep saves in, which by default is named after the core.

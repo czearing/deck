@@ -59,7 +59,7 @@ impl App {
             std::thread::spawn(move || {
                 let how = db::open(&data).and_then(|db| {
                     let program = g.system == pc::ID;
-                    let how = if program { Ok(pc::ready(&g.path)?) } else { emu::ready(&data, &db, &g.system, &g.path)? };
+                    let mut how = if program { Ok(pc::ready(&g.path)?) } else { emu::ready(&data, &db, &g.system, &g.path)? };
                     let Ok(ready) = &how else { return Ok(Ok(how)) };
                     if server::get(&data).is_none() {
                         return Ok(Ok(how));
@@ -77,6 +77,10 @@ impl App {
                         Ok(Done::Clash(mine, theirs)) => return Ok(Err([mine, theirs])),
                         Err(Fail::Other(e)) => drop(tell.send(Told::Note(format!("This save couldn't be synced: {e}")))),
                         _ => {}
+                    }
+                    // What came may be from another core than what was here.
+                    if matches!(g.system.as_str(), "GB" | "GBC") {
+                        how = emu::ready(&data, &db, &g.system, &g.path)?;
                     }
                     Ok(Ok(how))
                 });
@@ -309,6 +313,8 @@ impl App {
             self.write(move |db| Ok(db.execute("UPDATE game SET played=unixepoch() WHERE id=?", [id])?), move |app, _| {
                 app.refresh(id);
                 app.relist();
+                // Other devices hear of it too.
+                let _ = app.check.send(Check::Steam);
             });
         }
         if let Some(r) = was.filter(|r| Some(r.id) != id) {

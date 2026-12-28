@@ -13,6 +13,8 @@ Only the first request is at a fixed address. The rest are under the `api` it na
 | `DELETE {api}/signin`    | Signs out                                       |
 | `GET {api}/saves/{id}`   | Fetches a save                                  |
 | `PUT {api}/saves/{id}`   | Sends a save                                    |
+| `GET {api}/played`       | Lists what was last played. Optional            |
+| `POST {api}/played`      | Adds to that list                               |
 | `GET {api}/games`        | Lists games. Optional                           |
 | `GET {api}/games/{id}`   | Downloads a game. Optional                      |
 | `GET {api}/games/{id}/files` | Lists what's in a game that's a folder. Optional |
@@ -83,8 +85,33 @@ the same without the save. An empty body means something is saved that only the 
 - `If-None-Match: *` for a first save
 
 It answers 204 with the new `ETag`, or 412 if the save there changed in the meantime. Deck then fetches it and lets the
-player pick. Take saves up to 64 MB, also for games the server doesn't have, and
+player pick. `Last-Modified` says when the save was made, which can be long before it's sent. Take saves up to 64 MB, also for games the server doesn't have, and
 answer 413 to bigger ones.
+
+### Where a game was left
+
+Deck's own player also keeps the exact place a game was left, a libretro state that only the same core can use. It only
+sends that to a server whose list of games played, below, has `"states": true`.
+
+- `PUT` then has `X-Core: mgba`, the core's name, and `X-State-Size`, how many bytes at the end of the body are the state,
+  gzipped. The save comes before it, and can be empty.
+- `GET` has `X-Core` with the core Deck plays that game on. If there's a state for it, answer in the same way, with
+  `X-State-Size`. If there's none, or it's another core's, answer with the save alone.
+
+A save and its state belong together: when a save comes without a state, drop the one before it.
+
+## Games played
+
+`GET {api}/played` lists what the player last played on any device, up to the last 1000 games, in Unix seconds:
+
+```json
+{ "states": true, "played": [{ "id": "GBA-…", "at": 1767225600 }] }
+```
+
+Answer 304 when `If-None-Match` still matches its `ETag`, as Deck asks whenever the player comes back to it.
+
+`POST {api}/played` adds to it, with the same `played`, and answers 204. Keep the later time of the two. An `at` of 0 takes
+the game off the list until it's played again, and keeps its save. A server without this answers 404.
 
 ## Games
 

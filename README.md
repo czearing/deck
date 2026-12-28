@@ -65,7 +65,7 @@ If one is matched wrongly, rename its folder to the game's title. With a server,
 **Your server** — go on from where you left off on any device, and download games from your own collection. Choose
 **Power → Your server**, type its address, then scan the code with your phone and sign in there. Deck fetches the newest
 save before a game starts, and sends yours while you play and when you close it. Without the server you play as usual, and saves go up once it's back.
-If a game was saved in two places, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
+What you last played is the same everywhere too. If a game was saved in two places, also before you connected, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
 The server's games show up in your library, and take no space until you download them. Any server that answers
 [a few simple requests](docs/server.md) works.
 
@@ -93,7 +93,9 @@ can't be synced, and neither can folders over 64 MB.
 
 Single files are synced for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
 TurboGrafx-16 and WonderSwan in Deck's own player and RetroArch, and for the cartridges mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX play.
-Save states aren't synced.
+
+In Deck's own player, the exact place you left a game goes with its save, so you go on right there. Save states you make
+yourself stay on this device.
 
 <details>
 <summary>Supported systems and library settings</summary>

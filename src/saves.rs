@@ -24,12 +24,46 @@ const PART: &str = "deck-part";
 /// What a save is made of: each file's name, what's in it and when it was written, in milliseconds.
 pub type Files = BTreeMap<String, (Vec<u8>, i64)>;
 
+/// What's sent of a save, and the core and size of the state at its end if it has one.
+type Packed<'a> = (Vec<u8>, Option<(&'a str, usize)>);
+
 /// Where a save is.
 #[derive(Clone, PartialEq, Debug)]
 pub enum At {
     File(PathBuf),
     /// The files in a folder, or only those right in it that fit a pattern.
     Folder(PathBuf, Option<String>),
+    /// One of Deck's own player, with where the game was left on this core. Either can be missing.
+    Own(PathBuf, String),
+}
+
+/// What the place a game was left at is called beside its save.
+pub const STATE: &str = "state";
+const MARK: &[u8] = b"DECK1";
+const STATE_MOST: u64 = 32 << 20;
+
+/// Where a game was left, for the save it goes with. One on a later disc only means something on this device.
+fn left(srm: &Path) -> Option<Vec<u8>> {
+    let auto = std::fs::read(srm.with_extension("auto")).ok()?;
+    let b = auto.strip_prefix(MARK).filter(|b| b.len() > 24)?;
+    let own: [u8; 20] = std::fs::read(srm).map(|s| Sha1::digest(s).into()).unwrap_or_default();
+    if b[..20] != own || b[20..24] != [0; 4] {
+        return None;
+    }
+    let mut state = Vec::new();
+    flate2::read::DeflateDecoder::new(&b[24..]).take(STATE_MOST).read_to_end(&mut state).ok()?;
+    Some(state).filter(|s| !s.is_empty())
+}
+
+/// The core a state is from. Deck used to play Game Boy games on another, and those go on there.
+fn made_on<'a>(srm: &Path, core: &'a str, state: &[u8]) -> &'a str {
+    let gb = srm.parent().and_then(Path::file_name).is_some_and(|d| d == "GB" || d == "GBC");
+    if core == "mgba" && gb && !matches!(state, [_, 0, 0x40, 0, ..]) { "gambatte" } else { core }
+}
+
+/// The core to play a game on so it goes on where it was left.
+pub fn core<'a>(srm: &Path, usual: &'a str) -> &'a str {
+    left(srm).map_or(usual, |s| made_on(srm, usual, &s))
 }
 
 /// The save of a game, or the one all games of a system share.
@@ -113,13 +147,13 @@ fn safe(name: &str) -> bool {
 impl At {
     pub fn path(&self) -> &Path {
         match self {
-            At::File(p) | At::Folder(p, _) => p,
+            At::File(p) | At::Folder(p, _) | At::Own(p, _) => p,
         }
     }
 
     fn fits(&self, name: &str) -> bool {
         match self {
-            At::File(_) => true,
+            At::File(_) | At::Own(..) => true,
             At::Folder(_, only) => {
                 wanted(name) && only.as_ref().is_none_or(|o| !name.contains('/') && emu::fits(&o.to_lowercase(), &name.to_lowercase()))
             }
@@ -158,6 +192,10 @@ impl At {
         let one = |m: &std::fs::Metadata| format!("{} {}", m.modified().map_or(0, millis), m.len());
         match self {
             At::File(p) => p.metadata().map_or(String::new(), |m| one(&m)),
+            At::Own(p, _) => {
+                let [save, auto] = [p.clone(), p.with_extension("auto")].map(|p| p.metadata().map_or(String::new(), |m| one(&m)));
+                if save.is_empty() && auto.is_empty() { save } else { format!("{save}|{auto}") }
+            }
             At::Folder(..) => match self.list() {
                 Ok(all) if !all.is_empty() => {
                     let all: String = all.iter().map(|(n, _, m)| format!("{n} {}\n", one(m))).collect();
@@ -172,6 +210,7 @@ impl At {
     pub fn time(&self) -> Option<SystemTime> {
         match self {
             At::File(p) => p.metadata().ok()?.modified().ok(),
+            At::Own(p, _) => [p.clone(), p.with_extension("auto")].iter().filter_map(|p| p.metadata().ok()?.modified().ok()).max(),
             At::Folder(..) => self.list().ok()?.iter().filter_map(|f| f.2.modified().ok()).max(),
         }
     }
@@ -195,15 +234,18 @@ impl At {
 
     fn once(&self) -> Result<Option<Files>> {
         let mut files = Files::new();
-        if let At::File(p) = self {
+        if let At::File(p) | At::Own(p, _) = self {
             match p.metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Ok(m) => {
                     ensure!(m.len() <= BIGGEST, "{} is too big for a save", p.display());
                     files.insert(String::new(), (std::fs::read(p)?, m.modified().map_or(0, millis)));
                 }
                 Err(e) => return Err(e.into()),
             }
+        }
+        if let Some(state) = matches!(self, At::Own(..)).then(|| left(self.path())).flatten() {
+            files.insert(STATE.into(), (state, 0));
         }
         for (name, path, about) in self.list()? {
             let data = std::fs::read(&path).with_context(|| format!("{} couldn't be read", path.display()))?;
@@ -214,6 +256,9 @@ impl At {
 
     /// Puts a save in place. If it can't all be written, what was there comes back.
     pub fn write(&self, new: &Files) -> Result<()> {
+        if let At::Own(srm, _) = self {
+            return own(srm, new.get(""), new.get(STATE));
+        }
         let old = self.read()?.unwrap_or_default();
         let to = |name: &str| if name.is_empty() { self.path().to_path_buf() } else { self.path().join(name) };
         let part = |p: &Path| p.with_file_name(format!("{}.{PART}", p.file_name().unwrap_or_default().to_string_lossy()));
@@ -256,9 +301,21 @@ impl At {
         done
     }
 
-    /// Reads what a server sent.
-    pub fn open(&self, bytes: Vec<u8>) -> Result<(Files, Value)> {
-        let At::Folder(..) = self else { return Ok((Files::from([(String::new(), (bytes, 0))]), Value::Null)) };
+    /// Reads what a server sent, of which the last `state` bytes are where the game was left.
+    pub fn open(&self, mut bytes: Vec<u8>, state: usize) -> Result<(Files, Value)> {
+        let At::Folder(..) = self else {
+            let mut files = Files::new();
+            if state > 0 {
+                let packed = bytes.split_off(bytes.len().checked_sub(state).context("the server's save is cut short")?);
+                let mut raw = Vec::new();
+                flate2::read::GzDecoder::new(&packed[..]).take(STATE_MOST).read_to_end(&mut raw)?;
+                files.insert(STATE.into(), (raw, 0));
+            }
+            if !bytes.is_empty() {
+                files.insert(String::new(), (bytes, 0));
+            }
+            return Ok((files, Value::Null));
+        };
         let (all, note) = unpack(&bytes)?;
         let had = !all.is_empty();
         let files: Files = all.into_iter().filter(|(n, _)| self.fits(n) && safe(n)).collect();
@@ -267,16 +324,27 @@ impl At {
     }
 
     /// What's sent to a server.
-    pub fn pack(&self, files: &Files, places: &Value) -> Result<Vec<u8>> {
-        if let (At::File(_), Some(f)) = (self, files.values().next()) {
-            return Ok(f.0.clone());
-        }
+    pub fn pack(&self, files: &Files, places: &Value) -> Result<Packed<'_>> {
+        let At::Folder(..) = self else {
+            let mut out = files.get("").map(|f| f.0.clone()).unwrap_or_default();
+            let (At::Own(srm, core), Some((state, _))) = (self, files.get(STATE)) else { return Ok((out, None)) };
+            let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(state)?;
+            let state_z = z.finish()?;
+            out.extend(&state_z);
+            return Ok((out, Some((made_on(srm, core, state), state_z.len()))));
+        };
+        Ok((self.zip(files, places)?, None))
+    }
+
+    /// All of a save in one file.
+    pub fn zip(&self, files: &Files, places: &Value) -> Result<Vec<u8>> {
         let times: Map<String, Value> = files.iter().map(|(n, f)| (n.clone(), f.1.into())).collect();
         let note = json!({ "places": places, "times": times }).to_string();
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let how = zip::write::SimpleFileOptions::default();
         for (name, data) in files.iter().map(|(n, f)| (n.as_str(), &f.0[..])).chain([(NOTE, note.as_bytes())]) {
-            zip.start_file(name, how)?;
+            zip.start_file(if name.is_empty() { "save.srm" } else { name }, how)?;
             zip.write_all(data)?;
         }
         let out = zip.finish()?.into_inner();
@@ -288,9 +356,38 @@ impl At {
     pub fn text(&self) -> Value {
         match self {
             At::File(p) => json!({ "path": p.to_string_lossy() }),
+            At::Own(p, core) => json!({ "path": p.to_string_lossy(), "core": core }),
             At::Folder(p, only) => json!({ "path": p.to_string_lossy(), "folder": true, "only": only }),
         }
     }
+}
+
+/// Puts a save of Deck's player in place. A state only counts with the save it names, so one can't outlive the other.
+fn own(srm: &Path, save: Option<&(Vec<u8>, i64)>, state: Option<&(Vec<u8>, i64)>) -> Result<()> {
+    let auto = srm.with_extension("auto");
+    std::fs::create_dir_all(srm.parent().context("no folder")?)?;
+    let put = |to: &Path, data: &[u8]| -> Result<()> {
+        let part = to.with_extension(PART);
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(std::fs::rename(part, to)?)
+    };
+    let gone = |p: &Path| match std::fs::remove_file(p) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    match save {
+        Some((data, _)) => put(srm, data)?,
+        None => gone(srm)?,
+    }
+    let Some((state, _)) = state else { return Ok(gone(&auto)?) };
+    let mut out = MARK.to_vec();
+    out.extend(save.map_or([0; 20], |s| -> [u8; 20] { Sha1::digest(&s.0).into() }));
+    out.extend([0; 4]);
+    let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
+    z.write_all(state)?;
+    put(&auto, &z.finish()?)
 }
 
 fn unpack(bytes: &[u8]) -> Result<(Files, Value)> {
@@ -328,9 +425,17 @@ pub fn blank(files: &Files) -> bool {
 /// The same for the same save, whenever it was written. A single file's is that of what's in it.
 pub fn sum(files: &Files) -> String {
     match files.get("") {
-        Some(f) => hex(&f.0),
-        None => hex(files.iter().map(|(n, f)| format!("{n} {}\n", hex(&f.0))).collect::<String>().as_bytes()),
+        Some(f) if files.len() == 1 => hex(&f.0),
+        _ => hex(files.iter().map(|(n, f)| format!("{n} {}\n", hex(&f.0))).collect::<String>().as_bytes()),
     }
+}
+
+/// Whether two saves are the same. A server may keep less of a state, or put another version of its format on it.
+pub fn same(a: &Files, b: &Files) -> bool {
+    let body = |f: &Files| f.get(STATE).map(|s| s.0[s.0.len().min(14)..].to_vec());
+    let near = |a: Vec<u8>, b: Vec<u8>| !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a));
+    let save = |f: &Files| f.get("").map(|s| hex(&s.0));
+    sum(a) == sum(b) || save(a) == save(b) && body(a).zip(body(b)).is_some_and(|(a, b)| near(a, b))
 }
 
 /// The part of a shared save a file belongs to. A game's own folder moves as one, and a memory card by itself.
@@ -484,6 +589,8 @@ pub fn pick(data: &Path, db: &Connection, system: &str, path: &str, usual: Optio
     let (key, id) = every(system, by);
     match (place(db, &key).filter(|p| !p.off()).and_then(|p| p.find(data, system, path)), usual) {
         (Some(at), _) | (None, Some((at @ At::Folder(..), _))) => Some(Save { at, key, id: Some(id), shared: true }),
+        // A server that doesn't know of states would keep one as part of the save.
+        (None, Some((At::Own(p, _), _))) if kept(db, "states").is_none() => Some(Save { at: At::File(p), key: path.into(), id: None, shared: false }),
         (None, Some((at, _))) => Some(Save { at, key: path.into(), id: None, shared: false }),
         _ => None,
     }
@@ -676,7 +783,7 @@ pub fn choices(data: &Path, db: &Connection, system: &str, path: &str) -> Vec<(S
     let own = place(db, path);
     let off = own.as_ref().is_some_and(Place::off);
     let here = now.as_ref().map(|s| match &s.at {
-        At::File(p) => Place::of(data, system, path, p, None, true),
+        At::File(p) | At::Own(p, _) => Place::of(data, system, path, p, None, true),
         At::Folder(p, only) => Place::of(data, system, path, p, only.clone(), true),
     });
     let head = match (&here, &now) {
