@@ -208,11 +208,11 @@ fn read(data: &Path, art: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The server's own cover of a game. An empty file notes that it has none, for a week.
+/// The server's own cover of a game. An empty file notes that it has none, for an hour, as a server may get them later.
 fn cover(data: &Path, id: &str) -> Option<Vec<u8>> {
     let file = data.join("cache").join(format!("cover_{}.webp", plain(id)));
     if let Ok(b) = std::fs::read(&file) {
-        let old = || file.metadata().ok()?.modified().ok()?.elapsed().ok().map(|t| t.as_secs() > 7 * 86400);
+        let old = || file.metadata().ok()?.modified().ok()?.elapsed().ok().map(|t| t.as_secs() > 3600);
         if !b.is_empty() || old() != Some(true) {
             return Some(b).filter(|b| !b.is_empty());
         }
