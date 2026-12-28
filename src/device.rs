@@ -45,6 +45,35 @@ pub fn spare(on: bool) {
     let _ = on;
 }
 
+/// Asks Windows for a slower, cooler processor, for a game that needs little of it. Timers stay exact.
+pub fn cool(on: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::*;
+        const HOW: u32 = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        let how = if on { HOW } else { 0 };
+        let s = PROCESS_POWER_THROTTLING_STATE { Version: 1, ControlMask: how, StateMask: how };
+        let size = std::mem::size_of_val(&s) as u32;
+        // SAFETY: the state and its size go together.
+        unsafe { SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw const s).cast(), size) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// The same for this thread alone, for work nobody waits for.
+pub fn unhurried() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::*;
+        const HOW: u32 = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        let s = THREAD_POWER_THROTTLING_STATE { Version: 1, ControlMask: HOW, StateMask: HOW };
+        let size = std::mem::size_of_val(&s) as u32;
+        // SAFETY: as above.
+        unsafe { SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, (&raw const s).cast(), size) };
+    }
+}
+
 /// Charge out of 100, and whether it's plugged in.
 pub fn battery() -> Option<(u8, bool)> {
     use starship_battery::{units::ratio::percent, Manager, State};

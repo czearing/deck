@@ -151,6 +151,7 @@ impl Pads {
 /// it only runs for a moment when something is plugged in, and stays only if it finds a controller of another make.
 #[cfg(windows)]
 fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
+    crate::device::unhurried();
     let mut xbox = crate::xbox::Pads::open();
     let mut other: Option<(Gilrs, Instant)> = None;
     let mut fresh = true;
@@ -198,8 +199,10 @@ fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
         }
         std::thread::park_timeout(Duration::from_millis(match used.elapsed().as_secs() {
             _ if xbox.count() == 0 && other.is_none() => 500,
-            0..60 => 8,
-            _ => 16,
+            0..5 => 8,
+            5..60 => 15,
+            // Still shorter than the quickest tap.
+            _ => 30,
         }));
     }
 }

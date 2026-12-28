@@ -206,6 +206,7 @@ pub fn watch(data: PathBuf, asks: Receiver<Watch>, tell: impl Fn(Option<u32>) + 
     // Time for a full-screen game to get out of the way first.
     const LEAVES: Duration = Duration::from_millis(400);
     std::thread::spawn(move || {
+        crate::device::unhurried();
         recover(&data);
         resume(&data);
         let me = std::process::id();

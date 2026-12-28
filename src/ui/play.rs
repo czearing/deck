@@ -298,6 +298,44 @@ impl Controls {
     }
 }
 
+/// Keeps the processor slow for a game that needs little of it, and lets it go as soon as that isn't enough.
+#[derive(Default)]
+struct Cool {
+    on: bool,
+    /// How often it wasn't enough.
+    failed: u8,
+    spent: Duration,
+    frames: u32,
+}
+
+impl Cool {
+    const WINDOW: u32 = 120;
+
+    /// Takes in how long the game took over a picture, out of the time there is for one.
+    fn took(&mut self, t: Duration, period: Duration) {
+        if self.on && t > period.mul_f32(0.7) {
+            self.failed += 1;
+            return self.set(false);
+        }
+        self.spent += t;
+        self.frames += 1;
+        if self.frames == Self::WINDOW {
+            let mean = self.spent / self.frames;
+            (self.spent, self.frames) = Default::default();
+            if !self.on && self.failed < 3 && mean < period / 6 {
+                self.set(true);
+            }
+        }
+    }
+
+    fn set(&mut self, on: bool) {
+        if self.on != on {
+            crate::device::cool(on);
+        }
+        *self = Cool { on, failed: self.failed, ..Default::default() };
+    }
+}
+
 struct Slot {
     at: i64,
     shot: Option<TextureHandle>,
@@ -330,6 +368,7 @@ struct Player {
     sound: Vec<i16>,
     due: Instant,
     lag: Duration,
+    cool: Cool,
     fast: bool,
     /// Asked to fill the screen, or not to.
     resize: bool,
@@ -400,6 +439,7 @@ impl Player {
             sound: vec![],
             due: Instant::now(),
             lag: Duration::ZERO,
+            cool: Cool::default(),
             fast: false,
             resize: false,
             combo: false,
@@ -635,10 +675,17 @@ impl Player {
             (skip, self.lag) = (1, self.lag - period);
         }
         let quiet = self.fast || tab;
+        if quiet {
+            self.cool.set(false);
+        }
+        let from = Instant::now();
         for _ in 0..skip {
             g.core.run(false, !quiet);
         }
         g.core.run(true, !quiet);
+        if !quiet {
+            self.cool.took(from.elapsed(), period);
+        }
     }
 
     /// Plays until there's a new picture.

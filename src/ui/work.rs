@@ -170,6 +170,7 @@ pub fn finder(data: PathBuf, finds: Receiver<u32>, tell: Sender<Told>, ctx: Cont
 /// Fetches the guide, then looks up what it leaves out, while `calm` allows. The first guide doesn't wait for power.
 pub fn filler(data: PathBuf, calm: Calm, tell: Sender<Told>, ctx: Context) {
     std::thread::spawn(move || {
+        crate::device::unhurried();
         let Ok(mut db) = db::open(&data) else { return };
         let wait = |need: Ease| drop(calm.1.wait_while(calm.0.lock().unwrap(), |now| *now < need));
         loop {
@@ -204,6 +205,7 @@ pub fn updates(data: PathBuf, nudges: Receiver<()>, tell: Sender<Told>, ctx: Con
         }
     });
     std::thread::spawn(move || {
+        crate::device::unhurried();
         while nudges.recv().is_ok() {
             nudges.try_iter().for_each(drop);
             if let Some(n) = update::patiently(&data, have) {
