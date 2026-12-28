@@ -1,9 +1,10 @@
-//! One game, many files: regions, languages, revisions, betas, translations and hacks with the same title on the same
+//! One game, many files: regions, languages, revisions, betas, translations and hacks of the same game on the same
 //! system. One of them leads and is the one lists show; the others are `BEHIND` it, and are chosen on its page.
 use crate::tag::file_name;
 use anyhow::Result;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// What `hidden` is for a version that another stands for. It's 1 for a game the user hid.
@@ -33,6 +34,26 @@ const LANGUAGES: [(&str, &str); 16] = [
     ("chi", "Chinese"),
 ];
 
+/// Regions as older lists write them.
+const REGIONS: [(&str, &str); 13] = [
+    ("U", "USA"),
+    ("J", "Japan"),
+    ("E", "Europe"),
+    ("W", "World"),
+    ("JU", "Japan, USA"),
+    ("UE", "USA, Europe"),
+    ("JUE", "World"),
+    ("F", "France"),
+    ("G", "Germany"),
+    ("S", "Spain"),
+    ("I", "Italy"),
+    ("K", "Korea"),
+    ("A", "Australia"),
+];
+
+/// Tags about the cartridge, which say nothing of the version.
+const NOISE: [&str; 6] = ["c", "sgb enhanced", "gb compatible", "cgb+sgb enhanced", "rumble version", "ndsi enhanced"];
+
 /// What a file's name says apart from its title: "(Japan) (Rev 1) [T-En by Someone v1.0] [n]" is
 /// "English translation by Someone v1.0 · Japan · Rev 1".
 pub fn edition(tags: &str) -> Option<String> {
@@ -46,16 +67,26 @@ pub fn edition(tags: &str) -> Option<String> {
         rest = &inner[end + 1..];
         // Marks from old dumping tools: a letter, and which one it is.
         let mark = low.chars().next().filter(|_| low.chars().skip(1).all(|c| c.is_ascii_digit()));
-        if !square {
+        if let Some(t) = ["t-", "t+"].iter().find_map(|t| low.strip_prefix(t)).filter(|_| !square) {
+            // "T+Eng1.2b_Someone"
+            let code: String = t.chars().take_while(|c| c.is_alphabetic()).collect();
+            let (version, by) = tag.get(2 + code.len()..).unwrap_or("").split_once('_').unwrap_or((&t[code.len()..], ""));
+            let by = if by.is_empty() { String::new() } else { format!(" by {}", by.replace('_', " ")) };
+            let version = if version.is_empty() { String::new() } else { format!(" {version}") };
+            out.insert(0, format!("{} translation{version}{by}", language(&code)));
+        } else if !square {
             let disc = ["disc ", "disk ", "cd "].iter().any(|d| low.starts_with(d));
-            if !disc && !tag.is_empty() {
+            if let Some(r) = REGIONS.iter().find(|r| r.0 == tag) {
+                out.push(r.1.into());
+            } else if low == "hi" {
+                out.push("Hack".into());
+            } else if !disc && !tag.is_empty() && !NOISE.contains(&low.as_str()) {
                 out.push(tag.split(',').map(str::trim).collect::<Vec<_>>().join(", "));
             }
         } else if let Some(t) = ["t-", "t+", "t "].iter().find_map(|t| low.strip_prefix(t)) {
             let code: String = t.chars().take_while(|c| c.is_alphabetic()).collect();
-            let language = LANGUAGES.iter().find(|l| code == l.0 || code == l.1.to_lowercase() || l.0 == "en" && code == "eng");
             let by = low.find(" by ").and_then(|i| tag.get(i..)).unwrap_or("");
-            out.insert(0, format!("{} translation{by}", language.map_or("Fan", |l| l.1)));
+            out.insert(0, format!("{} translation{by}", language(&code)));
         } else if let Some(m) = mark {
             match m {
                 'b' => out.push("Bad dump".into()),
@@ -68,6 +99,11 @@ pub fn edition(tags: &str) -> Option<String> {
         }
     }
     (!out.is_empty()).then(|| out.join(" · "))
+}
+
+fn language(code: &str) -> &'static str {
+    let same = |l: &&(&str, &str)| code == l.0 || code == l.1.to_lowercase() || code.len() == 3 && l.1.to_lowercase().starts_with(code);
+    LANGUAGES.iter().find(same).map_or("Fan", |l| l.1)
 }
 
 /// A file's edition by its name and where it's kept.
@@ -105,8 +141,24 @@ fn weight(edition: &str, known: bool, path: &str) -> i64 {
     kind * 1000 + place + revision + later + known as i64 * 50 + discs
 }
 
+/// Every version of the game `id` is one of: those with its title, or that the guide knows as the same game under
+/// another title, like a translated one. PC games go by title alone, since their guide is often the console game's.
+pub fn family(db: &Connection, id: u32) -> Result<Vec<u32>> {
+    let mut q = db.prepare_cached(
+        "WITH RECURSIVE kin(id,system,sort,guide) AS (
+            SELECT id,system,sort,guide FROM game WHERE id=?
+            UNION SELECT g.id,g.system,g.sort,g.guide FROM kin JOIN game g ON g.system=kin.system AND g.sort=kin.sort
+                WHERE kin.system<>'STEAM'
+            UNION SELECT g.id,g.system,g.sort,g.guide FROM kin JOIN game g ON g.system=kin.system AND g.guide=kin.guide
+                WHERE kin.system NOT IN ('STEAM','PC'))
+        SELECT id FROM kin",
+    )?;
+    let all = q.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(all)
+}
+
 /// Chooses which version of a game leads, and moves what belongs to the game as a whole to it.
-pub fn settle(db: &Connection, system: &str, sort: &str) -> Result<()> {
+fn settle(db: &Connection, family: &[u32]) -> Result<()> {
     struct One {
         id: u32,
         weight: i64,
@@ -116,14 +168,12 @@ pub fn settle(db: &Connection, system: &str, sort: &str) -> Result<()> {
         fav: bool,
         hidden: i64,
     }
-    if system == "STEAM" {
-        return Ok(());
-    }
+    let ids = format!("{family:?}");
     let mut q = db.prepare_cached(
-        "SELECT id,edition,state,path,local,pick,played,fav,hidden FROM game WHERE system=? AND sort=?",
+        "SELECT id,edition,state,path,local,pick,played,fav,hidden FROM game WHERE id IN (SELECT value FROM json_each(?))",
     )?;
     let all = q
-        .query_map([system, sort], |r| {
+        .query_map([&ids], |r| {
             let edition: Option<String> = r.get(1)?;
             let known = matches!(r.get(2)?, 1i64 | 2);
             Ok(One {
@@ -157,71 +207,94 @@ pub fn settle(db: &Connection, system: &str, sort: &str) -> Result<()> {
             series=COALESCE(game.series,t.series), players=COALESCE(game.players,t.players),
             summary=COALESCE(game.summary,t.summary), shots=COALESCE(game.shots,t.shots), score=COALESCE(game.score,t.score),
             rates=COALESCE(game.rates,t.rates), rank=COALESCE(game.rank,t.rank), looked=max(game.looked,t.looked)
-            FROM (SELECT * FROM game WHERE system=?1 AND sort=?2 AND id<>?3
+            FROM (SELECT * FROM game WHERE id IN (SELECT value FROM json_each(?1)) AND id<>?2
                 ORDER BY looked>0 DESC, art IS NULL, year IS NULL, genre IS NULL, id LIMIT 1) t
-            WHERE game.id=?3 AND (game.looked<t.looked OR game.art IS NULL OR game.year IS NULL OR game.genre IS NULL)",
+            WHERE game.id=?2 AND (game.looked<t.looked OR game.art IS NULL OR game.year IS NULL OR game.genre IS NULL)",
         )?
-        .execute(params![system, sort, lead])?;
+        .execute(params![ids, lead])?;
         db.prepare_cached(
             "INSERT OR IGNORE INTO review(game,body)
-            SELECT ?3,body FROM game JOIN review ON game=id WHERE system=?1 AND sort=?2 AND id<>?3 LIMIT 1",
+            SELECT ?2,body FROM review WHERE game IN (SELECT value FROM json_each(?1)) AND game<>?2 LIMIT 1",
         )?
-        .execute(params![system, sort, lead])?;
+        .execute(params![ids, lead])?;
     }
     Ok(())
 }
 
 /// Settles every game that has versions, or had.
 pub fn settle_all(db: &Connection) -> Result<()> {
-    let mut q = db.prepare("SELECT system,sort FROM game GROUP BY system,sort HAVING count(*)>1 OR max(hidden)=2")?;
-    let all = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(String, String)>, _>>()?;
-    all.iter().try_for_each(|(system, sort)| settle(db, system, sort))
+    let mut q = db.prepare(
+        "SELECT min(id) FROM game WHERE system<>'STEAM' GROUP BY system,sort HAVING count(*)>1
+        UNION SELECT min(id) FROM game WHERE system NOT IN ('STEAM','PC') AND guide IS NOT NULL GROUP BY system,guide HAVING count(*)>1
+        UNION SELECT id FROM game WHERE hidden=2",
+    )?;
+    let all = q.query_map([], |r| r.get(0))?.collect::<Result<Vec<u32>, _>>()?;
+    settle_each(db, &all)
+}
+
+/// Settles the games that `ids` are versions of. Changing a title or a guide can split a family, so what was one before
+/// is settled as a whole after.
+pub fn settle_each(db: &Connection, ids: &[u32]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !seen.contains(id) {
+            let all = family(db, *id)?;
+            settle(db, &all)?;
+            seen.extend(all);
+        }
+    }
+    Ok(())
 }
 
 /// Settles the game that `id` is a version of.
 pub fn settle_one(db: &Connection, id: u32) -> Result<()> {
-    let (system, sort) = key(db, id)?;
-    settle(db, &system, &sort)
-}
-
-fn key(db: &Connection, id: u32) -> Result<(String, String)> {
-    Ok(db.query_row("SELECT system,sort FROM game WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    settle(db, &family(db, id)?)
 }
 
 /// Every version of a game, best first; empty if there's only one.
 pub fn of(db: &Connection, id: u32) -> Result<Vec<Version>> {
-    let (system, sort) = key(db, id)?;
-    if system == "STEAM" {
-        return Ok(vec![]);
+    struct One {
+        id: u32,
+        weight: i64,
+        name: String,
+        path: String,
+        local: bool,
     }
-    let mut q = db.prepare_cached("SELECT id,edition,state,path,local FROM game WHERE system=? AND sort=?")?;
-    let mut all = q
-        .query_map([system, sort], |r| {
-            let (edition, path): (Option<String>, String) = (r.get(1)?, r.get(3)?);
-            let w = weight(edition.as_deref().unwrap_or(""), matches!(r.get(2)?, 1i64 | 2), &path);
-            Ok((r.get(0)?, w, edition, path, r.get(4)?))
-        })?
-        .collect::<Result<Vec<(u32, i64, Option<String>, String, bool)>, _>>()?;
+    let all = family(db, id)?;
     if all.len() < 2 {
         return Ok(vec![]);
     }
-    all.sort_by_key(|v| (Reverse(v.1), v.0));
-    let same = |e: &Option<String>| all.iter().filter(|v| v.2 == *e).count() > 1;
-    let name = |v: &(u32, i64, Option<String>, String, bool)| {
-        let name = v.2.clone().filter(|_| !same(&v.2)).unwrap_or_else(|| file_name(&v.3).to_string());
-        if v.4 { name } else { format!("{name} · to download") }
+    let sort: String = db.query_row("SELECT sort FROM game WHERE id=?", [id], |r| r.get(0))?;
+    let mut q = db.prepare_cached(
+        "SELECT id,edition,state,path,local,title,sort FROM game WHERE id IN (SELECT value FROM json_each(?))",
+    )?;
+    let mut all = q
+        .query_map([format!("{all:?}")], |r| {
+            let (edition, path): (Option<String>, String) = (r.get(1)?, r.get(3)?);
+            let weight = weight(edition.as_deref().unwrap_or(""), matches!(r.get(2)?, 1i64 | 2), &path);
+            let title = (r.get_ref(6)?.as_str()? != sort).then(|| r.get(5)).transpose()?;
+            let name = title.into_iter().chain(edition).collect::<Vec<String>>().join(" · ");
+            Ok(One { id: r.get(0)?, weight, name, path, local: r.get(4)? })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    all.sort_by_key(|v| (Reverse(v.weight), v.id));
+    let name = |v: &One| {
+        let clear = !v.name.is_empty() && all.iter().filter(|o| o.name == v.name).count() == 1;
+        let name = if clear { &v.name } else { file_name(&v.path) };
+        if v.local { name.to_string() } else { format!("{name} · to download") }
     };
-    Ok(all.iter().map(|v| Version { id: v.0, name: name(v) }).collect())
+    Ok(all.iter().map(|v| Version { id: v.id, name: name(v) }).collect())
 }
 
 /// Makes a version the one that leads from now on.
 pub fn pick(db: &Connection, id: u32) -> Result<()> {
-    let (system, sort) = key(db, id)?;
-    let tx = db.unchecked_transaction()?;
+    // Waits its turn from the start, as one that only reads at first can't wait later.
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let all = family(&tx, id)?;
     tx.execute(
-        "UPDATE game SET pick=(SELECT max(pick)+1 FROM game WHERE system=?1 AND sort=?2) WHERE id=?3",
-        params![system, sort, id],
+        "UPDATE game SET pick=(SELECT max(pick)+1 FROM game WHERE id IN (SELECT value FROM json_each(?1))) WHERE id=?2",
+        params![format!("{all:?}"), id],
     )?;
-    settle(&tx, &system, &sort)?;
+    settle(&tx, &all)?;
     Ok(tx.commit()?)
 }

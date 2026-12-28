@@ -494,11 +494,12 @@ fn like(db: &Connection, system: &str, title: &str, year: Option<i64>) -> Result
 /// Names a game whose file only had a code for it.
 fn name(db: &Connection, id: u32, guide: i64, edition: Option<String>) -> Result<()> {
     let name: String = db.prepare_cached("SELECT name FROM guide WHERE id=?")?.query_row([guide], |r| r.get(0))?;
+    let was = crate::versions::family(db, id)?;
     let n = db
         .prepare_cached("UPDATE game SET title=?1,sort=?2,edition=?3 WHERE id=?4 AND title<>?1")?
         .execute(params![name, crate::db::sort_key(&name), edition, id])?;
     if n > 0 {
-        crate::versions::settle_one(db, id)?;
+        crate::versions::settle_each(db, &was)?;
     }
     Ok(())
 }
@@ -540,13 +541,12 @@ fn program(db: &Connection, id: u32, path: &str, had: Option<i64>) -> Result<Opt
         )?;
         db.execute("DELETE FROM review WHERE game=?", [id])?;
     }
-    let was: String = db.query_row("SELECT sort FROM game WHERE id=?", [id], |r| r.get(0))?;
+    let was = crate::versions::family(db, id)?;
     db.execute(
         "UPDATE game SET title=?1,sort=?2,edition=?3 WHERE id=?4 AND (title<>?1 OR edition IS NOT ?3)",
         params![title, crate::db::sort_key(&title), name.edition, id],
     )?;
-    crate::versions::settle(db, pc::ID, &was)?;
-    crate::versions::settle_one(db, id)?;
+    crate::versions::settle_each(db, &was)?;
     Ok(found)
 }
 
@@ -639,10 +639,12 @@ fn fit_all(db: &mut Connection) -> Result<()> {
             .query_map([last], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let Some(end) = some.last() else {
-            return Ok(());
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            crate::versions::settle_all(&tx)?;
+            return Ok(tx.commit()?);
         };
         last = *end;
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         some.iter().try_for_each(|id| fit(&tx, *id))?;
         tx.commit()?;
     }

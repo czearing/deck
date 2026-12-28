@@ -84,9 +84,9 @@ fn find(data: &Path, db: &Connection, address: &str, ids: &HashSet<&str>) -> Res
 /// Takes a game off Continue playing, here and then everywhere, whichever version was played there.
 pub fn forget(db: &Connection, game: u32) -> Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO kept SELECT 'off:'||v.path,'' FROM game g JOIN game v ON v.system=g.system AND v.sort=g.sort
-        WHERE g.id=? AND g.system<>'STEAM' AND EXISTS (SELECT 1 FROM kept WHERE name='played')",
-        [game],
+        "INSERT OR REPLACE INTO kept SELECT 'off:'||path,'' FROM game WHERE id IN (SELECT value FROM json_each(?))
+        AND system<>'STEAM' AND EXISTS (SELECT 1 FROM kept WHERE name='played')",
+        [format!("{:?}", versions::family(db, game)?)],
     )?;
     db.execute("UPDATE game SET played=0 WHERE id=?", [game])?;
     Ok(())
@@ -131,19 +131,20 @@ pub fn sync(data: &Path, db: &Connection, all: bool) -> Result<bool, Fail> {
         let fresh = k.list.iter().filter(|(id, at)| !off.contains(*id) && (all || was.get(*id) != Some(at)));
         let ids: HashSet<&str> = fresh.map(|f| f.0.as_str()).chain(left.keys().copied()).collect();
         let found = find(data, db, &server.door.address, &ids)?;
-        let tx = db.unchecked_transaction()?;
+        let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
         for (id, path) in &found {
-            let about = tx.query_row("SELECT system,sort FROM game WHERE path=?", [path], |r| Ok((r.get(0)?, r.get(1)?)));
-            let Some((system, sort)): Option<(String, String)> = about.optional()? else { continue };
+            let about = tx.query_row("SELECT id FROM game WHERE path=?", [path], |r| r.get::<_, u32>(0));
+            let Some(game) = about.optional()? else { continue };
+            let all = format!("{:?}", versions::family(&tx, game)?);
             // Taken off the list elsewhere, and not played here since.
             if let Some(at) = left.get(id.as_str()) {
-                let sql = "UPDATE game SET played=0 WHERE system=? AND sort=? AND played>0 AND played<=?";
-                changed |= tx.execute(sql, params![system, sort, at])? > 0;
+                let sql = "UPDATE game SET played=0 WHERE id IN (SELECT value FROM json_each(?)) AND played>0 AND played<=?";
+                changed |= tx.execute(sql, params![all, at])? > 0;
                 continue;
             }
-            let sql = "UPDATE game SET played=?1 WHERE path=?2 AND (SELECT max(played) FROM game WHERE system=?3 AND sort=?4)<?1";
-            if tx.execute(sql, params![k.list[id], path, system, sort])? > 0 {
-                versions::settle(&tx, &system, &sort)?;
+            let sql = "UPDATE game SET played=?1 WHERE id=?2 AND (SELECT max(played) FROM game WHERE id IN (SELECT value FROM json_each(?3)))<?1";
+            if tx.execute(sql, params![k.list[id], game, all])? > 0 {
+                versions::settle_one(&tx, game)?;
                 changed = true;
             }
         }

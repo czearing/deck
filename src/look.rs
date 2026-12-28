@@ -320,7 +320,7 @@ fn key(title: &str) -> String {
 /// A title as its words, with numbers all written one way and without the owner's name some lists put in front.
 pub fn terms(title: &str) -> Vec<String> {
     const ROMAN: [&str; 9] = ["ii", "iii", "iv", "", "vi", "vii", "viii", "ix", ""];
-    let t = title.to_lowercase().replace(['é', 'è'], "e").replace(['ō', 'ô'], "o").replace('ū', "u").replace('&', " and ");
+    let t = crate::db::plain(title).replace('&', " and ");
     let t = t.replace(['\'', '’', '.'], "");
     let t = ["walt disneys ", "disneys "].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(&t);
     let words = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && *w != "the");

@@ -1084,19 +1084,23 @@ fn hashes(path: &Path) -> Result<Vec<String>> {
 /// Tags up to `n` waiting games, or just `only`; returns how many it got through. Games on a server come with
 /// their hash; ones still in a source folder are known by name alone: reading a million files over a network to hash them would take days.
 pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
-    let todo: Vec<(u32, String, String, bool, String)> = db
-        .prepare_cached("SELECT id,path,system,local,sort FROM game WHERE state=0 AND (?2 IS NULL OR id=?2) LIMIT ?1")?
-        .query_map(params![n as i64, only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+    let todo: Vec<(u32, String, String, bool)> = db
+        .prepare_cached("SELECT id,path,system,local FROM game WHERE state=0 AND (?2 IS NULL OR id=?2) LIMIT ?1")?
+        .query_map(params![n as i64, only], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
     // Read outside the transaction, so a slow drive doesn't hold up the library.
     let read: Vec<_> = todo
         .iter()
-        .map(|(_, p, sys, local, _)| if let Some((_, sum)) = server::id_in(p).and_then(|id| id.split_once('-')).filter(|id| id.0 != "FOLDER") {
+        .map(|(_, p, sys, local)| if let Some((_, sum)) = server::id_in(p).and_then(|id| id.split_once('-')).filter(|id| id.0 != "FOLDER") {
             vec![sum.to_uppercase()]
         } else if *local && sys != pc::ID { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
         .collect();
-    let tx = db.transaction()?;
-    for ((id, path, sys, _, _), sums) in todo.iter().zip(read) {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut kin = Vec::new();
+    for g in &todo {
+        kin.extend(versions::family(&tx, g.0)?);
+    }
+    for ((id, path, sys, _), sums) in todo.iter().zip(read) {
         const COLS: &str = "SELECT name,genre,developer,publisher,year,players,art,system FROM known";
         type Known = (String, [Option<String>; 3], Option<i64>, Option<String>, Option<String>, String);
         let row = |r: &rusqlite::Row| -> rusqlite::Result<Known> {
@@ -1142,10 +1146,7 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
         guide::fit(&tx, *id)?;
     }
     // A better name can move a game from one set of versions to another.
-    for (id, _, sys, _, sort) in &todo {
-        versions::settle(&tx, sys, sort)?;
-        versions::settle_one(&tx, *id)?;
-    }
+    versions::settle_each(&tx, &kin)?;
     tx.commit()?;
     Ok(todo.len())
 }
@@ -1235,9 +1236,10 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// Stars there run lower than Steam's percentages, so they're raised to compare.
 pub const BACKLOGGD: i64 = 10;
 
-/// Words every retro game's edition again.
+/// Words every game's edition again, but for those named by the guide or by their folder.
 pub fn edit(db: &Connection) -> Result<()> {
-    let mut q = db.prepare("SELECT g.id,g.path,g.edition,k.name FROM game g LEFT JOIN known k ON k.sha1=g.sha1 WHERE g.system<>'STEAM'")?;
+    let mut q = db.prepare("SELECT g.id,g.path,g.edition,k.name FROM game g LEFT JOIN known k ON k.sha1=g.sha1 WHERE g.system NOT IN ('STEAM','PC','ARC','NEOGEO')
+        AND g.path NOT GLOB '*_v[0-9]*'")?;
     let mut set = db.prepare("UPDATE game SET edition=? WHERE id=?")?;
     let all = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     for (id, path, was, name) in all.collect::<Result<Vec<(i64, String, Option<String>, Option<String>)>, _>>()? {

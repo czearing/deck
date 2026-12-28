@@ -12,7 +12,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The last step of `upgrade`, which goes up with each one added.
-const VERSION: i64 = 14;
+const VERSION: i64 = 15;
 
 pub fn open(dir: &Path) -> Result<Connection> {
     std::fs::create_dir_all(dir)?;
@@ -135,8 +135,6 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
                 "DROP INDEX g_{c}_rank; CREATE INDEX g_{c}_rank ON game({c}, rank) WHERE rank IS NOT NULL AND hidden=0;"
             ))?;
         }
-        crate::tag::edit(&tx)?;
-        crate::versions::settle_all(&tx)?;
         tx.execute_batch("PRAGMA user_version=6")?;
         tx.commit()?;
     }
@@ -239,6 +237,42 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
             UPDATE game SET modified=0 WHERE system='ARC' AND path LIKE '%neo%geo%' AND path NOT LIKE 'http%';
             INSERT OR IGNORE INTO kept SELECT 'emu:NEOGEO',value FROM kept WHERE name='emu:ARC';
             PRAGMA user_version=14;",
+        )?;
+        tx.commit()?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 15 {
+        // Versions of a game under other titles or accents were games of their own.
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch("CREATE INDEX g_guide ON game(system, guide) WHERE guide IS NOT NULL")?;
+        let rows = |sql: &str| -> Result<Vec<(u32, String, String)>> {
+            Ok(tx.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?)
+        };
+        for (id, title, was) in rows("SELECT id,title,sort FROM game")? {
+            let now = sort_key(&title);
+            if now != was {
+                tx.execute("UPDATE game SET sort=? WHERE id=?", params![now, id])?;
+            }
+        }
+        let names: Vec<(String, String)> = tx
+            .prepare("SELECT DISTINCT system,name FROM called WHERE name GLOB '*[^ -~]*'")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (system, name) in names {
+            let now = plain(&name);
+            if now != name {
+                let sql = "INSERT OR IGNORE INTO called SELECT system,?1,guide,edition FROM called WHERE system=?2 AND name=?3";
+                tx.execute(sql, params![now, system, name])?;
+                tx.execute("DELETE FROM called WHERE system=? AND name=?", params![system, name])?;
+            }
+        }
+        let lost = "SELECT id,'','' FROM game WHERE guide IS NULL AND state<>0 AND system NOT IN ('STEAM','PC')";
+        rows(lost)?.iter().try_for_each(|g| crate::guide::fit(&tx, g.0))?;
+        crate::tag::edit(&tx)?;
+        // One of them hidden for being there twice shouldn't hide the game.
+        tx.execute_batch(
+            "UPDATE game SET hidden=2 WHERE hidden=1 AND system NOT IN ('STEAM','PC') AND EXISTS
+                (SELECT 1 FROM game o WHERE o.system=game.system AND o.guide=game.guide AND o.hidden=0);
+            PRAGMA user_version=15;",
         )?;
         crate::versions::settle_all(&tx)?;
         tx.commit()?;
@@ -951,9 +985,45 @@ fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
     Ok(out)
 }
 
-/// What a title sorts under: lowercase, without a leading article or punctuation.
+/// Lowercase text without its accents, which one list has and another leaves out.
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        let letter = match c {
+            '\u{300}'..='\u{36f}' => continue,
+            'à'..='å' | 'ā' | 'ă' | 'ą' | 'ǎ' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'ď' | 'đ' => 'd',
+            'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
+            'ğ' => 'g',
+            'ì'..='ï' | 'ī' | 'į' | 'ı' | 'ǐ' => 'i',
+            'ł' => 'l',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ò'..='ö' | 'ø' | 'ō' | 'ő' | 'ơ' | 'ǒ' => 'o',
+            'ř' => 'r',
+            'ś' | 'ş' | 'š' | 'ș' => 's',
+            'ť' | 'ţ' | 'ț' => 't',
+            'ù'..='ü' | 'ū' | 'ů' | 'ű' | 'ư' | 'ǔ' | 'ǚ' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            'ß' => {
+                out.push('s');
+                's'
+            }
+            'æ' | 'œ' => {
+                out.push(if c == 'æ' { 'a' } else { 'o' });
+                'e'
+            }
+            c => c,
+        };
+        out.push(letter);
+    }
+    out
+}
+
+/// What a title sorts under: lowercase, without accents, a leading article or punctuation.
 pub fn sort_key(title: &str) -> String {
-    let t = title.to_lowercase();
+    let t = plain(title);
     let t = ["the ", "a ", "an "].iter().find_map(|a| t.strip_prefix(a)).unwrap_or(&t);
     let t: String = t.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect();
     t.split_whitespace().collect::<Vec<_>>().join(" ")
