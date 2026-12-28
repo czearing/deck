@@ -121,6 +121,11 @@ pub fn sync(data: &Path, db: &Connection, all: bool) -> Result<bool, Fail> {
         if v["states"] == true {
             keep(db, "states", "1")?;
         }
+        if v["slots"] == true && kept(db, "slots").is_none() {
+            keep(db, "slots", "1")?;
+            // Those saved before now have never been sent.
+            cloud::retry();
+        }
         let one = |g: &Value| Some((g["id"].as_str()?.to_string(), g["at"].as_i64()?));
         let list = v["played"].as_array().into_iter().flatten().filter_map(one).collect();
         was = std::mem::replace(&mut k.list, list);

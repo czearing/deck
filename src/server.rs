@@ -253,7 +253,7 @@ pub fn forget(db: &Connection, address: &str) -> Result<()> {
     db.execute("UPDATE game SET origin=NULL WHERE origin>? AND origin<?", params![format!("{address}/"), format!("{address}0")])?;
     db.execute("UPDATE game SET cloud=NULL WHERE cloud IS NOT NULL", [])?;
     // What was the same here and there means nothing to another server.
-    db.execute("DELETE FROM kept WHERE name IN ('offers','states','played') OR name GLOB 'save:*' OR name GLOB 'twin:*' OR name GLOB 'off:*'", [])?;
+    db.execute("DELETE FROM kept WHERE name IN ('offers','states','slots','played') OR name GLOB 'save:*' OR name GLOB 'slots:*' OR name GLOB 'twin:*' OR name GLOB 'off:*'", [])?;
     Ok(())
 }
 

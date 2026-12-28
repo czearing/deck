@@ -288,6 +288,8 @@ pub struct Core {
     memory_size: unsafe extern "C" fn(c_uint) -> usize,
     pub fps: f64,
     pub rate: f64,
+    /// Only takes states of its own size.
+    exact: bool,
     /// Cores may go on reading the game from where they were given it.
     _game: (CString, Vec<u8>),
 }
@@ -363,6 +365,7 @@ impl Core {
                 memory_size: get!("get_memory_size"),
                 fps: if av.fps > 1.0 { av.fps } else { 60.0 },
                 rate: if av.rate > 1.0 { av.rate } else { 44100.0 },
+                exact: core.to_string_lossy().contains("fbneo"),
                 _game: (name, data),
             })
         }
@@ -392,6 +395,11 @@ impl Core {
     }
 
     pub fn restore(&mut self, state: &[u8]) -> bool {
+        // FinalBurn Neo doesn't check, and can hang on one from another version.
+        // SAFETY: a plain call.
+        if self.exact && state.len() != unsafe { (self.size)() } {
+            return false;
+        }
         // SAFETY: the core checks what it's given, and is told how long it is.
         unsafe { (self.load)(state.as_ptr().cast(), state.len()) }
     }

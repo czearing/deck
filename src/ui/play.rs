@@ -2,6 +2,7 @@
 //! from Deck, so it's followed, frozen and closed like any other emulator.
 use super::*;
 use crate::input::Act;
+use crate::saves::SLOTS;
 use crate::libretro::{self, Core, Pad, Pixels, KEPT, PLAYERS};
 use crate::speaker::Speaker;
 use anyhow::{Context as _, Result};
@@ -27,7 +28,6 @@ const NAMED: [&str; 6] = ["GB", "GBC", "GBA", "NES", "FDS", "SNES"];
 /// And only have two to press, which X and Z are for.
 const PAIR: [&str; 5] = ["GB", "GBC", "GBA", "NES", "FDS"];
 
-const SLOTS: usize = 5;
 const MARK: &[u8] = b"DECK1";
 const EVERY: Duration = Duration::from_secs(60);
 
@@ -161,13 +161,14 @@ impl Playing {
         let (to, png) = (self.file(name), self.file(&format!("{name}.png")));
         let shot = (name != "auto").then(|| libretro::with(|h| (h.frame.rgba(), h.frame.size)));
         let job = move || {
+            // The picture first, as the save can be sent as soon as it's there.
+            if let Some((px, [w, h])) = shot {
+                let _ = image::save_buffer(png, &px, w as u32, h as u32, image::ColorType::Rgba8);
+            }
             let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
             let done = z.write_all(&state).and_then(|()| z.finish()).and_then(|b| store(&to, &b));
             if let Err(e) = done {
                 eprintln!("{}: {e}", to.display());
-            }
-            if let Some((px, [w, h])) = shot {
-                let _ = image::save_buffer(png, &px, w as u32, h as u32, image::ColorType::Rgba8);
             }
         };
         let _ = self.write.as_ref().context("closing")?.send(Box::new(job));

@@ -89,11 +89,11 @@ If Deck didn't find a game's saves, or found the wrong ones, choose **⋯ → Ad
 That's also where to turn syncing off for a game. Steam syncs its own games. Saves a game keeps in the Windows registry
 can't be synced, and neither can folders over 64 MB.
 
-Single files are synced for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy, Master System, Game Gear, Genesis, 32X, PlayStation,
-TurboGrafx-16 and WonderSwan in Deck's own player and RetroArch, and for the cartridges mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX play.
+Deck's own player syncs every system it plays. RetroArch's saves are synced for NES, SNES, Nintendo 64, Game Boy, DS, Virtual Boy,
+Master System, Game Gear, Genesis, 32X, PlayStation, TurboGrafx-16 and WonderSwan, and cartridge saves for mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX.
 
-In Deck's own player, the exact place you left a game goes with its save, so you go on right there. Save states you make
-yourself stay on this device.
+In Deck's own player, the exact place you left a game goes with its save, so you go on right there. The save
+states you make yourself are synced too.
 
 <details>
 <summary>Supported systems and library settings</summary>

@@ -100,12 +100,27 @@ sends that to a server whose list of games played, below, has `"states": true`.
 
 A save and its state belong together: when a save comes without a state, drop the one before it.
 
+### Save slots
+
+A game also has 5 slots the player saves to by hand. Deck only sends those to a server whose list of games played has
+`"slots": true`. All of these have `X-Core`, as above.
+
+- `GET {api}/saves/{id}/slots` answers `{ "slots": { "1": 1767225600000 } }`: the slots filled on that core, and when, in
+  Unix milliseconds.
+- `GET {api}/saves/{id}/slots/{n}` answers with the slot, or 404. Its `ETag` is that time, in quotes.
+- `PUT {api}/saves/{id}/slots/{n}` fills it, with `X-Saved-At` as the time and `If-Match` or `If-None-Match: *` as for a
+  save. Answer 204, or 412 if the slot changed in the meantime. Sending the same time again is fine.
+
+The body is a picture of the game, which can be empty, then the save, then the gzipped state. `X-Picture-Size` and
+`X-State-Size` say how long the first and last are, and `X-Disc` which disc was in, from 0. A slot doesn't change the
+`ETag` of the game's save.
+
 ## Games played
 
 `GET {api}/played` lists what the player last played on any device, up to the last 1000 games, in Unix seconds:
 
 ```json
-{ "states": true, "played": [{ "id": "GBA-…", "at": 1767225600 }] }
+{ "states": true, "slots": true, "played": [{ "id": "GBA-…", "at": 1767225600 }] }
 ```
 
 Answer 304 when `If-None-Match` still matches its `ETag`, as Deck asks whenever the player comes back to it.

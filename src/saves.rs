@@ -55,6 +55,70 @@ fn left(srm: &Path) -> Option<Vec<u8>> {
     Some(state).filter(|s| !s.is_empty())
 }
 
+/// The slots of Deck's own player.
+pub const SLOTS: usize = 5;
+
+/// A save the player made in a slot.
+pub struct Slot {
+    pub core: String,
+    pub disc: u32,
+    /// Gzipped.
+    pub state: Vec<u8>,
+    /// A small PNG.
+    pub picture: Vec<u8>,
+}
+
+fn slot_file(srm: &Path, n: usize) -> PathBuf {
+    srm.with_extension(n.to_string())
+}
+
+/// When each slot was saved, or 0 for an empty one.
+pub fn slots(srm: &Path) -> [i64; SLOTS] {
+    std::array::from_fn(|i| slot_file(srm, i + 1).metadata().and_then(|m| m.modified()).map_or(0, millis))
+}
+
+impl Slot {
+    pub fn read(srm: &Path, core: &str, n: usize) -> Result<Self> {
+        let at = slot_file(srm, n);
+        let all = std::fs::read(&at)?;
+        let b = all.strip_prefix(MARK).filter(|b| b.len() > 24).with_context(|| format!("slot {n} is damaged"))?;
+        let mut raw = Vec::new();
+        flate2::read::DeflateDecoder::new(&b[24..]).take(STATE_MOST).read_to_end(&mut raw)?;
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&raw)?;
+        let mut picture = Cursor::new(Vec::new());
+        if let Ok(shot) = image::open(srm.with_extension(format!("{n}.png"))) {
+            let _ = shot.thumbnail(320, 240).to_rgb8().write_to(&mut picture, image::ImageFormat::Png);
+        }
+        let disc = u32::from_le_bytes(b[20..24].try_into()?);
+        Ok(Slot { core: made_on(srm, core, &raw).into(), disc, state: z.finish()?, picture: picture.into_inner() })
+    }
+
+    /// Puts it in place, saved at `at`.
+    pub fn write(&self, srm: &Path, n: usize, at: i64) -> Result<()> {
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&self.state[..]).take(STATE_MOST).read_to_end(&mut raw)?;
+        ensure!(!raw.is_empty(), "the server's save in slot {n} is empty");
+        let png = srm.with_extension(format!("{n}.png"));
+        if self.picture.is_empty() {
+            let _ = std::fs::remove_file(png);
+        } else {
+            std::fs::write(png, &self.picture)?;
+        }
+        let mut out = MARK.to_vec();
+        out.extend([0; 20]);
+        out.extend(self.disc.to_le_bytes());
+        let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
+        z.write_all(&raw)?;
+        let (to, part) = (slot_file(srm, n), srm.with_extension(PART));
+        let mut f = std::fs::File::create(&part)?;
+        f.write_all(&z.finish()?)?;
+        f.set_modified(UNIX_EPOCH + Duration::from_millis(at as u64))?;
+        f.sync_all()?;
+        Ok(std::fs::rename(part, to)?)
+    }
+}
+
 /// The core a state is from. Deck used to play Game Boy games on another, and those go on there.
 fn made_on<'a>(srm: &Path, core: &'a str, state: &[u8]) -> &'a str {
     let gb = srm.parent().and_then(Path::file_name).is_some_and(|d| d == "GB" || d == "GBC");

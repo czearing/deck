@@ -1,7 +1,7 @@
 //! Keeps in-game saves on the user's own server, so a game goes on from where it was left on any device. A save
 //! only moves when it changed: here, it's sent; there, it's fetched; in both, the player picks.
 use crate::pc;
-use crate::saves::{self, blank, hex, sum, At, Files, Save, BIGGEST};
+use crate::saves::{self, blank, hex, sum, At, Files, Save, Slot, BIGGEST, SLOTS};
 pub use crate::server::Fail;
 use crate::server::{self, Server};
 use anyhow::{Context, Result};
@@ -67,7 +67,14 @@ fn ask(server: &Server, method: &str, id: &str, heads: &[(&str, &str)], body: Op
         "GET" => 0,
         _ => 25 + body.map_or(0, |b| b.len() as u64 >> 17),
     };
-    let once = || server.call(method, &format!("/saves/{id}"), heads, body, wait);
+    let res = reach(server, method, id, heads, body, wait)?;
+    // Something in between may have marked it weak.
+    let rev = res.header("etag").map(|e| e.trim_start_matches("W/").to_string()).context("the save has no ETag")?;
+    Ok((res, rev))
+}
+
+fn reach(server: &Server, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
+    let once = || server.call(method, &format!("/saves/{path}"), heads, body, wait);
     let how = match once() {
         // A connection can drop where a new one goes right through.
         Err(Fail::Away) if method != "HEAD" => once(),
@@ -77,10 +84,7 @@ fn ask(server: &Server, method: &str, id: &str, heads: &[(&str, &str)], body: Op
         return Err(away());
     }
     *AWAY.lock().unwrap() = None;
-    let res = how?;
-    // Something in between may have marked it weak.
-    let rev = res.header("etag").map(|e| e.trim_start_matches("W/").to_string()).context("the save has no ETag")?;
-    Ok((res, rev))
+    how
 }
 
 pub fn away() -> Fail {
@@ -259,10 +263,25 @@ pub fn sync(data: &Path, db: &Connection, system: &str, rom: &str, save: &Save, 
         None => id(db, system, rom)?,
     };
     let game = Game { data, db, key: &save.key, shared: save.shared, id, server };
-    match game.step(&save.at, pick) {
+    // Slots first: a browser only looks for new ones once the save itself is new.
+    let slots = game.slots(&save.at, pick);
+    let done = match game.step(&save.at, pick) {
         Err(Fail::Stale) => game.step(&save.at, if pick == Pick::Send { pick } else { Pick::Ask }),
         done => done,
-    }
+    };
+    if matches!(done, Ok(Done::Fine)) { slots } else { done }
+}
+
+/// When each slot was saved the last time it was the same here and there.
+fn slots_known(db: &Connection, key: &str) -> [i64; SLOTS] {
+    kept(db, &format!("slots:{key}")).and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+}
+
+/// Whether a slot was saved since it was last sent.
+fn slots_due(db: &Connection, key: &str, at: &At) -> bool {
+    let At::Own(srm, _) = at else { return false };
+    let mine = saves::slots(srm);
+    mine != [0; SLOTS] && kept(db, "slots").is_some() && mine.iter().zip(slots_known(db, key)).any(|(m, k)| *m > 0 && *m != k)
 }
 
 /// Finds out from the server where a PC game that hasn't been played here keeps its saves.
@@ -300,6 +319,102 @@ impl Game<'_> {
             Some(one) => spare(self.data, &self.id, &one.0, "sav"),
             None => spare(self.data, &self.id, &at.zip(save, &Value::Null)?, "zip"),
         }
+    }
+
+    /// Brings the slots here and there together, each by itself.
+    fn slots(&self, at: &At, pick: Pick) -> Result<Done, Fail> {
+        let At::Own(srm, core) = at else { return Ok(Done::Fine) };
+        if kept(self.db, "slots").is_none() || pick == Pick::Send && !slots_due(self.db, self.key, at) {
+            return Ok(Done::Fine);
+        }
+        if AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            LATE.store(true, Relaxed);
+            return Err(Fail::Away);
+        }
+        let res = match reach(&self.server, "GET", &format!("{}/slots", self.id), &[("x-core", core)], None, 10) {
+            Err(Fail::Never) => return Ok(Done::Fine),
+            res => res?,
+        };
+        let mut text = Vec::new();
+        res.into_reader().take(1 << 16).read_to_end(&mut text).map_err(|_| away())?;
+        let list: Value = serde_json::from_slice(&text)?;
+        let (mine, mut known) = (saves::slots(srm), slots_known(self.db, self.key));
+        let mut clash = None;
+        for i in 0..SLOTS {
+            let (n, here, there) = (i + 1, mine[i], list["slots"][(i + 1).to_string()].as_i64().unwrap_or(0));
+            let new = here > 0 && here != known[i];
+            if here != there {
+                if new && (there == 0 || there == known[i]) {
+                    self.send_slot(srm, core, n, here, there)?;
+                } else if new && pick == Pick::Mine {
+                    let (theirs, _) = self.fetch_slot(core, n)?;
+                    self.spare_slot(&theirs)?;
+                    self.send_slot(srm, core, n, here, there)?;
+                } else if new && pick != Pick::Theirs {
+                    clash = clash.or(Some(Done::Clash(here / 1000, there / 1000)));
+                    continue;
+                } else if there > 0 && pick != Pick::Send && (new || here == 0 || there != known[i]) {
+                    let (theirs, at) = self.fetch_slot(core, n)?;
+                    if here > 0 {
+                        self.spare_slot(&Slot::read(srm, core, n)?)?;
+                    }
+                    theirs.write(srm, n, at)?;
+                    known[i] = at;
+                    keep(self.db, &format!("slots:{}", self.key), &serde_json::to_string(&known)?)?;
+                    continue;
+                } else {
+                    continue;
+                }
+            }
+            if known[i] != here {
+                known[i] = here;
+                keep(self.db, &format!("slots:{}", self.key), &serde_json::to_string(&known)?)?;
+            }
+        }
+        Ok(clash.unwrap_or(Done::Fine))
+    }
+
+    fn spare_slot(&self, slot: &Slot) -> Result<()> {
+        spare(self.data, &format!("{}-slots", self.id), &slot.state, "state.gz")
+    }
+
+    fn send_slot(&self, srm: &Path, core: &str, n: usize, at: i64, there: i64) -> Result<(), Fail> {
+        let slot = Slot::read(srm, core, n)?;
+        let mut body = slot.picture.clone();
+        body.extend(std::fs::read(srm).unwrap_or_default());
+        body.extend(&slot.state);
+        let text = |n: usize| n.to_string();
+        let (picture, state, disc, time) = (text(slot.picture.len()), text(slot.state.len()), slot.disc.to_string(), at.to_string());
+        let was = format!("\"{there}\"");
+        let heads = [
+            if there == 0 { ("if-none-match", "*") } else { ("if-match", &*was) },
+            ("x-core", &slot.core),
+            ("x-picture-size", &picture),
+            ("x-state-size", &state),
+            ("x-disc", &disc),
+            ("x-saved-at", &time),
+        ];
+        let wait = 25 + (body.len() as u64 >> 17);
+        match reach(&self.server, "PUT", &format!("{}/slots/{n}", self.id), &heads, Some(&body), wait) {
+            // Another device was just ahead. The next time sees what it saved.
+            Err(Fail::Stale) => {
+                LATE.store(true, Relaxed);
+                Err(Fail::Other(format!("slot {n} was just saved on another device")))
+            }
+            res => res.map(drop),
+        }
+    }
+
+    fn fetch_slot(&self, core: &str, n: usize) -> Result<(Slot, i64), Fail> {
+        let res = reach(&self.server, "GET", &format!("{}/slots/{n}", self.id), &[("x-core", core)], None, 0)?;
+        let number = |name: &str| res.header(name).and_then(|v| v.trim_start_matches("W/").trim_matches('"').parse::<i64>().ok());
+        let at = number("etag").context("the slot has no ETag")?;
+        let size = |name: &str| number(name).unwrap_or(0) as usize;
+        let (picture, state, disc) = (size("x-picture-size"), size("x-state-size"), size("x-disc") as u32);
+        let mut all = Vec::new();
+        res.into_reader().take(BIGGEST).read_to_end(&mut all).map_err(|_| away())?;
+        let from = all.len().checked_sub(state).filter(|f| *f >= picture).context("the server's slot is cut short")?;
+        Ok((Slot { core: core.into(), disc, state: all[from..].to_vec(), picture: all[..picture].to_vec() }, at))
     }
 
     /// Puts a save in place, and keeps a copy of the one there.
@@ -388,14 +503,15 @@ impl Game<'_> {
             _ => {}
         }
         let There { rev, save: there, state, at: when } = fetch(&self.server, &self.id, Some(at))?;
-        if there.is_empty() {
-            // Nothing an emulator can use. Playing here sends a save that anything can.
-            self.note(&rev, at, &stamp, here.as_ref())?;
-            return Ok(Done::Fine);
-        }
-        let (there, note) = at.open(there, state)?;
+        let (there, note) = if there.is_empty() { Default::default() } else { at.open(there, state)? };
         let places = places(&note);
         if blank(&there) {
+            // Nothing this device can use. What was played here goes up beside it.
+            let only = |h: &&Files| changed && (pick == Pick::Send || h.keys().all(|k| k == saves::STATE));
+            let rev = match here.as_ref().filter(only) {
+                Some(save) => send(&rev, save, &places)?,
+                None => rev,
+            };
             self.note(&rev, at, &stamp, here.as_ref())?;
             return Ok(Done::Fine);
         }
@@ -414,9 +530,12 @@ impl Game<'_> {
             Pick::Theirs => Some(false),
             _ => None,
         };
+        let had = row.as_ref().map(|r| r.hash.clone());
         let new = match self.shared {
             true => saves::merge(&row.map(|r| r.parts).unwrap_or_default(), &save, &there, mine),
             false if !changed => Some(there.clone()),
+            // Only something this device can't use changed there.
+            false if had.as_ref() == Some(&theirs) => Some(save.clone()),
             false => mine.map(|m| if m { save.clone() } else { there.clone() }),
         };
         let Some(new) = new else {
@@ -450,7 +569,7 @@ pub fn due(db: &Connection, save: &Save) -> bool {
     let stamp = own(&save.at.stamp());
     let time = if let At::Own(p, _) = &save.at { At::File(p.clone()).time() } else { save.at.time() };
     let quiet = time.and_then(|t| t.elapsed().ok()).is_some_and(|t| t > Duration::from_secs(5));
-    !stamp.is_empty() && quiet && row(db, &save.key).is_none_or(|r| own(&r.stamp) != stamp)
+    !stamp.is_empty() && quiet && row(db, &save.key).is_none_or(|r| own(&r.stamp) != stamp) || slots_due(db, &save.key, &save.at)
 }
 
 /// Whether the server didn't answer a moment ago, so the background needn't ask it again yet.
@@ -475,7 +594,8 @@ pub fn catch_up(data: &Path, db: &Connection) -> Result<usize, Fail> {
     // Emulators are only looked for when some game's save changed, or never was on the server.
     let fresh = |g: &(String, String)| {
         let own = row(db, &g.1).or_else(|| row(db, &format!("@{}", g.0)));
-        own.map_or(g.0 == pc::ID && !saves::known(db, &g.1), |r| !r.stamp.is_empty() && r.stamp == r.at.stamp() && !placeless(&r.at))
+        let still = |r: Row| !r.stamp.is_empty() && r.stamp == r.at.stamp() && !placeless(&r.at) && !slots_due(db, &g.1, &r.at);
+        own.map_or(g.0 == pc::ID && !saves::known(db, &g.1), still)
     };
     let due: Vec<_> = all.into_iter().filter(|g| !fresh(g)).collect();
     let (mut met, mut bad, mut both) = (HashSet::new(), None, 0);
