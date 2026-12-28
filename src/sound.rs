@@ -19,6 +19,9 @@ pub enum Sound {
     Glide,
     Ok,
     Back,
+    /// A letter typed, and one deleted.
+    Key,
+    Erase,
 }
 
 /// When it starts and how fast it fades in seconds, its pitch, and how loud it is.
@@ -31,6 +34,9 @@ impl Sound {
             Sound::Glide => &[(0.0, 0.007, 1150.0, 0.030)],
             Sound::Ok => &[(0.0, 0.022, 784.0, 0.060), (0.045, 0.040, 1175.0, 0.060)],
             Sound::Back => &[(0.0, 0.022, 784.0, 0.050), (0.045, 0.035, 523.0, 0.055)],
+            // The tap of a key over the knock of it landing.
+            Sound::Key => &[(0.0, 0.003, 2300.0, 0.050), (0.0, 0.012, 440.0, 0.100)],
+            Sound::Erase => &[(0.0, 0.003, 1500.0, 0.045), (0.0, 0.016, 294.0, 0.110)],
         }
     }
 

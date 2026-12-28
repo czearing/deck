@@ -144,6 +144,9 @@ Steam and Backloggd as you open games. Run `deck fetch` to do it all in one pass
 | Favorite | Menu | `F` |
 | Power menu | View | `P` |
 
+While typing, X deletes (hold it to keep going), Y is the wide key on the left (a space, or `.com`), Menu is done and LT
+changes the letters where there are more. By touch, slide to another key to correct a letter before letting go.
+
 ## Build from source
 
 ```sh

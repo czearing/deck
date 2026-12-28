@@ -1,6 +1,6 @@
 //! Plays back steps from DECK_SCRIPT and saves screenshots, for checking the app without hands: `--features script`.
 use crate::input::Act;
-use eframe::egui::{Context, Event, Key, ViewportCommand};
+use eframe::egui::{pos2, vec2, Context, Event, Key, MouseWheelUnit, PointerButton, TouchDeviceId, TouchId, TouchPhase, ViewportCommand};
 use std::time::{Duration, Instant};
 
 pub struct Script {
@@ -11,17 +11,25 @@ pub struct Script {
     /// Seconds each frame took to work out and draw, without waiting for the screen.
     pub work: Vec<f32>,
     pub press: Vec<Event>,
+    /// What a controller is holding, until when.
+    hold: Option<(Act, Instant)>,
+    /// Where the page and the highlight were in each frame.
+    pub track: Vec<[f32; 2]>,
 }
 
 impl Default for Script {
     fn default() -> Self {
         let s = std::env::var("DECK_SCRIPT").unwrap_or_default();
         let steps: Vec<String> = s.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-        Script { steps: steps.into_iter(), next: Instant::now() + Duration::from_secs(2), shot: None, frames: vec![], work: vec![], press: vec![] }
+        Script { steps: steps.into_iter(), next: Instant::now() + Duration::from_secs(2), shot: None, frames: vec![], work: vec![], press: vec![], hold: None, track: vec![] }
     }
 }
 
 impl Script {
+    pub fn held(&self) -> Option<Act> {
+        self.hold.filter(|h| Instant::now() < h.1).map(|h| h.0)
+    }
+
     pub fn step(&mut self, ctx: &Context) -> Vec<Act> {
         ctx.request_repaint();
         self.frames.push(ctx.input(|i| i.unstable_dt));
@@ -54,6 +62,30 @@ impl Script {
             self.press = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).into();
         } else if let Some((key, pressed)) = ["down:", "up:"].iter().find_map(|p| Some((Key::from_name(s.strip_prefix(p)?)?, *p == "down:"))) {
             self.press = vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
+        } else if let Some(t) = s.strip_prefix("touch:") {
+            // touch:<finger>:<x>:<y>, and touch:<finger>:<x>:<y>:up to let go. The first finger is a mouse too, as it really is.
+            let n: Vec<f32> = t.split(':').filter_map(|n| n.parse().ok()).collect();
+            let [finger, x, y] = n[..] else { return vec![] };
+            let (pos, pressed) = (pos2(x, y), !t.ends_with(":up"));
+            let phase = if pressed { TouchPhase::Start } else { TouchPhase::End };
+            self.press = vec![Event::Touch { device_id: TouchDeviceId(1), id: TouchId(finger as u64), phase, pos, force: None }];
+            if finger == 0.0 {
+                self.press.push(Event::PointerMoved(pos));
+                self.press.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() });
+                self.press.extend((!pressed).then_some(Event::PointerGone));
+            }
+        } else if let Some(y) = s.strip_prefix("wheel:").and_then(|y| y.parse().ok()) {
+            // Straight away, so a shot right after shows the frame it moves in.
+            self.next = Instant::now();
+            let (unit, delta) = (MouseWheelUnit::Point, vec2(0.0, y));
+            self.press = vec![Event::PointerMoved(pos2(640.0, 500.0)), Event::MouseWheel { unit, delta, modifiers: Default::default() }];
+        } else if let Some((a, ms)) = s.strip_prefix("hold:").and_then(|s| s.split_once(':')) {
+            // hold:<Act>:<ms>
+            let end = Instant::now() + Duration::from_millis(ms.parse().unwrap_or(0));
+            self.hold = Act::named(a).map(|a| (a, end));
+            self.next = end;
+        } else if s == "track" {
+            println!("track {:?}", std::mem::take(&mut self.track));
         } else if s == "fps" {
             self.frames.sort_by(f32::total_cmp);
             let at = |q: f32| self.frames.get((self.frames.len() as f32 * q) as usize).map_or(0.0, |v| v * 1000.0);
@@ -64,10 +96,15 @@ impl Script {
             println!("work median {:.2}ms p99 {:.2}ms worst {:.2}ms", at(0.5), at(0.99), self.work.last().unwrap_or(&0.0) * 1000.0);
             self.work.clear();
         }
+        Act::named(&s).into_iter().collect()
+    }
+}
+
+impl Act {
+    fn named(s: &str) -> Option<Act> {
         use Act::*;
         [Up, Down, Left, Right, Ok, Back, Search, Filter, PrevShelf, NextShelf, PrevLetter, NextLetter, Favorite, Power]
             .into_iter()
-            .filter(|a| format!("{a:?}") == s)
-            .collect()
+            .find(|a| format!("{a:?}") == s)
     }
 }

@@ -1,5 +1,6 @@
 mod folders;
 mod home;
+mod keyboard;
 mod page;
 pub mod play;
 mod running;
@@ -54,56 +55,6 @@ const FACE: [(&str, Color32); 4] = [
     ("X", Color32::from_rgb(0x4a, 0xa3, 0xf0)),
     ("Y", Color32::from_rgb(0xf5, 0xc4, 0x51)),
 ];
-
-/// Where the on-screen keyboard goes: in the middle, along the bottom.
-fn keyboard(full: Rect) -> Rect {
-    let size = vec2((full.width() - GUTTER * 2.0).min(780.0), 5.0 * 50.0 + 26.0);
-    Rect::from_min_size(pos2(full.center().x - size.x / 2.0, full.bottom() - FOOT - 10.0 - size.y), size)
-}
-
-/// Draws the keys, three wide ones last; returns the one clicked.
-fn keys(ui: &mut Ui, full: Rect, rows: &[&str; 4], last: [&str; 3], (row, col): (usize, usize)) -> Option<(usize, usize)> {
-    let p = ui.painter().clone();
-    let (panel, gap) = (keyboard(full), 6.0);
-    let k = vec2((panel.width() - 32.0 + gap) / 10.0 - gap, 44.0);
-    // Touches between the keys stop here instead of reaching a game behind them.
-    ui.interact(panel, Id::new("keyboard"), Sense::click_and_drag());
-    p.rect(panel, 14.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
-    let mut keys: Vec<(usize, usize, usize, String)> = Vec::new();
-    for (r, row) in rows.iter().enumerate() {
-        keys.extend(row.chars().enumerate().map(|(c, ch)| (r, c, 1, ch.to_string())));
-    }
-    for ((c, n), name) in [(0, 4), (4, 3), (7, 3)].into_iter().zip(last) {
-        keys.push((4, c, n, name.into()));
-    }
-    let mut hit = None;
-    for (r, c, n, name) in keys {
-        let on = row == r && (c..c + n).contains(&col);
-        let min = panel.min + vec2(16.0 + c as f32 * (k.x + gap), 16.0 + r as f32 * (k.y + gap));
-        let b = Rect::from_min_size(min, vec2(n as f32 * (k.x + gap) - gap, k.y));
-        p.rect_filled(b, 8.0, if on { ACCENT } else { SURFACE_3 });
-        centered(&p, b, &name, bold(16.0), if on { BG } else { TEXT });
-        if ui.interact(b, Id::new(("key", r, c)), Sense::click()).clicked() {
-            hit = Some((r, c));
-        }
-    }
-    hit
-}
-
-/// Adds what was typed or pasted.
-fn typed(ui: &Ui, text: &mut String) {
-    ui.input(|i| {
-        for e in &i.events {
-            match e {
-                Event::Text(t) | Event::Paste(t) => text.push_str(t.trim_matches(['\r', '\n'])),
-                Event::Key { key: Key::Backspace, pressed: true, .. } => drop(text.pop()),
-                _ => {}
-            }
-        }
-    });
-}
-
-const KEYS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm-.&"];
 
 enum Ask {
     List(u64, Query),
@@ -173,7 +124,7 @@ enum View {
     Grid,
     Game(Box<Page>),
     Filter { facet: usize, at: usize, top: f32 },
-    Search { row: usize, col: usize },
+    Search(keyboard::Board),
     Power(usize),
     /// The folders games are in, and the item selected.
     Folders(folders::Place, usize),
@@ -232,6 +183,9 @@ pub struct App {
     cols: usize,
     top: f32,
     follow: bool,
+    /// How much of the way to what's selected things move in this frame.
+    pace: f32,
+    mark: Option<Mark>,
     trail: Vec<(Query, Option<u32>)>,
     view: View,
     home: Home,
@@ -245,6 +199,13 @@ pub struct App {
     read: Option<Instant>,
     #[cfg(feature = "script")]
     script: crate::script::Script,
+}
+
+/// The highlight as drawn, on its way to what's selected.
+struct Mark {
+    /// The list it's in. In another it starts afresh.
+    list: (&'static str, u64),
+    r: Rect,
 }
 
 fn bold(size: f32) -> FontId {
@@ -488,6 +449,8 @@ impl App {
             cols: 1,
             top: 0.0,
             follow: true,
+            pace: 1.0,
+            mark: None,
             trail: Vec::new(),
             view: View::Grid,
             home: Home::default(),
@@ -854,7 +817,7 @@ impl App {
             }
             View::Game(p) => p.place(),
             View::Filter { facet, at, .. } => [2, 0, *facet, *at],
-            View::Search { row, col } => [3, 0, *row, *col],
+            View::Search(_) => [3, 0, 0, 0],
             View::Power(at) => [4, 0, 0, *at],
             View::Folders(_, at) => [5, 0, 0, *at],
             View::Server(step) => step.place(),
@@ -862,6 +825,9 @@ impl App {
     }
 
     fn act(&mut self, a: Act, ctx: &Context) {
+        if self.act_board(a) {
+            return;
+        }
         let was = self.place();
         self.react(a, ctx);
         let sound = match a {
@@ -876,10 +842,10 @@ impl App {
 
     fn react(&mut self, a: Act, ctx: &Context) {
         match self.view {
-            View::Search { row, col } => self.act_search(a, row, col),
+            View::Search(_) => {}
             View::Folders(..) => self.act_folders(a),
             View::Server(_) => self.act_server(a),
-            _ if a == Act::Search && !matches!(self.view, View::Power(_)) => self.view = View::Search { row: 1, col: 0 },
+            _ if a == Act::Search && !matches!(self.view, View::Power(_)) => self.search(),
             View::Power(at) => self.act_power(a, at, ctx),
             _ if a == Act::Power => self.view = View::Power(0),
             View::Grid => self.act_grid(a),
@@ -913,36 +879,6 @@ impl App {
             _ => {}
         }
         self.view = View::Filter { facet, at, top };
-    }
-
-    fn act_search(&mut self, a: Act, mut row: usize, mut col: usize) {
-        match a {
-            // Up past the keys goes into the results.
-            Act::Up if row == 0 => return self.view = View::Grid,
-            Act::Up => row -= 1,
-            Act::Down if row < KEYS.len() => row += 1,
-            Act::Left => col = (col + 9) % 10,
-            Act::Right => col = (col + 1) % 10,
-            Act::Ok if self.input.pad || cfg!(feature = "script") => return self.key(row, col),
-            Act::Down | Act::Ok | Act::Filter => return self.view = View::Grid,
-            // Only the keyboard goes: Back again, in the results, clears the search.
-            Act::Back => return self.view = View::Grid,
-            _ => {}
-        }
-        self.view = View::Search { row, col };
-    }
-
-    fn key(&mut self, row: usize, col: usize) {
-        let mut q = self.query.clone();
-        match KEYS.get(row).and_then(|k| k.chars().nth(col)) {
-            Some(c) => q.text.push(c),
-            None if col < 4 => q.text.push(' '),
-            None if col < 7 => {
-                q.text.pop();
-            }
-            None => return self.view = View::Grid,
-        }
-        self.show(q);
     }
 
     /// Narrows to a tag, replacing any of its kind. From a game's page it starts afresh.
@@ -1009,24 +945,14 @@ impl App {
     }
 
     fn browse(&mut self, ui: &mut Ui, ctx: &Context) {
-        let typing = matches!(self.view, View::Search { .. });
-        if typing {
-            let mut q = self.query.clone();
-            for e in ctx.input(|i| i.events.clone()) {
-                match e {
-                    Event::Text(t) => q.text.push_str(&t),
-                    Event::Key { key: Key::Backspace, pressed: true, .. } => {
-                        q.text.pop();
-                    }
-                    _ => {}
-                }
-            }
-            if q != self.query {
-                self.show(q);
-            }
+        self.typed(ctx);
+        let typing = self.view.board().is_some() || matches!(self.view, View::Server(_));
+        #[cfg(feature = "script")]
+        {
+            self.input.fake.0 = self.script.held();
         }
         #[allow(unused_mut)]
-        let mut acts = self.input.acts(ctx, typing || matches!(self.view, View::Server(_)));
+        let mut acts = self.input.acts(ctx, typing);
         #[cfg(feature = "script")]
         acts.extend(self.script.step(ctx));
         if self.leaving.is_some() {
@@ -1039,6 +965,8 @@ impl App {
         for a in acts {
             self.act(a, ctx);
         }
+
+        self.pace = self.input.pace(ctx);
 
         let full = ui.max_rect();
         let p = ui.painter().clone();
@@ -1053,13 +981,22 @@ impl App {
             View::Grid => {}
             View::Game(..) => self.game(ui, full),
             View::Filter { .. } => self.filter(ui, full),
-            View::Search { .. } => self.search(ui, full),
+            View::Search(_) => self.draw_board(ui, full),
             View::Power(at) => self.power(ui, full, at, ctx),
             View::Folders(..) => self.draw_folders(ui, full),
             View::Server(_) => self.draw_server(ui, full),
         }
         self.footer(&p, full);
         self.waiting(ui, full);
+        #[cfg(feature = "script")]
+        {
+            let y = match &self.view {
+                View::Game(p) => p.y,
+                _ if self.at_home() => self.home.y,
+                _ => self.top,
+            };
+            self.script.track.push([y, self.mark.as_ref().map_or(0.0, |m| m.r.min.y)]);
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, full: Rect) {
@@ -1114,7 +1051,7 @@ impl App {
         }
         let width = (right - nav_end - 24.0).clamp(110.0, 260.0);
         let find = Rect::from_min_size(pos2(right - width, full.top() + 22.0), vec2(width, 36.0));
-        let typing = matches!(self.view, View::Search { .. });
+        let typing = matches!(self.view, View::Search(_));
         p.rect(find, 8.0, SURFACE, Stroke::new(1.0, if typing { ACCENT } else { BORDER }), StrokeKind::Inside);
         let (text, color) = if self.query.text.is_empty() && !typing {
             ("Search".to_string(), TEXT_3)
@@ -1126,7 +1063,8 @@ impl App {
             button(&p, find.right() - 30.0, find.center().y, if pad { "X" } else { "/" }, pad);
         }
         if ui.interact(find, Id::new("find"), Sense::click()).clicked() {
-            self.view = View::Search { row: 1, col: 0 };
+            self.sounds.play(Sound::Ok);
+            self.search();
         }
 
         let count = match self.ids.len() {
@@ -1192,10 +1130,21 @@ impl App {
         p.text(area.center() + vec2(0.0, 10.0), Align2::CENTER_TOP, b, plain(14.0), TEXT_2);
     }
 
+    /// Draws the highlight on its way to `to`, where what's selected will be once the list has stopped. It keeps the
+    /// list's pace, so at the edge of the screen it stays still while games pass under it.
+    fn point(&mut self, p: &Painter, list: (&'static str, u64), to: Rect, radius: f32, follow: bool) {
+        let mut r = self.mark.as_ref().filter(|m| follow && m.list == list).map_or(to, |m| m.r);
+        for (from, to) in [(&mut r.min.x, to.min.x), (&mut r.min.y, to.min.y), (&mut r.max.x, to.max.x), (&mut r.max.y, to.max.y)] {
+            home::glide(from, to, self.pace, p.ctx());
+        }
+        self.mark = Some(Mark { list, r });
+        ring(p, r, radius);
+    }
+
     fn grid(&mut self, ui: &mut Ui, full: Rect) {
-        let typing = matches!(self.view, View::Search { .. });
+        let typing = matches!(self.view, View::Search(_));
         // The keyboard sits under the results, not over them.
-        let low = if typing { keyboard(full).top() - 8.0 } else { full.bottom() - FOOT };
+        let low = if typing { keyboard::area(full).top() - 8.0 } else { full.bottom() - FOOT };
         let area = Rect::from_min_max(full.min + vec2(0.0, HEAD), pos2(full.right(), low));
         let p = ui.painter().with_clip_rect(area);
         if self.ids.is_empty() {
@@ -1221,21 +1170,20 @@ impl App {
                 self.view = View::Grid;
             }
         }
+        let mut to = self.top;
         if self.follow {
             let y = (self.at / self.cols) as f32 * h;
             let low = (y + h - area.height() + 12.0).min(y);
-            let to = self.top.clamp(low, y).clamp(0.0, max);
-            let d = to - self.top;
+            to = self.top.clamp(low, y).clamp(0.0, max);
             // Glide to a near row; a far jump lands at once.
-            if d.abs() < 0.5 || d.abs() > area.height() * 3.0 {
+            if (to - self.top).abs() > area.height() * 3.0 {
                 self.top = to;
-            } else {
-                let dt = ui.input(|i| i.stable_dt).min(0.05);
-                self.top += d * (1.0 - (-dt * 18.0).exp());
-                ui.ctx().request_repaint();
             }
+            home::glide(&mut self.top, to, self.pace, ui.ctx());
         }
         self.top = self.top.clamp(0.0, max);
+        let to = if self.follow { to } else { self.top };
+        let down = home::whole(self.top, ui);
 
         let first = (self.top / h) as usize;
         let last = ((self.top + area.height()) / h) as usize + 1;
@@ -1253,8 +1201,13 @@ impl App {
         for i in range.rev() {
             let Some(g) = self.rows.get(&self.ids[i]).cloned() else { continue };
             let (c, r) = (i % self.cols, i / self.cols);
-            let min = pos2(area.left() + GUTTER + c as f32 * (w + GAP), area.top() + 12.0 + (r as f32 * h - self.top));
-            self.tile(&p, &g, min, w, i == self.at && matches!(self.view, View::Grid), true);
+            let min = pos2(area.left() + GUTTER + c as f32 * (w + GAP), area.top() + 12.0 + (r as f32 * h - down));
+            self.tile(&p, &g, min, w, true);
+        }
+        if matches!(self.view, View::Grid) {
+            let (c, r) = (self.at % self.cols, self.at / self.cols);
+            let min = pos2(area.left() + GUTTER + c as f32 * (w + GAP), area.top() + 12.0 + (r as f32 * h - home::whole(to, ui)));
+            self.point(&p, ("grid", self.asked), Rect::from_min_size(min, Vec2::splat(w)), 8.0, self.follow);
         }
         if let (true, Some(at)) = (drag.clicked(), drag.interact_pointer_pos()) {
             if typing {
@@ -1275,7 +1228,7 @@ impl App {
         }
     }
 
-    fn tile(&mut self, p: &Painter, g: &Game, min: Pos2, w: f32, on: bool, named: bool) {
+    fn tile(&mut self, p: &Painter, g: &Game, min: Pos2, w: f32, named: bool) {
         let cover = Rect::from_min_size(min, vec2(w, w));
         p.rect(cover, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
         match g.card.as_deref().and_then(|a| self.art.get(a, Size::Card)) {
@@ -1315,9 +1268,6 @@ impl App {
                 p.line(vec![c + vec2(-3.5, -0.5), c + vec2(0.0, 3.0), c + vec2(3.5, -0.5)], pen);
                 p.line_segment([c + vec2(-4.5, 6.0), c + vec2(4.5, 6.0)], pen);
             }
-        }
-        if on {
-            ring(p, cover, 8.0);
         }
         if !named {
             return;
@@ -1391,16 +1341,10 @@ impl App {
         }
     }
 
-    /// Letters to pick with a controller; a keyboard types straight into the search box.
-    fn search(&mut self, ui: &mut Ui, full: Rect) {
-        let View::Search { row, col } = self.view else { return };
-        let hit = keys(ui, full, &KEYS, ["Space", "Delete", "Done"], (row, col));
-        if let Some((r, c)) = hit {
-            self.key(r, c);
-        }
-    }
-
     fn footer(&self, p: &Painter, full: Rect) {
+        if let Some(b) = self.view.board() {
+            return self.foot(p, full, b.hints(self.input.pad));
+        }
         let back = match () {
             _ if !self.at_home() => "Back",
             _ if self.home.at > 0 => "Top",
@@ -1424,7 +1368,7 @@ impl App {
             ],
             View::Power(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
             View::Folders(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
-            View::Server(ref step) => step.hints(self.input.pad),
+            View::Server(ref step) => step.hints(),
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
                 Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Saves(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
@@ -1433,8 +1377,7 @@ impl App {
             },
             View::Game(..) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"], ["Menu", "F", "Favorite"]],
             View::Filter { .. } => &[["A", "Enter", "Show"], ["B", "Esc", "Close"], ["LB RB", "← →", "Tag"]],
-            View::Search { .. } if self.input.pad => &[["A", "", "Type"], ["B", "", "Close"], ["Y", "", "Results"]],
-            View::Search { .. } => &[["", "Enter", "Results"], ["", "Esc", "Close"]],
+            View::Search(_) => &[],
         };
         self.foot(p, full, all);
         if matches!(self.view, View::Power(_)) {

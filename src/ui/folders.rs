@@ -1,4 +1,5 @@
 //! Where games are kept: adding, choosing and removing folders with nothing but a controller.
+use super::keyboard::{Entry, FOLDER};
 use super::page::{titled, Picked};
 use super::*;
 use std::path::Path;
@@ -11,7 +12,7 @@ pub enum Place {
     Seek(Option<PathBuf>, Option<Vec<PathBuf>>),
     /// What a new one is for.
     Kind(PathBuf),
-    Typed(String),
+    Typed(Entry),
 }
 use Place::*;
 
@@ -72,7 +73,7 @@ impl App {
         }
     }
 
-    fn seek(&mut self, at: Option<PathBuf>) {
+    pub(super) fn seek(&mut self, at: Option<PathBuf>) {
         let (saving, data) = (self.saving.clone(), self.data.clone());
         let (to, tell, ctx) = (at.clone(), self.tell.clone(), self.ctx.clone());
         // A sleeping drive or a network that's away can take a while to answer.
@@ -110,7 +111,7 @@ impl App {
                     let up = p.parent().map(PathBuf::from);
                     self.seek(up);
                 }
-                Kind(_) | Typed(_) => self.seek(None),
+                Kind(_) => self.seek(None),
                 _ => self.sought_enough(),
             },
             _ => {}
@@ -126,7 +127,7 @@ impl App {
             },
             Seek(None, all) => match all.as_ref().map(|a| a.get(i)) {
                 Some(Some(p)) => return self.seek(Some(p.clone())),
-                Some(None) => return self.view = View::Folders(Typed(String::new()), 0),
+                Some(None) => return self.view = View::Folders(Typed(Entry::new(&FOLDER)), 0),
                 None => return,
             },
             Seek(Some(p), Some(_)) if i == 0 => {
@@ -137,13 +138,7 @@ impl App {
                 Some(p) => return self.seek(Some(p.clone())),
                 None => return,
             },
-            Typed(t) => {
-                let p = PathBuf::from(t.trim());
-                if !p.is_absolute() || !p.is_dir() {
-                    return self.say("There's no folder there, or it isn't connected");
-                }
-                return self.found(p);
-            }
+            Typed(_) => return,
             Kind(p) => (0, p.clone(), "Added. Looking for games there"),
             One(p, true) if i == 0 => (1, p.clone(), "Downloads go there from now on"),
             One(p, _) => (2, p.clone(), "Removed from Deck. Its files are untouched"),
@@ -163,17 +158,25 @@ impl App {
         });
     }
 
-    pub(super) fn draw_folders(&mut self, ui: &mut Ui, full: Rect) {
-        let View::Folders(place, at) = &mut self.view else { return };
-        if let Typed(text) = place {
-            typed(ui, text);
+    pub(super) fn folder_entered(&mut self) {
+        let View::Folders(Typed(entry), _) = &self.view else { return };
+        let p = PathBuf::from(entry.text.trim());
+        if !p.is_absolute() || !p.is_dir() {
+            return self.say("There's no folder there, or it isn't connected");
         }
+        self.found(p);
+    }
+
+    pub(super) fn draw_folders(&mut self, ui: &mut Ui, full: Rect) {
+        let View::Folders(place, at) = &self.view else { return };
         let title = match place {
             List(_) => "Game folders".to_string(),
             One(p, _) | Kind(p) | Seek(Some(p), _) => p.display().to_string(),
             Seek(None, _) => self.saving.as_ref().map_or("Where are your games?".into(), |g| format!("Where are {}'s saves?", g.title)),
-            Typed(_) if cfg!(windows) => r"Type a folder's address, such as \\server\games".into(),
-            Typed(_) => "Type a folder's address".into(),
+            Typed(_) => {
+                let like = if cfg!(windows) { r"\\server\games or D:\Games" } else { "/mnt/games" };
+                return self.draw_entry(ui, full, "The folder's address", &format!("Such as {like}."));
+            }
         };
         let (names, at) = (items(place), *at);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -206,6 +209,6 @@ fn items(place: &Place) -> Vec<String> {
         Seek(None, Some(all)) => all.iter().map(|p| named(p)).chain(["Type an address".into()]).collect(),
         Seek(_, Some(all)) => ["Use this folder".into()].into_iter().chain(all.iter().map(|p| named(p))).collect(),
         Kind(_) => vec!["Play games from here".into(), "Only download games from here".into()],
-        Typed(t) => vec![if t.is_empty() { "…".into() } else { t.clone() }],
+        Typed(_) => vec![],
     }
 }

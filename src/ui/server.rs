@@ -1,18 +1,17 @@
 //! Connecting to the player's own server, with a controller and a phone or a keyboard.
+use super::keyboard::{Entry, ADDRESS};
 use super::page::{titled, Picked};
 use super::*;
 use crate::cloud;
 use crate::server::{self, Fail, Server};
 use std::sync::Weak;
 
-/// Letters an address has.
-const LETTERS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl/", "zxcvbnm-.:"];
 const SYNC: &str = "Sync saves now";
 const AGAIN: &str = "Sign in again";
 const OUT: &str = "Sign out";
 
 pub enum Step {
-    Type { text: String, row: usize, col: usize },
+    Type(Entry),
     /// Looking for the server. Whoever does stops once this is dropped.
     Look(Arc<()>),
     /// Waiting for the player to allow it on the server's page.
@@ -30,17 +29,16 @@ pub enum News {
 impl Step {
     pub fn place(&self) -> [usize; 4] {
         match self {
-            Type { row, col, .. } => [6, 0, *row, *col],
+            Type(_) => [6, 0, 0, 0],
             Look(_) => [6, 1, 0, 0],
             Allow { .. } => [6, 2, 0, 0],
             On { at, .. } => [6, 3, 0, *at],
         }
     }
 
-    pub fn hints(&self, pad: bool) -> &'static [[&'static str; 3]] {
+    pub fn hints(&self) -> &'static [[&'static str; 3]] {
         match self {
-            Type { .. } if pad => &[["A", "", "Type"], ["X", "", "Delete"], ["B", "", "Close"]],
-            Type { .. } => &[["", "Enter", "Connect"], ["", "Esc", "Close"]],
+            Type(_) => &[],
             Look(_) => &[["B", "Esc", "Cancel"]],
             Allow { .. } => &[["A", "Enter", "Open in browser"], ["B", "Esc", "Cancel"]],
             On { .. } => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
@@ -55,7 +53,7 @@ impl App {
                 let first = if server::shut() { AGAIN } else { SYNC };
                 On { title: format!("{} · {}", s.door.name, s.user), items: vec![first, OUT], at: 0 }
             }
-            None => Type { text: String::new(), row: 1, col: 0 },
+            None => Type(Entry::new(&ADDRESS)),
         });
     }
 
@@ -104,22 +102,9 @@ impl App {
     }
 
     pub(super) fn act_server(&mut self, a: Act) {
-        let hands = self.input.pad || cfg!(feature = "script");
         let View::Server(step) = &mut self.view else { return };
         match step {
             _ if a == Act::Back => self.view = View::Grid,
-            Type { text, row, col } => match a {
-                Act::Up => *row = row.saturating_sub(1),
-                Act::Down => *row = (*row + 1).min(LETTERS.len()),
-                Act::Left => *col = (*col + 9) % 10,
-                Act::Right => *col = (*col + 1) % 10,
-                Act::Search => drop(text.pop()),
-                Act::Ok => {
-                    let at = if hands { (*row, *col) } else { (LETTERS.len(), 9) };
-                    self.server_key(at);
-                }
-                _ => {}
-            },
             Allow { url, .. } if a == Act::Ok => {
                 if device::open(url).is_err() {
                     self.say("Your browser couldn't be opened");
@@ -138,17 +123,11 @@ impl App {
         }
     }
 
-    fn server_key(&mut self, (row, col): (usize, usize)) {
-        let View::Server(Type { text, .. }) = &mut self.view else { return };
-        match LETTERS.get(row).and_then(|k| k.chars().nth(col)) {
-            Some(c) => text.push(c),
-            None if col < 4 => text.push_str(".com"),
-            None if col < 7 => drop(text.pop()),
-            None if text.trim().is_empty() => self.say("Type your server's address first"),
-            None => {
-                let address = text.clone();
-                self.connect(address);
-            }
+    pub(super) fn server_entered(&mut self) {
+        let View::Server(Type(entry)) = &self.view else { return };
+        match entry.text.trim() {
+            "" => self.say("Type your server's address first"),
+            _ => self.connect(entry.text.clone()),
         }
     }
 
@@ -191,23 +170,9 @@ impl App {
         let View::Server(step) = &mut self.view else { return };
         let p = ui.painter().clone();
         match step {
-            Type { text, row, col } => {
-                typed(ui, text);
-                let shade = ui.interact(full, Id::new("shade"), Sense::click());
-                p.rect_filled(full, 0.0, Color32::from_black_alpha(220));
-                let r = keyboard(full);
-                let field = Rect::from_min_size(r.min - vec2(0.0, 68.0), vec2(r.width(), 52.0));
-                line(&p, field.min - vec2(0.0, 66.0), "Your server's address", bold(20.0), TEXT, r.width());
+            Type(_) => {
                 let what = "It keeps your saves in step on every device, and can have games to download.";
-                line(&p, field.min - vec2(0.0, 34.0), what, plain(14.0), TEXT_2, r.width());
-                p.rect(field, 10.0, SURFACE, Stroke::new(1.0, ACCENT), StrokeKind::Inside);
-                line(&p, field.min + vec2(16.0, 16.0), &format!("{text}|"), plain(17.0), TEXT, r.width() - 32.0);
-                let at = (*row, *col);
-                if let Some(k) = keys(ui, full, &LETTERS, [".com", "Delete", "Connect"], at) {
-                    self.server_key(k);
-                } else if shade.clicked() && shade.interact_pointer_pos().is_some_and(|c| c.y < field.top() - 80.0) {
-                    self.view = View::Grid;
-                }
+                self.draw_entry(ui, full, "Your server's address", what);
             }
             Look(_) => {
                 p.rect_filled(full, 0.0, Color32::from_black_alpha(170));

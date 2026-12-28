@@ -10,13 +10,15 @@ const ROW: f32 = TILE + 62.0;
 pub struct Home {
     rows: Vec<Row>,
     pub at: usize,
-    y: f32,
+    pub y: f32,
     follow: bool,
     heard: bool,
     /// The selected game's details, and when it was selected.
     pub more: Option<(u32, Detail, Instant)>,
     /// The last game looked up online, so each is asked for once.
     sought: Option<u32>,
+    /// The picture behind it, kept until the next one is ready.
+    picture: Option<String>,
 }
 
 struct Row {
@@ -32,13 +34,44 @@ fn games(n: u32) -> String {
     }
 }
 
-pub fn glide(from: &mut f32, to: f32, ui: &Ui) {
+/// Moves `pace` of the way to what's selected, without creeping up to it at the end.
+pub fn glide(from: &mut f32, to: f32, pace: f32, ctx: &Context) {
+    const LEAST: f32 = 4.0;
     let d = to - *from;
-    if d.abs() < 0.5 {
+    if d.abs() <= LEAST {
         *from = to;
     } else {
-        *from += d * (1.0 - (-ui.input(|i| i.stable_dt).min(0.05) * 18.0).exp());
-        ui.ctx().request_repaint();
+        *from += d.signum() * (d.abs() * pace).max(LEAST);
+        ctx.request_repaint();
+    }
+}
+
+/// How far to draw something scrolled, in whole pixels. Between them, text and pictures round differently and shake.
+pub fn whole(y: f32, ui: &Ui) -> f32 {
+    pixels(y, ui.ctx().pixels_per_point())
+}
+
+/// A touch short of the pixel, as what's laid out half way between two would round either way from frame to frame.
+fn pixels(y: f32, n: f32) -> f32 {
+    ((y * n).round() - 0.1) / n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolls_everything_by_the_same_pixels() {
+        for n in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let drawn = |at: f32, y: f32| ((at - pixels(y, n)) * n).round();
+            for step in 0..2000 {
+                let y = step as f32 * 0.7;
+                let moved = (y * n).round();
+                for at in [78.0, 266.0, 277.0, 511.0, 745.0, 1213.0] {
+                    assert_eq!(drawn(at, 0.0) - drawn(at, y), moved, "{at} down {y} at {n}");
+                }
+            }
+        }
     }
 }
 
@@ -148,11 +181,16 @@ impl App {
             }
         }
         let max = (self.home.rows.len() as f32 * ROW - area.height()).max(0.0);
+        let mut end_y = (self.home.at as f32 * ROW).min(max);
         if self.home.follow {
-            let to = (self.home.at as f32 * ROW).min(max);
-            glide(&mut self.home.y, to, ui);
+            glide(&mut self.home.y, end_y, self.pace, ui.ctx());
         }
         self.home.y = self.home.y.clamp(0.0, max);
+        if !self.home.follow {
+            end_y = self.home.y;
+        }
+        let mut mark = None;
+        let down = whole(self.home.y, ui);
 
         let first = (self.home.y / ROW) as usize;
         let last = (((self.home.y + area.height()) / ROW) as usize + 1).min(self.home.rows.len());
@@ -164,25 +202,34 @@ impl App {
             let r = &mut self.home.rows[i];
             let all = r.last();
             let end = ((all + 1) as f32 * step - GAP - width).max(0.0);
+            let mut end_x = r.x;
             if follow && on {
                 let x = r.at as f32 * step;
                 let to = r.x.max(x + step + 40.0 - width).min(x).clamp(0.0, end);
-                glide(&mut r.x, to, ui);
+                glide(&mut r.x, to, self.pace, ui.ctx());
+                end_x = to;
             }
             r.x = r.x.clamp(0.0, end);
-            let (x, at) = (r.x, r.at);
+            if !follow {
+                end_x = r.x;
+            }
+            if on {
+                let min = pos2(GUTTER + r.at as f32 * step - whole(end_x, ui), 36.0 + i as f32 * ROW - whole(end_y, ui));
+                mark = Some(Rect::from_min_size(area.min + min.to_vec2(), Vec2::splat(TILE)));
+            }
+            let (x, at) = (whole(r.x, ui), r.at);
             let from = ((x - GUTTER).max(0.0) / step) as usize;
             let to = ((x + width + GUTTER) / step) as usize + 1;
             let ids: Vec<u32> = r.rail.ids.iter().copied().skip(from).take(to - from).collect();
             let systems: Vec<_> = r.rail.systems.iter().skip(from).take(to - from).cloned().collect();
-            let y = area.top() + i as f32 * ROW - self.home.y;
+            let y = area.top() + i as f32 * ROW - down;
             let color = if on { TEXT } else { TEXT_2 };
             line(&p, pos2(area.left() + GUTTER, y + 4.0), &r.rail.title, bold(17.0), color, width);
             self.need(&ids);
             let place = |n: usize| pos2(area.left() + GUTTER + n as f32 * step - x, y + 36.0);
             for (n, id) in ids.iter().enumerate() {
                 if let Some(g) = self.rows.get(id).cloned() {
-                    self.tile(&p, &g, place(from + n), TILE, on && browsing && at == from + n, false);
+                    self.tile(&p, &g, place(from + n), TILE, false);
                 }
             }
             for (n, (id, count)) in systems.iter().enumerate() {
@@ -192,9 +239,6 @@ impl App {
                 let r = Rect::from_min_size(place(all), vec2(TILE, TILE));
                 p.rect(r, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
                 centered(&p, r, "See all", bold(15.0), TEXT_2);
-                if on && browsing && at == all {
-                    ring(&p, r, 8.0);
-                }
             }
             if let (true, Some(c)) = (touch.clicked(), touch.interact_pointer_pos()) {
                 let n = ((c.x - area.left() - GUTTER + x) / step).floor();
@@ -202,6 +246,9 @@ impl App {
                     hit = Some((i, n as usize));
                 }
             }
+        }
+        if let Some(r) = mark.filter(|_| browsing) {
+            self.point(&p, ("home", 0), r, 8.0, self.home.follow);
         }
         if let Some((i, n)) = hit {
             self.home.at = i;
@@ -220,9 +267,6 @@ impl App {
         }
         line(p, r.left_bottom() + vec2(14.0, -44.0), tag::platform(id), bold(14.0), TEXT, TILE - 28.0);
         line(p, r.left_bottom() + vec2(14.0, -25.0), &games(count), plain(12.0), TEXT_3, TILE - 28.0);
-        if on {
-            ring(p, r, 8.0);
-        }
     }
 
     fn hero(&mut self, ui: &mut Ui, r: Rect) {
@@ -259,7 +303,13 @@ impl App {
         // Moving along a row doesn't fetch every game's picture, only the one it stops on.
         if waited < REST {
             ui.ctx().request_repaint_after(REST - waited);
-        } else if let Some(t) = more.shots.iter().find(|s| !self.art.missing(s)).and_then(|s| self.art.get(s, Size::Shot)) {
+        } else {
+            let shot = more.shots.iter().find(|s| !self.art.missing(s));
+            if shot.is_none_or(|s| self.art.get(s, Size::Shot).is_some()) {
+                self.home.picture = shot.cloned();
+            }
+        }
+        if let Some(t) = self.home.picture.as_ref().and_then(|s| self.art.get(s, Size::Shot)) {
             let b = Rect::from_min_max(pos2(r.left() + r.width() * 0.45, r.top()), r.max);
             let shape = epaint::RectShape::filled(b, 0.0, Color32::from_gray(150));
             p.add(shape.with_texture(t.id(), page::crop(t.size_vec2(), b)));

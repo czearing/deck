@@ -46,7 +46,11 @@ pub struct Page {
     /// Quitting was asked for once.
     sure: bool,
     /// How far down the page is, and how far along its reviews, pictures and games like it are.
-    y: f32,
+    pub y: f32,
+    /// How far down the text being read is drawn, on its way to where it was moved.
+    read: f32,
+    /// How far down it goes, from when it was last drawn.
+    end: f32,
     x: [f32; 3],
     follow: bool,
 }
@@ -258,7 +262,7 @@ impl App {
         }
         let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
         let versions = versions::of(&self.db, g.id).unwrap_or_default().into();
-        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: crate::server::get(&self.data).is_some(), g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 3], follow: true }));
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: crate::server::get(&self.data).is_some(), g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, read: 0.0, end: f32::INFINITY, x: [0.0; 3], follow: true }));
     }
 
     /// Plays a game that's here or on the server, and downloads any other.
@@ -443,8 +447,8 @@ impl App {
                 (_, Act::Back | Act::Ok) => page.over = Over::No,
                 (Over::Shot(i), Act::Left) => *i = (*i + shots - 1) % shots,
                 (Over::Shot(i), Act::Right) => *i = (*i + 1) % shots,
-                (Over::Read(Some(i), y), Act::Left) => (*i, *y) = ((*i + reviews - 1) % reviews, 0.0),
-                (Over::Read(Some(i), y), Act::Right) => (*i, *y) = ((*i + 1) % reviews, 0.0),
+                (Over::Read(Some(i), y), Act::Left) => (*i, *y, page.read) = ((*i + reviews - 1) % reviews, 0.0, 0.0),
+                (Over::Read(Some(i), y), Act::Right) => (*i, *y, page.read) = ((*i + 1) % reviews, 0.0, 0.0),
                 (Over::Read(_, y), Act::Up) => *y -= 90.0,
                 (Over::Read(_, y), Act::Down) => *y += 90.0,
                 _ => {}
@@ -557,11 +561,11 @@ impl App {
             }
             Spot::Tag(f, v) => self.tagged((f, v)),
             Spot::Text => {
-                page.over = Over::Read(None, 0.0);
+                (page.over, page.read) = (Over::Read(None, 0.0), 0.0);
                 self.view = View::Game(page);
             }
             Spot::Review(i) => {
-                page.over = Over::Read(Some(i), 0.0);
+                (page.over, page.read) = (Over::Read(Some(i), 0.0), 0.0);
                 self.view = View::Game(page);
             }
             Spot::Like(i) => {
@@ -590,17 +594,19 @@ impl App {
         let rows = page.spots();
         let on = page.spot().filter(|_| page.over == Over::No);
         let mut hit = None;
+        // The selected spot and how round it is.
+        let mut mark: Option<(Rect, f32)> = None;
         let view = Rect::from_min_max(full.min, full.max - vec2(0.0, FOOT));
         let p = ui.painter().with_clip_rect(view);
         let touch = ui.interact(view, Id::new("page"), Sense::click_and_drag());
         if page.over == Over::No {
             let by = ui.input(|i| i.smooth_scroll_delta.y) + if touch.dragged() { touch.drag_delta().y } else { 0.0 };
             if by != 0.0 {
-                (page.follow, page.y) = (false, (page.y - by).max(0.0));
+                (page.follow, page.y) = (false, (page.y - by).clamp(0.0, page.end));
             }
         }
         p.rect_filled(full, 0.0, BG);
-        let top = view.top() - page.y;
+        let top = view.top() - home::whole(page.y, ui);
         // A picture from the game, faded into the page.
         if let Some(t) = page.more.shots.first().and_then(|s| self.art.get(s, Size::Full)) {
             let r = Rect::from_min_size(pos2(full.left(), top), vec2(full.width(), 430.0));
@@ -686,7 +692,7 @@ impl App {
             }
             p.galley(r.center() - t.size() / 2.0, t, text);
             if on.as_ref() == Some(s) {
-                ring(&p, r, 10.0);
+                mark = Some((r, 10.0));
             }
             if ui.interact(r, Id::new(("do", i)), Sense::click()).clicked() {
                 hit = Some(s.clone());
@@ -700,7 +706,7 @@ impl App {
             let r = wrapped(&p, pos2(left, y), &short, plain(15.0), TEXT_2, w, lines);
             let r = Rect::from_min_size(r.min, vec2(w, r.height()));
             if on == Some(Spot::Text) {
-                ring(&p, r.expand(6.0), 8.0);
+                mark = Some((r.expand(6.0), 8.0));
             }
             if ui.interact(r, Id::new("text"), Sense::click()).clicked() {
                 hit = Some(Spot::Text);
@@ -725,8 +731,11 @@ impl App {
             y = titled(y, "More like this", "");
             let at = if let Some(Spot::Like(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), TILE + 48.0));
-            for (i, r) in self.strip(ui, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
-                self.tile(&p, &page.like[i], r.min, TILE, at == Some(i), true);
+            for (i, r, ends) in self.strip(ui, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
+                self.tile(&p, &page.like[i], r.min, TILE, true);
+                if at == Some(i) {
+                    mark = Some((Rect::from_min_size(ends.min, Vec2::splat(TILE)), 8.0));
+                }
                 if ui.interact(r, Id::new(("like", i)), Sense::click()).clicked() {
                     hit = Some(Spot::Like(i));
                 }
@@ -747,10 +756,10 @@ impl App {
             y = titled(y, "Reviews", &note);
             let at = if let Some(Spot::Review(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), CARD.y));
-            for (i, r) in self.strip(ui, strip, count, CARD.x, at.filter(|_| page.follow), &mut page.x[0]) {
+            for (i, r, ends) in self.strip(ui, strip, count, CARD.x, at.filter(|_| page.follow), &mut page.x[0]) {
                 self.review(&p, r, &page.more.reviews[i]);
                 if at == Some(i) {
-                    ring(&p, r, 12.0);
+                    mark = Some((ends, 12.0));
                 }
                 if ui.interact(r, Id::new(("review", i)), Sense::click()).clicked() {
                     hit = Some(Spot::Review(i));
@@ -771,14 +780,14 @@ impl App {
             y = titled(y, "Screenshots", "");
             let at = if let Some(Spot::Shot(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), SHOT.y));
-            for (i, r) in self.strip(ui, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
+            for (i, r, ends) in self.strip(ui, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
                 p.rect_filled(r, 8.0, SURFACE_2);
                 if let Some(t) = self.art.get(&page.more.shots[i], Size::Shot) {
                     let shape = epaint::RectShape::filled(r, 8.0, Color32::WHITE);
                     p.add(shape.with_texture(t.id(), crop(t.size_vec2(), r)));
                 }
                 if at == Some(i) {
-                    ring(&p, r, 8.0);
+                    mark = Some((ends, 8.0));
                 }
                 if ui.interact(r, Id::new(("shot", i)), Sense::click()).clicked() {
                     hit = Some(Spot::Shot(i));
@@ -805,7 +814,7 @@ impl App {
             p.galley(r.center() - t.size() / 2.0, t, TEXT);
             let s = Spot::Tag(f, v);
             if on.as_ref() == Some(&s) {
-                ring(&p, r, r.height() / 2.0);
+                mark = Some((r, r.height() / 2.0));
             }
             if ui.interact(r, Id::new(("tagged", i)), Sense::click()).clicked() {
                 hit = Some(s);
@@ -818,14 +827,21 @@ impl App {
         }
 
         let end = (y + 28.0 - top - view.height()).max(0.0);
+        let was = home::whole(page.y, ui);
+        let mut stop = page.y.clamp(0.0, end);
         if page.follow && page.over == Over::No {
             let (from, to) = (focus.0 - top - 24.0, focus.1 - top + 28.0);
             let to = if focus.1 == 0.0 { 0.0 } else { page.y.max(to - view.height()).min(from.max(0.0)) };
-            home::glide(&mut page.y, to.clamp(0.0, end), ui);
+            stop = to.clamp(0.0, end);
+            home::glide(&mut page.y, stop, self.pace, ui.ctx());
         }
-        page.y = page.y.clamp(0.0, end);
+        if let Some((r, round)) = mark {
+            let r = r.translate(vec2(0.0, was - home::whole(stop, ui)));
+            self.point(&p, ("page", g.id as u64), r, round, page.follow);
+        }
+        (page.y, page.end) = (page.y.clamp(0.0, end), end);
         if let View::Game(p) = &mut self.view {
-            (p.y, p.x, p.follow) = (page.y, page.x, page.follow);
+            (p.y, p.end, p.x, p.follow) = (page.y, page.end, page.x, page.follow);
         }
         if page.over != Over::No {
             hit = None;
@@ -836,21 +852,27 @@ impl App {
         }
     }
 
-    /// The places of a row's cards that are in sight, keeping card `at` there.
-    fn strip(&self, ui: &Ui, r: Rect, count: usize, w: f32, at: Option<usize>, x: &mut f32) -> Vec<(usize, Rect)> {
+    /// The places of a row's cards that are in sight, now and once it has stopped, keeping card `at` there.
+    fn strip(&self, ui: &Ui, r: Rect, count: usize, w: f32, at: Option<usize>, x: &mut f32) -> Vec<(usize, Rect, Rect)> {
         const GAP: f32 = 16.0;
         let width = r.width() - GUTTER * 2.0;
         let end = (count as f32 * (w + GAP) - GAP - width).max(0.0);
         if ui.rect_contains_pointer(r) {
             *x -= ui.input(|i| i.smooth_scroll_delta.x);
         }
+        *x = x.clamp(0.0, end);
+        let mut stop = *x;
         if let Some(i) = at {
             let from = i as f32 * (w + GAP);
-            home::glide(x, x.max(from + w - width).min(from).clamp(0.0, end), ui);
+            stop = x.max(from + w - width).min(from).clamp(0.0, end);
+            home::glide(x, stop, self.pace, ui.ctx());
         }
-        *x = x.clamp(0.0, end);
-        let place = |i: usize| Rect::from_min_size(pos2(r.left() + GUTTER + i as f32 * (w + GAP) - *x, r.top()), vec2(w, r.height()));
-        (0..count).map(|i| (i, place(i))).filter(|(_, c)| c.right() > r.left() && c.left() < r.right()).collect()
+        let (along, stop) = (home::whole(*x, ui), home::whole(stop, ui));
+        let place = |i: usize, along: f32| Rect::from_min_size(pos2(r.left() + GUTTER + i as f32 * (w + GAP) - along, r.top()), vec2(w, r.height()));
+        (0..count)
+            .map(|i| (i, place(i, along), place(i, stop)))
+            .filter(|(i, c, _)| at == Some(*i) || c.right() > r.left() && c.left() < r.right())
+            .collect()
     }
 
     /// Whether a review is for or against; returns its right edge.
@@ -984,7 +1006,7 @@ impl App {
             return;
         }
         let p = ui.painter().clone();
-        let mut over = page.over.clone();
+        let (mut over, mut read) = (page.over.clone(), page.read);
         let tap = ui.interact(full, Id::new("over"), Sense::click_and_drag());
         p.rect_filled(full, 0.0, if matches!(over, Over::Shot(_)) { Color32::from_black_alpha(245) } else { BG });
         match &mut over {
@@ -1011,9 +1033,12 @@ impl App {
                     }
                 };
                 let g = p.layout(text, plain(17.0), TEXT, size.x);
-                *y -= ui.input(|i| i.smooth_scroll_delta.y) + if tap.dragged() { tap.drag_delta().y } else { 0.0 };
-                *y = y.clamp(0.0, (g.size().y - size.y).max(0.0));
-                p.with_clip_rect(area).galley(area.min - vec2(0.0, *y), g, TEXT);
+                let by = ui.input(|i| i.smooth_scroll_delta.y) + if tap.dragged() { tap.drag_delta().y } else { 0.0 };
+                let end = (g.size().y - size.y).max(0.0);
+                *y = (*y - by).clamp(0.0, end);
+                read = (read - by).clamp(0.0, end);
+                home::glide(&mut read, *y, self.pace, ui.ctx());
+                p.with_clip_rect(area).galley(area.min - vec2(0.0, home::whole(read, ui)), g, TEXT);
             }
             _ => {}
         }
@@ -1021,7 +1046,7 @@ impl App {
             over = Over::No;
         }
         if let View::Game(p) = &mut self.view {
-            p.over = over;
+            (p.over, p.read) = (over, read);
         }
     }
 

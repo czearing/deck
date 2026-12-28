@@ -57,6 +57,8 @@ const KEYS: [(Key, Act); 12] = [
 struct Pads {
     connected: bool,
     held: Vec<Act>,
+    /// Held the last time they were looked at.
+    was: Vec<Act>,
     /// Pressed since last looked at, so a tap between frames isn't lost.
     taps: Vec<Act>,
     /// When Deck last came to the front.
@@ -66,6 +68,12 @@ struct Pads {
 /// How long presses are ignored for after that: they were meant for the game that just closed.
 const QUIET: Duration = Duration::from_millis(350);
 
+/// Seconds before a held direction repeats, and between repeats.
+const WAIT: f64 = 0.34;
+const EVERY: f64 = 0.075;
+/// How long after the next repeat a moving page still has to go, so it never stops between them.
+const SLACK: f64 = 0.04;
+
 /// Keys and mouse moves this soon after a button come from a program that turns the controller into them.
 const ECHO: Duration = Duration::from_millis(150);
 
@@ -73,7 +81,10 @@ pub struct Input {
     pads: Arc<Mutex<Pads>>,
     focused: Arc<AtomicBool>,
     thread: std::thread::Thread,
-    next: Option<(Act, Instant)>,
+    /// What is held and when it next repeats, on the clock frames go by.
+    next: Option<(Act, f64)>,
+    /// When what the last repeat moved should get there.
+    until: f64,
     /// How many times the held direction has repeated, so a long hold can speed up.
     pub run: u32,
     /// The controller was used last, so hints show its buttons rather than keys.
@@ -81,6 +92,9 @@ pub struct Input {
     /// Something has been used, so a controller being there no longer decides the hints.
     chosen: bool,
     pressed: Option<Instant>,
+    /// Held by a script, as if by a controller.
+    #[cfg(feature = "script")]
+    pub fake: (Option<Act>, Option<Act>),
 }
 
 fn repeats(a: Act) -> bool {
@@ -94,14 +108,21 @@ fn look(p: &mut Pads, g: &Gilrs) {
 }
 
 impl Pads {
+    /// Empty, to be filled in with how the controllers stand now.
+    fn after(share: &Mutex<Pads>) -> Self {
+        Pads { was: share.lock().unwrap().held.clone(), ..Default::default() }
+    }
+
     /// One controller, by its buttons and left stick.
     fn add(&mut self, is: impl Fn(Button) -> bool, (x, y): (f32, f32)) {
         self.connected = true;
+        // A stick has to come well back before it lets go, or one resting near the edge would move again and again.
+        let far = |v: f32, a| v > if self.was.contains(&a) { 0.35 } else { 0.55 };
         let sides = [
-            (is(Button::DPadLeft) || x < -0.55, Left),
-            (is(Button::DPadRight) || x > 0.55, Right),
-            (y > 0.55, Up),
-            (y < -0.55, Down),
+            (is(Button::DPadLeft) || far(-x, Left), Left),
+            (is(Button::DPadRight) || far(x, Right), Right),
+            (far(y, Up), Up),
+            (far(-y, Down), Down),
         ];
         for (on, act) in PAD.iter().map(|(b, a)| (is(*b), *a)).chain(sides) {
             if on && !self.held.contains(&act) {
@@ -146,7 +167,7 @@ fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
             xbox.find();
             used = Instant::now();
         }
-        let mut new = Pads::default();
+        let mut new = Pads::after(share);
         match xbox.read() {
             Some(now) => now.iter().for_each(|p| new.add(|b| p.is(b), p.stick())),
             None => xbox.find(),
@@ -188,7 +209,7 @@ fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
 fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
     let Result::Ok(mut g) = Gilrs::new() else { return };
     loop {
-        let mut new = Pads::default();
+        let mut new = Pads::after(share);
         look(&mut new, &g);
         if share.lock().unwrap().turn(new, awake.load(Relaxed)) {
             moved();
@@ -204,7 +225,7 @@ impl Input {
         let (share, awake, ctx) = (pads.clone(), focused.clone(), ctx.clone());
         let thread = std::thread::spawn(move || follow(&share, &awake, || ctx.request_repaint()));
         let thread = thread.thread().clone();
-        Input { pads, focused, thread, next: None, run: 0, pad: false, chosen: false, pressed: None }
+        Input { pads, focused, thread, next: None, until: 0.0, run: 0, pad: false, chosen: false, pressed: None, #[cfg(feature = "script")] fake: (None, None) }
     }
 
     pub fn focus(&mut self, on: bool) {
@@ -231,7 +252,8 @@ impl Input {
         }
     }
 
-    /// This frame's actions. `typing` leaves the keyboard to the search box.
+    /// This frame's actions. `typing` leaves the letters of a keyboard to what's being written, and lets a held X go on
+    /// deleting.
     pub fn acts(&mut self, ctx: &egui::Context, typing: bool) -> Vec<Act> {
         let mut out = Vec::new();
         let mut desk = false;
@@ -241,7 +263,8 @@ impl Input {
                 if let (false, egui::Event::Key { key, pressed: true, repeat, .. }) = (quiet, e) {
                     desk = true;
                     let act = KEYS.iter().find(|k| k.0 == *key).map(|k| k.1);
-                    if *repeat && !act.is_some_and(repeats) {
+                    // Held keys repeat here as buttons do: the system's own repeats come unevenly.
+                    if *repeat {
                         continue;
                     }
                     out.extend(act.filter(|a| !typing || *a != Search));
@@ -256,36 +279,108 @@ impl Input {
             let touch = i.any_touches() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
             desk |= !touch && (i.pointer.delta().length() > 2.0 || i.pointer.any_pressed() || i.raw_scroll_delta != egui::Vec2::ZERO);
         });
-        let (taps, held, connected) = {
+        #[allow(unused_mut)]
+        let (mut taps, mut held, connected) = {
             let mut p = self.pads.lock().unwrap();
             (std::mem::take(&mut p.taps), p.held.clone(), p.connected)
         };
+        #[cfg(feature = "script")]
+        {
+            let (now, was) = self.fake;
+            taps.extend(now.filter(|_| now != was));
+            held.extend(now);
+            self.fake.1 = now;
+        }
+        let keys = |a: &Act| KEYS.iter().any(|k| k.1 == *a && ctx.input(|i| i.key_down(k.0)));
         self.used(desk, !taps.is_empty() || (self.pad && !held.is_empty()), connected);
-        let now = Instant::now();
-        for a in taps {
-            out.push(a);
+        let now = ctx.input(|i| i.time);
+        let pads = out.len();
+        out.extend(taps);
+        for (i, a) in out.iter().enumerate() {
             self.run = 0;
-            self.next = repeats(a).then_some((a, now + Duration::from_millis(340)));
+            self.until = 0.0;
+            // The search button deletes while typing, but its key is a letter.
+            let again = repeats(*a) || (typing && *a == Search && i >= pads);
+            self.next = again.then_some((*a, now + WAIT));
         }
         if let Some((a, at)) = self.next {
-            if !held.contains(&a) {
+            if !held.contains(&a) && !keys(&a) {
                 self.next = None;
                 self.run = 0;
             } else if now >= at {
                 out.push(a);
                 self.run += 1;
-                self.next = Some((a, now + Duration::from_millis(75)));
+                // Kept to the beat, or a late frame would put off every one after it.
+                let next = if at + EVERY > now { at + EVERY } else { now + EVERY };
+                self.next = Some((a, next));
+                self.until = next + SLACK;
             }
         }
         if let Some((_, at)) = self.next {
-            ctx.request_repaint_after(at.saturating_duration_since(now));
+            ctx.request_repaint_after(Duration::from_secs_f64((at - now).max(0.0)));
         }
         out
+    }
+
+    /// How much of the way to what's selected to move in this frame. One press is nearly there in three frames. While
+    /// a direction is held it's an even speed, as hurrying to each stop and waiting there shakes.
+    pub fn pace(&self, ctx: &egui::Context) -> f32 {
+        let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.05)));
+        pace(self.until, now, dt)
     }
 
     /// Buttons still down from a game aren't presses here.
     fn swallow(&mut self) {
         self.pads.lock().unwrap().taps.clear();
         self.next = None;
+    }
+}
+
+fn pace(until: f64, now: f64, dt: f32) -> f32 {
+    let left = (until - now) as f32 + dt;
+    if left > 0.0 {
+        (dt / left).min(1.0)
+    } else {
+        1.0 - (-dt * 60.0).exp()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_key_scrolls_evenly() {
+        for dt in [1.0 / 60.0, 1.0 / 90.0, 1.0 / 144.0] {
+            let ctx = egui::Context::default();
+            let mut input = Input::new(&ctx);
+            let (mut y, mut to, mut steps) = (0.0, 0.0, vec![]);
+            for n in 0..(2.0 / dt) as usize {
+                let key = |pressed| egui::Event::Key { key: Key::ArrowDown, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+                let events = if n == 0 { vec![key(true)] } else { vec![] };
+                let _ = ctx.run(egui::RawInput { time: Some(n as f64 * dt), events, ..Default::default() }, |ctx| {
+                    to += input.acts(ctx, false).len() as f32 * 240.0;
+                    ctx.request_repaint();
+                    let by = (to - y) * input.pace(ctx);
+                    y += by;
+                    steps.push(by);
+                });
+            }
+            let even = 240.0 * (dt / EVERY) as f32;
+            for by in &steps[(1.0 / dt) as usize..] {
+                assert!((by - even).abs() < even * 0.03, "{by} is not {even}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stick_resting_near_the_edge_moves_once() {
+        let share = Mutex::new(Pads::default());
+        for y in [-0.5, -0.56, -0.54, -0.57, -0.4, -0.6, -0.1, -0.9] {
+            let mut new = Pads::after(&share);
+            new.add(|_| false, (0.0, y));
+            share.lock().unwrap().turn(new, true);
+        }
+        assert_eq!(share.lock().unwrap().taps, [Down, Down]);
     }
 }
