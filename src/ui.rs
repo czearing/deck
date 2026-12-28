@@ -4,6 +4,7 @@ mod page;
 pub mod play;
 mod running;
 mod server;
+mod stream;
 mod work;
 
 use crate::art::{Art, Size};
@@ -140,6 +141,8 @@ enum Told {
     Facet(Facet, Vec<(String, u32)>),
     Like(u32, Vec<u32>),
     Changed,
+    /// The internet came or went.
+    Net,
     /// How connecting to a server goes.
     Server(server::News),
     /// The folders in one, or the places to start from.
@@ -198,6 +201,8 @@ pub struct App {
     watch: Sender<crate::running::Watch>,
     running: Option<running::Running>,
     starting: Option<running::Starting>,
+    /// The game being played on the server.
+    web: Option<stream::Web>,
     /// The game whose saves are being looked for among the folders.
     saving: Option<Game>,
     /// When the running game was asked to close, and what to play after it.
@@ -302,6 +307,19 @@ fn cloud(p: &Painter, c: Pos2) {
         p.circle_filled(c + vec2(x, y), r, TEXT);
     }
     p.rect_filled(Rect::from_min_max(c + vec2(-3.4, 0.5), c + vec2(3.8, 4.2)), 0.0, TEXT);
+}
+
+/// Wi-Fi, struck through.
+fn offline(p: &Painter, c: Pos2) {
+    let foot = c + vec2(0.0, 6.0);
+    p.circle_filled(foot, 1.6, TEXT_2);
+    for r in [5.5, 10.0] {
+        let arc = (-4..=4).map(|i| foot + r * Vec2::angled((i as f32 * 11.0 - 90.0).to_radians()));
+        p.add(Shape::line(arc.collect(), Stroke::new(1.7, TEXT_2)));
+    }
+    let (a, b) = (c + vec2(-7.0, -6.5), c + vec2(6.0, 7.5));
+    p.line_segment([a + vec2(1.4, -1.4), b + vec2(1.4, -1.4)], Stroke::new(2.0, BG));
+    p.line_segment([a, b], Stroke::new(1.7, TEXT_2));
 }
 
 /// A score out of 100 on its color.
@@ -420,6 +438,11 @@ impl App {
             ctx.request_repaint();
         });
         let _ = watch.send(crate::running::Watch::Look);
+        let (say, ctx) = (Mutex::new(tell.clone()), cc.egui_ctx.clone());
+        crate::net::watch(move || {
+            let _ = say.lock().unwrap().send(Told::Net);
+            ctx.request_repaint();
+        });
         work::updates(data.clone(), nudges, tell.clone(), cc.egui_ctx.clone());
         let mut app = App {
             ctx: cc.egui_ctx.clone(),
@@ -442,6 +465,7 @@ impl App {
             watch,
             running: None,
             starting: None,
+            web: None,
             saving: None,
             quitting: None,
             next: None,
@@ -483,6 +507,7 @@ impl App {
     /// Draws nothing while another app is in front, and otherwise only for input, news and the clock.
     fn rest(&mut self, ctx: &Context) {
         let focused = cfg!(feature = "script") && std::env::var_os("DECK_FOCUS").is_none() || ctx.input(|i| i.focused);
+        let focused = focused && !self.streaming();
         if focused != self.focused {
             self.focused = focused;
             self.input.focus(focused);
@@ -649,6 +674,18 @@ impl App {
                         self.want_facet(facet);
                     }
                     self.relist();
+                }
+                Told::Net => {
+                    self.facets.clear();
+                    self.listed = false;
+                    self.relist();
+                    if let View::Game(page) = &self.view {
+                        self.refresh(page.g.id);
+                    }
+                    // What was played meanwhile goes up.
+                    if crate::net::online() {
+                        let _ = self.check.send(Check::Steam);
+                    }
                 }
                 Told::Tagging(n) => self.tagging = n,
                 Told::Getting(id, f) => {
@@ -1070,7 +1107,11 @@ impl App {
         if ui.interact(status.expand(12.0), Id::new("status"), Sense::click()).clicked() {
             self.view = View::Power(0);
         }
-        let right = status.left() - 24.0;
+        let mut right = status.left() - 24.0;
+        if !crate::net::online() {
+            offline(&p, pos2(status.left() - 20.0, end.y));
+            right -= 24.0;
+        }
         let width = (right - nav_end - 24.0).clamp(110.0, 260.0);
         let find = Rect::from_min_size(pos2(right - width, full.top() + 22.0), vec2(width, 36.0));
         let typing = matches!(self.view, View::Search { .. });
@@ -1138,6 +1179,7 @@ impl App {
             }
             Shelf::Recent => ("Nothing played yet", "Games you play wait here, where you left them.".into()),
             Shelf::Favorites => ("No favorites yet", format!("Press {} on a game to keep it here.", if self.input.pad { "Menu" } else { "F" })),
+            _ if !crate::net::online() => ("Nothing on this device yet", "Games you download play without internet.".into()),
             Shelf::Home | Shelf::All | Shelf::Like(_) => {
                 let how = match at[..] {
                     [] => "Add a folder or your server in the Power menu, or sign in to Steam.".into(),
@@ -1423,16 +1465,17 @@ fn tags(g: &Game) -> Vec<(Facet, String)> {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         #[cfg(feature = "script")]
-        self.script.work.extend(_frame.info().cpu_usage);
+        self.script.work.extend(frame.info().cpu_usage);
         self.hear();
         self.art.tick();
         self.rest(ctx);
+        crate::full::margin(ctx);
+        self.tend(ctx, frame);
         CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.browse(ui, ctx));
         if ctx.input(|i| i.key_pressed(Key::F11)) {
-            let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+            crate::full::toggle(ctx, frame);
         }
     }
 

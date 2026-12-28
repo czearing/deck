@@ -571,6 +571,9 @@ impl Catalog {
         if want {
             sets.push(set(db, "SELECT id FROM game WHERE hidden>0 AND hidden=1", params![])?);
         }
+        if !crate::net::online() {
+            sets.push(set(db, "SELECT id FROM game WHERE local=1", params![])?);
+        }
         if self.out.is_none() {
             self.out = Some(set(db, "SELECT id FROM game WHERE hidden>0", params![])?);
         }
@@ -643,6 +646,11 @@ impl Catalog {
 
 const ROW: usize = 24;
 
+/// Without internet only what's on this device is shown.
+fn here() -> &'static str {
+    if crate::net::online() { "hidden=0" } else { "hidden=0 AND local=1" }
+}
+
 /// Takes the first games of a query for a row, skipping other editions of one already in it.
 fn row(
     db: &Connection,
@@ -666,17 +674,17 @@ fn row(
 
 /// Half a row of the best with a tag, then other good ones that change each day. Each is one index lookup, whatever the size.
 fn picks(db: &Connection, f: Facet, v: &str, day: u64, seen: &mut Vec<String>) -> Result<Vec<u32>> {
-    let c = f.column();
+    let (c, here) = (f.column(), here());
     let mut out = Vec::new();
     let mut n = day.wrapping_mul(0x9e3779b97f4a7c15) ^ v.bytes().fold(7, |a, b| a * 31 + b as u64);
-    let best = format!("SELECT id,sort FROM game WHERE {c}=?1 AND rank IS NOT NULL AND hidden=0 ORDER BY rank DESC LIMIT 200");
+    let best = format!("SELECT id,sort FROM game WHERE {c}=?1 AND rank IS NOT NULL AND {here} ORDER BY rank DESC LIMIT 200");
     row(db, &mut out, seen, &best, params![v], ROW / 2)?;
     let mixed = format!("SELECT id,sort FROM ({best}) ORDER BY (id*2654435761+?2)*2654435761%1000003");
     row(db, &mut out, seen, &mixed, params![v, (n % 1000003) as i64], ROW)?;
-    let last: i64 = db.query_row(&format!("SELECT COALESCE(max(id),0) FROM game WHERE {c}=? AND hidden=0"), [v], |r| r.get(0))?;
+    let last: i64 = db.query_row(&format!("SELECT COALESCE(max(id),0) FROM game WHERE {c}=? AND {here}"), [v], |r| r.get(0))?;
     // A few on from anywhere, as a big library can have hardly any with a cover.
     let any = format!(
-        "SELECT id,sort FROM (SELECT id,sort,art FROM game WHERE {c}=? AND hidden=0 AND id>=? LIMIT 200) WHERE art IS NOT NULL LIMIT 1"
+        "SELECT id,sort FROM (SELECT id,sort,art FROM game WHERE {c}=? AND {here} AND id>=? LIMIT 200) WHERE art IS NOT NULL LIMIT 1"
     );
     for _ in 0..ROW * 2 {
         if out.len() >= ROW {
@@ -718,7 +726,7 @@ pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
         text: String,
     }
     let steam = system == "STEAM";
-    let mut q = db.prepare_cached(sql)?;
+    let mut q = db.prepare_cached(&sql.replace("hidden=0", here()))?;
     let near = q.query_map(params![series, developer, genre, year, system, id, second], |r| {
         let on = |i| -> rusqlite::Result<bool> { Ok(r.get::<_, Option<bool>>(i)?.unwrap_or(false)) };
         let (series, maker, system) = (on(3)?, on(4)?, on(6)?);
@@ -780,7 +788,7 @@ fn by_tags(db: &Connection, id: u32, own: &str) -> Result<Vec<(f64, u32, String)
         let top = all.iter().map(|t| t.1).fold(1.0, f64::max);
         all.into_iter().map(|(t, w)| (t, (w / top).sqrt())).collect()
     };
-    let mut q = db.prepare_cached("SELECT id,sort,tags FROM game WHERE tags<>'' AND hidden=0")?;
+    let mut q = db.prepare_cached(&format!("SELECT id,sort,tags FROM game WHERE tags<>'' AND {}", here()))?;
     let all: Vec<(u32, String, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
     let mut all: Vec<_> = all.into_iter().map(|(id, sort, tags)| (id, sort, read(&tags))).collect();
     let mut count: HashMap<u32, f64> = HashMap::new();
@@ -808,7 +816,7 @@ pub fn home(db: &Connection, day: u64) -> Result<Vec<Rail>> {
     let sorted = |i: usize| query(Shelf::All, vec![(Facet::Sort, SORTS[i].to_string())]);
     let list = |sql: &str| -> Result<Vec<u32>> {
         let mut ids = Vec::new();
-        row(db, &mut ids, &mut Vec::new(), &format!("SELECT id,sort FROM game WHERE hidden=0 AND {sql} LIMIT 72"), params![], ROW)?;
+        row(db, &mut ids, &mut Vec::new(), &format!("SELECT id,sort FROM game WHERE {} AND {sql} LIMIT 72", here()), params![], ROW)?;
         Ok(ids)
     };
     // The best overall aren't repeated further down.
@@ -879,13 +887,13 @@ pub fn facet(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
 }
 
 fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
-    let c = f.column();
+    let (c, here) = (f.column(), here());
     if matches!(f, Facet::Rating | Facet::Place) {
         let mut out: Vec<(String, u32)> = match f {
             Facet::Rating => TIERS.iter().map(|t| (t.0.to_string(), 0)).collect(),
             _ => [HERE, AWAY].map(|v| (v.to_string(), 0)).to_vec(),
         };
-        let mut q = db.prepare_cached(&format!("SELECT {c}, count(*) FROM game WHERE hidden=0 AND {c} IS NOT NULL GROUP BY {c}"))?;
+        let mut q = db.prepare_cached(&format!("SELECT {c}, count(*) FROM game WHERE {here} AND {c} IS NOT NULL GROUP BY {c}"))?;
         let mut rows = q.query([])?;
         while let Some(r) = rows.next()? {
             let v: i64 = r.get(0)?;
@@ -895,10 +903,10 @@ fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
         return Ok(out);
     }
     let sql = match f {
-        Facet::Decade => "SELECT (year/10*10)||'s', count(*) FROM game WHERE hidden=0 AND year>0 GROUP BY 1 ORDER BY 1 DESC".into(),
+        Facet::Decade => format!("SELECT (year/10*10)||'s', count(*) FROM game WHERE {here} AND year>0 GROUP BY 1 ORDER BY 1 DESC"),
         _ => {
             let by = if f == Facet::System { "1" } else { "2 DESC, 1" };
-            format!("SELECT {c}, count(*) FROM game WHERE hidden=0 AND {c} IS NOT NULL GROUP BY {c} ORDER BY {by} LIMIT 500")
+            format!("SELECT {c}, count(*) FROM game WHERE {here} AND {c} IS NOT NULL GROUP BY {c} ORDER BY {by} LIMIT 500")
         }
     };
     let mut q = db.prepare_cached(&sql)?;

@@ -54,8 +54,8 @@ pub struct Page {
 #[derive(Clone, PartialEq)]
 enum Spot {
     Main,
-    /// Opens it in the browser, played on the server's page.
-    Cloud,
+    /// Downloads a game that otherwise plays on the server.
+    Get,
     Fav,
     /// Languages, revisions, hacks and so on.
     Versions,
@@ -107,8 +107,8 @@ impl Page {
 
     fn spots(&self) -> Vec<Vec<Spot>> {
         let mut top = vec![Spot::Main];
-        if self.g.cloud.is_some() {
-            top.push(Spot::Cloud);
+        if stream::streams(&self.g) {
+            top.push(Spot::Get);
         }
         top.push(Spot::Fav);
         if !self.versions.is_empty() {
@@ -209,8 +209,10 @@ impl App {
             // What was just found can push rows down; the selection goes with its own.
             let rows = page.spots();
             let place = |r: usize, on: &Spot| Some((r, rows[r].iter().position(|s| s == on)?));
-            if let Some(at) = on.and_then(|on| (0..rows.len()).find_map(|r| place(r, &on))) {
+            if let Some(at) = on.as_ref().and_then(|on| (0..rows.len()).find_map(|r| place(r, on))) {
                 page.at = at;
+            } else if on == Some(Spot::Get) {
+                page.at = (0, 0);
             }
             page.clamp();
         }
@@ -259,7 +261,7 @@ impl App {
         self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: crate::server::get(&self.data).is_some(), g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, x: [0.0; 3], follow: true }));
     }
 
-    /// Plays a game that's here, and downloads one that isn't.
+    /// Plays a game that's here or on the server, and downloads any other.
     fn main(&mut self, g: Game) {
         if self.closing() {
             return;
@@ -267,31 +269,31 @@ impl App {
         if self.is_running(g.id) {
             return self.back_to();
         }
-        if g.local && self.running.is_some() {
+        let plays = g.local || stream::streams(&g);
+        if plays && self.running.is_some() {
             if let View::Game(page) = &mut self.view {
                 page.over = Over::Swap(0);
             }
-        } else if g.local {
+        } else if plays {
             self.start(&g);
         } else if let Some(app) = g.steam() {
             match device::open(&format!("steam://install/{app}")) {
                 Ok(()) => self.say("Steam is opening to install it"),
                 Err(_) => self.say("Steam couldn't be opened"),
             }
-        } else if self.getting.contains_key(&g.id) {
+        } else {
+            self.fetch(&g);
+        }
+    }
+
+    /// Downloads a game, or stops that.
+    fn fetch(&mut self, g: &Game) {
+        if self.getting.contains_key(&g.id) {
             self.stop.lock().unwrap().insert(g.id);
         } else {
             self.stop.lock().unwrap().remove(&g.id);
             self.getting.insert(g.id, 0.0);
             let _ = self.get.send(g.id);
-        }
-    }
-
-    fn in_browser(&mut self, g: &Game) {
-        let (Some(path), Some(server)) = (&g.cloud, crate::server::get(&self.data)) else { return };
-        match device::open(&format!("{}{path}", server.door.address)) {
-            Ok(()) => self.say("Opening in your browser"),
-            Err(_) => self.say("Your browser couldn't be opened"),
         }
     }
 
@@ -510,7 +512,7 @@ impl App {
                 self.view = View::Game(page);
             }
             Spot::Main => self.main(g),
-            Spot::Cloud => self.in_browser(&g),
+            Spot::Get => self.fetch(&g),
             Spot::Versions => {
                 page.over = Over::Versions(page.versions.iter().position(|v| v.id == g.id).unwrap_or(0));
                 self.view = View::Game(page);
@@ -649,14 +651,18 @@ impl App {
         y = line(&p, pos2(x, y + 1.0), &facts, plain(14.0), TEXT_2, left + w - x).bottom() + 24.0;
 
         let get = self.getting.get(&g.id);
-        let main = match (get, g.steam(), g.local) {
-            (Some(f), ..) if *f > 0.0 => format!("Downloading {:.0}%", f * 100.0),
-            (Some(_), ..) => "Waiting to download".into(),
+        let streams = stream::streams(&g);
+        let gets = match get {
+            Some(f) if *f > 0.0 => format!("Downloading {:.0}%", f * 100.0),
+            Some(_) => "Waiting to download".into(),
+            _ => format!("Download · {}", size(page.more.size)),
+        };
+        let main = match (g.steam(), g.local || streams) {
             _ if page.running && self.closing() => "Closing…".into(),
             _ if page.running => "Resume".into(),
-            (_, Some(_), false) => "Install".into(),
-            (_, None, false) => format!("Download · {}", size(page.more.size)),
-            (_, None, true) if g.played > 0 => "Continue".into(),
+            (Some(_), false) => "Install".into(),
+            (None, false) => gets.clone(),
+            (None, true) if g.played > 0 => "Continue".into(),
             _ => "Play".into(),
         };
         let many = format!("{} versions", page.versions.len());
@@ -664,7 +670,7 @@ impl App {
         for (i, s) in rows[0].iter().enumerate() {
             let (name, text, fill) = match s {
                 Spot::Main => (main.as_str(), BG, ACCENT),
-                Spot::Cloud => ("Play in the cloud", TEXT, SURFACE_3),
+                Spot::Get => (gets.as_str(), TEXT, SURFACE_3),
                 Spot::Fav if g.fav => ("In favorites", STAR, SURFACE_3),
                 Spot::Fav => ("Favorite", TEXT, SURFACE_3),
                 Spot::Versions => (many.as_str(), TEXT, SURFACE_3),
@@ -674,9 +680,9 @@ impl App {
             let wide = (t.size().x + 44.0).max(if *s == Spot::Main { 170.0 } else { 100.0 });
             let r = Rect::from_min_size(pos2(x, y), vec2(wide, 46.0));
             p.rect_filled(r, 10.0, fill);
-            if let (Spot::Main, Some(f)) = (s, get) {
+            if let Some(f) = get.filter(|_| *s == if streams { Spot::Get } else { Spot::Main }) {
                 let bar = Rect::from_min_size(r.left_bottom() + vec2(12.0, -8.0), vec2((r.width() - 24.0) * f, 3.0));
-                p.rect_filled(bar, 1.5, BG);
+                p.rect_filled(bar, 1.5, text);
             }
             p.galley(r.center() - t.size() / 2.0, t, text);
             if on.as_ref() == Some(s) {
@@ -1059,10 +1065,7 @@ impl App {
             "Shut down" => device::power(Power::Off),
             "Desktop" => {
                 device::desktop();
-                if cfg!(target_os = "macos") {
-                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                }
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                crate::full::step_aside(ctx);
                 Ok(())
             }
             "Game folders" => {

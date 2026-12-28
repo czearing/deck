@@ -129,7 +129,13 @@ The first page has an `ETag` for the whole list; answer 304 when `If-None-Match`
 nothing. A game that needs more than one file is offered as a folder, below, or left out.
 
 A game that also plays in a browser can have `"cloud": "/play/GBA-…"`, the path of the page it plays on. Deck marks it with a
-cloud and offers to open it. The path is on the server's own address, up to 200 letters, digits and `-_/?=&`.
+cloud, and **Play** opens that page inside Deck. The path is on the server's own address, up to 200 letters, digits and
+`-_/?=&`.
+
+Only the first request for that page has the `Authorization` header. Answer it with what the page needs to stay signed in, such
+as an `HttpOnly`, `SameSite=Strict` cookie that opens nothing but games. The page has `window.deck`: call `deck.close()` to go
+back to Deck. When the player presses View and Menu together, the page gets a `deck:leave` event. Call its `preventDefault()` to
+save first, then `deck.close()`; otherwise Deck closes the page at once. Going to any other path closes it too.
 
 `GET {api}/games/{id}` answers with the file, exactly `size` bytes long. `HEAD` does the same without the file: Deck asks
 that before it deletes its own copy.

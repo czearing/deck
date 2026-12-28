@@ -23,6 +23,8 @@ pub struct Starting {
     title: String,
     /// What it starts in, once that's known.
     host: String,
+    /// That's Deck's own player.
+    own: bool,
     /// The emulator has closed.
     gone: Arc<AtomicBool>,
     since: Instant,
@@ -33,6 +35,9 @@ pub struct Starting {
 
 impl App {
     pub(super) fn start(&mut self, g: &Game) {
+        if stream::streams(g) {
+            return self.stream(g);
+        }
         self.start_from(g, Pick::Ask);
     }
 
@@ -41,6 +46,7 @@ impl App {
             id: g.id,
             title: g.title.clone(),
             host: String::new(),
+            own: false,
             gone: Default::default(),
             since: Instant::now(),
             seen: None,
@@ -61,7 +67,7 @@ impl App {
                     let program = g.system == pc::ID;
                     let mut how = if program { Ok(pc::ready(&g.path)?) } else { emu::ready(&data, &db, &g.system, &g.path)? };
                     let Ok(ready) = &how else { return Ok(Ok(how)) };
-                    if server::get(&data).is_none() {
+                    if server::get(&data).is_none() || !crate::net::online() {
                         return Ok(Ok(how));
                     }
                     let sync = || {
@@ -122,7 +128,7 @@ impl App {
         }
         match run.spawn() {
             Ok(mut child) => {
-                (s.host, s.since) = (ready.name, Instant::now());
+                (s.host, s.own, s.since) = (ready.name, ready.key == emu::OWN, Instant::now());
                 let (gone, program) = (s.gone.clone(), g.system == pc::ID);
                 running::emulating(&self.data, g.id, &g.path, child.id());
                 std::thread::spawn(move || {
@@ -272,7 +278,7 @@ impl App {
 
     /// Nothing but Deck itself is going on.
     pub(super) fn alone(&self) -> bool {
-        self.running.is_none() && self.starting.is_none()
+        self.running.is_none() && self.starting.is_none() && self.web.is_none()
     }
 
     pub(super) fn closing(&self) -> bool {
@@ -332,15 +338,16 @@ impl App {
 
     /// Sees a game that's starting to the front, which some don't reach by themselves.
     pub(super) fn usher(&mut self, focused: bool, ctx: &Context) {
-        const SETTLES: Duration = Duration::from_millis(2500);
         let Some(s) = &mut self.starting else { return };
+        // Others show a window or two of their own first. Deck's player only has the one.
+        let settles = Duration::from_millis(if s.own { 150 } else { 2500 });
         if self.running.as_ref().is_some_and(|r| r.id == s.id) {
             let seen = *s.seen.get_or_insert_with(Instant::now);
             if !focused || seen.elapsed() > Duration::from_secs(30) {
                 self.starting = None;
                 return;
             }
-            if seen.elapsed() > SETTLES && s.pushed.is_none_or(|t| t.elapsed() > SETTLES) {
+            if seen.elapsed() >= settles && s.pushed.is_none_or(|t| t.elapsed() >= settles) {
                 s.pushed = Some(Instant::now());
                 running::give_way();
                 running::show(s.id);
@@ -356,11 +363,17 @@ impl App {
             self.say(note);
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(settles.min(Duration::from_millis(500)));
     }
 
     /// While a game starts, Back is the only thing to press.
     pub(super) fn wait(&mut self, acts: &mut Vec<Act>) {
+        if self.web.is_some() {
+            if !self.streaming() && acts.contains(&Act::Back) {
+                self.unstream();
+            }
+            return acts.clear();
+        }
         if self.starting.is_none() {
             return;
         }
@@ -372,18 +385,22 @@ impl App {
     }
 
     pub(super) fn waiting(&self, ui: &mut Ui, full: Rect) {
-        let Some(s) = &self.starting else { return };
+        let (title, what) = match (&self.starting, self.opening()) {
+            (_, Some(title)) => (title, "Opening…".to_string()),
+            (Some(s), _) => (s.title.as_str(), match s.host.as_str() {
+                _ if s.seen.is_some() => "Opening…".to_string(),
+                "" => "Getting ready…".to_string(),
+                host => format!("Starting in {host}…"),
+            }),
+            _ => return,
+        };
         ui.interact(full, Id::new("waiting"), Sense::click_and_drag());
         let p = ui.painter();
         p.rect_filled(full, 0.0, Color32::from_black_alpha(225));
-        p.text(full.center() - vec2(0.0, 6.0), Align2::CENTER_BOTTOM, &s.title, bold(28.0), TEXT);
-        let what = match s.host.as_str() {
-            _ if s.seen.is_some() => "Opening…".to_string(),
-            "" => "Getting ready…".to_string(),
-            host => format!("Starting in {host}…"),
-        };
+        p.text(full.center() - vec2(0.0, 6.0), Align2::CENTER_BOTTOM, title, bold(28.0), TEXT);
         p.text(full.center() + vec2(0.0, 10.0), Align2::CENTER_TOP, what, plain(16.0), TEXT_2);
-        self.foot(p, full, &[["B", "Esc", "Back to Deck"]]);
+        // Said now, as the game covers everything once it's open.
+        self.foot(p, full, &[[if self.web.is_some() { "View Menu" } else { "B" }, "Esc", "Back to Deck"]]);
     }
 }
 

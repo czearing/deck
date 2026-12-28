@@ -268,6 +268,11 @@ pub fn id_in(path: &str) -> Option<&str> {
 }
 
 impl Server {
+    /// What signs a request in. For this address only.
+    pub fn bearer(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
     pub fn call(&self, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
         self.call_on(&web().redirects(0).build(), method, path, heads, body, wait)
     }
@@ -275,7 +280,7 @@ impl Server {
     fn call_on(&self, line: &ureq::Agent, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
         // The token goes nowhere but to this address.
         let mut ask = line.request(method, &format!("{}{}{path}", self.door.address, self.door.api));
-        ask = ask.set("authorization", &format!("Bearer {}", self.token));
+        ask = ask.set("authorization", &self.bearer());
         // A download takes as long as it takes.
         if wait > 0 {
             ask = ask.timeout(Duration::from_secs(wait));

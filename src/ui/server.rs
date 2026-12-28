@@ -160,6 +160,7 @@ impl App {
             OUT => {
                 self.view = View::Grid;
                 self.say("Signing out…");
+                stream::forget(&self.data, &server);
                 self.write(move |db| server::leave(&data, db), |app, ()| {
                     app.say("Signed out. Downloaded games and saves are still here.");
                     let _ = app.tell.send(Told::Changed);

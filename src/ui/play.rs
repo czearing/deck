@@ -38,8 +38,8 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
     let view = ViewportBuilder::default()
         .with_title(&title)
         .with_icon(icon)
-        .with_inner_size([1280.0, 720.0])
-        .with_fullscreen(!window);
+        .with_inner_size([1280.0, 720.0]);
+    let view = crate::full::plan(view, !window);
     let options = eframe::NativeOptions { viewport: view, ..Default::default() };
     let own = data.join("play").join(system);
     let _ = std::fs::remove_dir_all(own.join(libretro::OPEN));
@@ -48,6 +48,9 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
     let (settings, system) = (data.join("play.txt"), system.to_string());
     let make = move |cc: &eframe::CreationContext| {
         theme(&cc.egui_ctx);
+        if !window {
+            crate::full::begin(cc);
+        }
         let game = Playing::open(&core, &rom, &bios, own, stem);
         Ok(Box::new(Player::new(&cc.egui_ctx, title, system, settings, game)) as Box<dyn eframe::App>)
     };
@@ -312,6 +315,8 @@ struct Player {
     due: Instant,
     lag: Duration,
     fast: bool,
+    /// Asked to fill the screen, or not to.
+    resize: bool,
     combo: bool,
     /// Buttons that were down when the game came back, until they're let go.
     mute: [u16; PLAYERS],
@@ -380,6 +385,7 @@ impl Player {
             due: Instant::now(),
             lag: Duration::ZERO,
             fast: false,
+            resize: false,
             combo: false,
             mute: [u16::MAX; PLAYERS],
             kept: Instant::now(),
@@ -592,8 +598,7 @@ impl Player {
             (i.key_pressed(Key::Escape) || i.key_pressed(Key::P), i.key_pressed(Key::F), i.key_down(Key::Tab))
         });
         if full {
-            let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!on));
+            self.resize = true;
         }
         if pause {
             self.pause(ctx, false);
@@ -827,7 +832,7 @@ impl eframe::App for Player {
         raw.events.append(&mut self.script.press);
     }
 
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         #[cfg(feature = "script")]
         for a in self.script.step(ctx) {
             self.act(a, ctx);
@@ -858,6 +863,10 @@ impl eframe::App for Player {
         } else if let Some(n) = &self.note {
             ctx.request_repaint_after(Duration::from_secs(4).saturating_sub(n.1.elapsed()) + Duration::from_millis(20));
         }
+        if std::mem::take(&mut self.resize) {
+            crate::full::toggle(ctx, frame);
+        }
+        crate::full::margin(ctx);
         CentralPanel::default().frame(Frame::NONE.fill(Color32::BLACK)).show(ctx, |ui| {
             let full = ui.max_rect();
             let p = ui.painter().clone();

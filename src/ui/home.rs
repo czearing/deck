@@ -285,7 +285,7 @@ impl App {
             x = line(&p, pos2(x, y + 2.0), db::TIERS[db::tier(s)].0, bold(14.0), TEXT, w).right() + 14.0;
         }
         let year = g.year.filter(|y| *y > 0).map(|y| y.to_string());
-        let place = if g.local { None } else { Some("To download".to_string()) };
+        let place = if g.local || stream::streams(&g) { None } else { Some("To download".to_string()) };
         let facts = [Some(system(&g.system).to_string()), year, g.genre.clone(), g.developer.clone(), place];
         let facts = facts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
         y = line(&p, pos2(x, y + 2.0), &facts, plain(14.0), TEXT_2, left + w - x).bottom() + 12.0;

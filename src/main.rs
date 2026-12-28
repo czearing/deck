@@ -6,12 +6,14 @@ mod cloud;
 mod db;
 mod device;
 mod emu;
+mod full;
 mod guide;
 mod history;
 mod icons;
 mod input;
 mod libretro;
 mod look;
+mod net;
 mod pc;
 mod running;
 mod saves;
@@ -67,10 +69,16 @@ fn main() -> Result<()> {
             let view = eframe::egui::ViewportBuilder::default()
                 .with_title("Deck")
                 .with_icon(icon.clone())
-                .with_inner_size([1280.0, 720.0])
-                .with_fullscreen(!args.iter().any(|a| a == "--window"));
+                .with_inner_size([1280.0, 720.0]);
+            let full = !args.iter().any(|a| a == "--window");
+            let view = full::plan(view, full);
             let options = eframe::NativeOptions { viewport: view, ..Default::default() };
-            eframe::run_native("deck", options, Box::new(|cc| Ok(Box::new(ui::App::new(cc, data, &icon)?))))
+            eframe::run_native("deck", options, Box::new(move |cc| {
+                if full {
+                    full::begin(cc);
+                }
+                Ok(Box::new(ui::App::new(cc, data, &icon)?))
+            }))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     }
