@@ -344,6 +344,13 @@ pub fn rank(score: i64, votes: i64) -> i64 {
     (score * votes + 70 * 40) * 10 / (votes + 40)
 }
 
+/// The same for Steam, where a few hundred reviews is few. The more there are the closer it gets to its real score, so
+/// it's one of the best only when very many people say so.
+pub fn steam_rank(score: i64, votes: i64) -> i64 {
+    let doubt = 0.5f64.powf((votes as f64 + 1.0).log10());
+    (score as f64 * 10.0 - (score as f64 - 50.0) * 10.0 * doubt).round() as i64
+}
+
 impl Facet {
     pub const ALL: [Facet; 9] = [
         Facet::Sort,

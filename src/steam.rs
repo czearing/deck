@@ -325,18 +325,16 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
         let (players, critics) = (number(&c["review_percentage"]), number(&c["metacritic_score"]));
         // Steam's own verdict tells roughly how many reviews are behind its percentage.
         let votes = match number(&c["review_score"]) {
-            9 => 500,
+            9 => 5000,
             8 if players >= 95 => 150,
             0 | 7 => 0,
-            _ => 300,
+            _ => 2000,
         };
         let (players, votes) = counted.get(&id).copied().unwrap_or((players, votes));
         let Marks { score, rank, rates } = marks(players, votes, critics);
-        let pad = match (c["controller_support"].as_str(), number(&c["steam_deck_compatibility"]["category"])) {
-            (_, 3) => Some("Plays great on handhelds"),
-            (Some("full"), _) => Some("Full controller support"),
-            (_, 2) => Some("Playable on handhelds"),
-            (Some("partial"), _) => Some("Some controller support"),
+        let pad = match c["controller_support"].as_str() {
+            Some("full") => Some("Full controller support"),
+            Some("partial") => Some("Some controller support"),
             _ => None,
         };
         let released = [&c["original_release_date"], &c["steam_release_date"]].map(number).into_iter().find(|t| *t > 0);
@@ -351,7 +349,7 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
                 score=excluded.score,rates=excluded.rates,pad=excluded.pad,
                 rank=excluded.rank
                 WHERE title<>excluded.title OR local<>excluded.local OR size<>excluded.size OR played<excluded.played
-                OR score IS NOT excluded.score OR rank IS NOT excluded.rank OR art IS NOT excluded.art OR genre IS NOT excluded.genre",
+                OR score IS NOT excluded.score OR rank IS NOT excluded.rank OR pad IS NOT excluded.pad OR art IS NOT excluded.art OR genre IS NOT excluded.genre",
             )?
             .execute(params![
                 path,
@@ -410,16 +408,13 @@ pub fn marks(players: i64, votes: i64, critics: i64) -> Marks {
     const ENOUGH: i64 = 50;
     let players = (players > 0 && votes >= ENOUGH).then_some(players);
     let critics = (critics > 0).then_some(critics);
-    // Critics score lower than players do, so theirs is raised to compare.
-    let ranks = (players.map(|s| db::rank(s, votes.min(500))), critics.map(|s| (s + 8).min(100) * 10));
+    // Critics score lower than players do, so theirs is raised to compare. They only place a game few have reviewed.
+    let rank = players.map(|s| db::steam_rank(s, votes)).or(critics.map(|s| db::steam_rank((s + 8).min(100), 500)));
     let rates: Vec<String> =
         [players.map(|s| format!("Steam {s}%")), critics.map(|s| format!("Metacritic {s}"))].into_iter().flatten().collect();
     Marks {
         score: players.or(critics),
-        rank: match ranks {
-            (Some(p), Some(c)) => Some((p + c) / 2),
-            (p, c) => p.or(c),
-        },
+        rank,
         rates: (!rates.is_empty()).then(|| rates.join(" · ")),
     }
 }

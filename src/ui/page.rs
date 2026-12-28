@@ -131,7 +131,7 @@ impl Page {
         let shots = (0..self.more.shots.len()).map(Spot::Shot).collect();
         let tags = tags(&self.g).into_iter().map(|(f, v)| Spot::Tag(f, v)).collect();
         let like = (0..self.like.len()).map(Spot::Like).collect();
-        [top, text, like, reviews, shots, tags].into_iter().filter(|r: &Vec<Spot>| !r.is_empty()).collect()
+        [top, text, shots, reviews, like, tags].into_iter().filter(|r: &Vec<Spot>| !r.is_empty()).collect()
     }
 
     fn extras(&self) -> Vec<Spot> {
@@ -738,20 +738,23 @@ impl App {
             line(&p, pos2(r.right() + 12.0, y + 3.0), note, plain(14.0), TEXT_3, across - r.width() - 12.0);
             y + 34.0
         };
-        let count = page.like.len();
+        let count = page.more.shots.len();
         if count > 0 {
-            const TILE: f32 = 172.0;
             let from = y;
-            y = titled(y, "More like this", "");
-            let at = if let Some(Spot::Like(i)) = on { Some(i) } else { None };
-            let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), TILE + 48.0));
-            for (i, r, ends) in self.strip(ui, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
-                self.tile(&p, &page.like[i], r.min, TILE, true);
-                if at == Some(i) {
-                    mark = Some((Rect::from_min_size(ends.min, Vec2::splat(TILE)), 8.0));
+            y = titled(y, "Screenshots", "");
+            let at = if let Some(Spot::Shot(i)) = on { Some(i) } else { None };
+            let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), SHOT.y));
+            for (i, r, ends) in self.strip(ui, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
+                p.rect_filled(r, 8.0, SURFACE_2);
+                if let Some(t) = self.art.get(&page.more.shots[i], Size::Shot) {
+                    let shape = epaint::RectShape::filled(r, 8.0, Color32::WHITE);
+                    p.add(shape.with_texture(t.id(), crop(t.size_vec2(), r)));
                 }
-                if ui.interact(r, Id::new(("like", i)), Sense::click()).clicked() {
-                    hit = Some(Spot::Like(i));
+                if at == Some(i) {
+                    mark = Some((ends, 8.0));
+                }
+                if ui.interact(r, Id::new(("shot", i)), Sense::click()).clicked() {
+                    hit = Some(Spot::Shot(i));
                 }
             }
             y = strip.bottom();
@@ -788,23 +791,20 @@ impl App {
             let note = if page.more.looked > 0 { "No written reviews found" } else { "None yet. They're found while Deck is online." };
             y = titled(y, "Reviews", note) + 10.0;
         }
-        let count = page.more.shots.len();
+        let count = page.like.len();
         if count > 0 {
+            const TILE: f32 = 172.0;
             let from = y;
-            y = titled(y, "Screenshots", "");
-            let at = if let Some(Spot::Shot(i)) = on { Some(i) } else { None };
-            let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), SHOT.y));
-            for (i, r, ends) in self.strip(ui, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
-                p.rect_filled(r, 8.0, SURFACE_2);
-                if let Some(t) = self.art.get(&page.more.shots[i], Size::Shot) {
-                    let shape = epaint::RectShape::filled(r, 8.0, Color32::WHITE);
-                    p.add(shape.with_texture(t.id(), crop(t.size_vec2(), r)));
-                }
+            y = titled(y, "More like this", "");
+            let at = if let Some(Spot::Like(i)) = on { Some(i) } else { None };
+            let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), TILE + 48.0));
+            for (i, r, ends) in self.strip(ui, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
+                self.tile(&p, &page.like[i], r.min, TILE, true);
                 if at == Some(i) {
-                    mark = Some((ends, 8.0));
+                    mark = Some((Rect::from_min_size(ends.min, Vec2::splat(TILE)), 8.0));
                 }
-                if ui.interact(r, Id::new(("shot", i)), Sense::click()).clicked() {
-                    hit = Some(Spot::Shot(i));
+                if ui.interact(r, Id::new(("like", i)), Sense::click()).clicked() {
+                    hit = Some(Spot::Like(i));
                 }
             }
             y = strip.bottom();

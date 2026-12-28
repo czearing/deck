@@ -53,6 +53,9 @@ pub fn up(db: &Connection, id: u32) -> Result<bool> {
 pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, bool)) -> Result<()> {
     const PLAYED: &str = "SELECT id FROM game WHERE id IN (SELECT id FROM game WHERE played>0 UNION SELECT id FROM game
         WHERE fav>0) AND looked<=0 AND state<>0 AND hidden=0 ORDER BY played DESC LIMIT 1";
+    // Where a Steam game places depends on how many reviewed it, which the device doesn't know.
+    const STEAM: &str =
+        "SELECT id FROM game WHERE system='STEAM' AND looked<=0 AND state<>0 AND hidden=0 ORDER BY rank DESC LIMIT 1";
     const REST: &str =
         "SELECT id FROM game WHERE looked<=0 AND score IS NULL AND state<>0 AND hidden=0 ORDER BY rank DESC LIMIT 1";
     const MISSED: &str =
@@ -66,7 +69,7 @@ pub fn fill(db: &Connection, mut ready: impl FnMut(), mut got: impl FnMut(u32, b
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         let mut next: Option<u32> = None;
-        for sql in [PLAYED, REST] {
+        for sql in [PLAYED, STEAM, REST] {
             if next.is_none() {
                 next = db.prepare_cached(sql)?.query_row([], |r| r.get(0)).optional()?;
             }
