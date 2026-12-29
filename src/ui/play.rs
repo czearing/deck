@@ -52,6 +52,9 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
             crate::full::begin(cc);
         }
         let game = Playing::open(&core, &rom, &bios, own, stem);
+        if let (Ok(g), false) = (&game, window) {
+            crate::device::slow_screen(g.core.fps);
+        }
         Ok(Box::new(Player::new(&cc.egui_ctx, title, system, settings, game)) as Box<dyn eframe::App>)
     };
     eframe::run_native("deck-player", options, Box::new(make)).map_err(|e| anyhow::anyhow!("{e}"))
@@ -323,7 +326,7 @@ impl Cool {
         if self.frames == Self::WINDOW {
             let mean = self.spent / self.frames;
             (self.spent, self.frames) = Default::default();
-            if !self.on && self.failed < 3 && mean < period / 6 {
+            if !self.on && self.failed < 3 && mean < period / 4 {
                 self.set(true);
             }
         }

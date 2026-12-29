@@ -165,6 +165,8 @@ pub struct App {
     next: Option<Game>,
     calm: Calm,
     plugged: bool,
+    /// Whether Deck draws on a slow processor, and how many pictures came too late that way.
+    eased: (bool, u8),
     /// When anything was last pressed.
     touched: Option<Instant>,
     stop: Stop,
@@ -440,6 +442,7 @@ impl App {
             next: None,
             calm,
             plugged: false,
+            eased: (false, 0),
             touched: None,
             stop,
             getting: HashMap::new(),
@@ -518,6 +521,21 @@ impl App {
         }
         if let Some(left) = self.note.as_ref().and_then(|n| Duration::from_secs(4).checked_sub(n.1.elapsed())) {
             ctx.request_repaint_after(left);
+        }
+    }
+
+    /// Draws on a slow, cool processor on battery, unless that turns out too slow to scroll smoothly.
+    fn ease(&mut self, took: Option<f32>) {
+        const LATE: f32 = 0.007;
+        const ENOUGH: u8 = 10;
+        let (on, late) = &mut self.eased;
+        if *on && took.is_some_and(|t| t > LATE) {
+            *late += 1;
+        }
+        let want = !self.plugged && *late < ENOUGH;
+        if *on != want {
+            *on = want;
+            device::ease(want);
         }
     }
 
@@ -1440,6 +1458,7 @@ impl eframe::App for App {
         self.hear();
         self.art.tick();
         self.rest(ctx);
+        self.ease(frame.info().cpu_usage);
         crate::full::margin(ctx);
         self.tend(ctx, frame);
         CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.browse(ui, ctx));

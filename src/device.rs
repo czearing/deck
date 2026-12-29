@@ -63,14 +63,58 @@ pub fn cool(on: bool) {
 
 /// The same for this thread alone, for work nobody waits for.
 pub fn unhurried() {
+    ease(true);
+}
+
+/// The same for this thread, or as Windows sees fit again.
+pub fn ease(on: bool) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::*;
         const HOW: u32 = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-        let s = THREAD_POWER_THROTTLING_STATE { Version: 1, ControlMask: HOW, StateMask: HOW };
+        let how = if on { HOW } else { 0 };
+        let s = THREAD_POWER_THROTTLING_STATE { Version: 1, ControlMask: how, StateMask: how };
         let size = std::mem::size_of_val(&s) as u32;
         // SAFETY: as above.
         unsafe { SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, (&raw const s).cast(), size) };
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+/// On battery, has the screen draw 60 times a second for a game that makes no more pictures than that. Windows puts it
+/// back when this program ends, however that goes.
+pub fn slow_screen(fps: f64) {
+    #[cfg(windows)]
+    if (59.0..60.6).contains(&fps) && !mains() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::Graphics::Gdi::*;
+        // SAFETY: Windows fills in the mode, whose size it's told, and takes it back with only the rate changed.
+        unsafe {
+            let mut mode: DEVMODEW = std::mem::zeroed();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(null(), ENUM_CURRENT_SETTINGS, &mut mode) == 0 || mode.dmDisplayFrequency <= 61 {
+                return;
+            }
+            (mode.dmDisplayFrequency, mode.dmFields) = (60, DM_DISPLAYFREQUENCY);
+            let set = |how| ChangeDisplaySettingsExW(null(), &mode, null_mut(), how, null());
+            if set(CDS_TEST) == DISP_CHANGE_SUCCESSFUL {
+                set(CDS_FULLSCREEN);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = fps;
+}
+
+/// Whether it's on the charger, which a battery that's kept from filling up doesn't tell.
+#[cfg(windows)]
+fn mains() -> bool {
+    use windows_sys::Win32::System::Power::*;
+    // SAFETY: Windows fills it in.
+    unsafe {
+        let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        GetSystemPowerStatus(&mut s) == 0 || s.ACLineStatus != 0
     }
 }
 
@@ -79,6 +123,8 @@ pub fn battery() -> Option<(u8, bool)> {
     use starship_battery::{units::ratio::percent, Manager, State};
     let b = Manager::new().ok()?.batteries().ok()?.next()?.ok()?;
     let full = matches!(b.state(), State::Charging | State::Full);
+    #[cfg(windows)]
+    let full = full || mains();
     Some((b.state_of_charge().get::<percent>().round() as u8, full))
 }
 
