@@ -5,6 +5,7 @@ use crate::saves::At;
 use crate::web::fetch;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -120,6 +121,50 @@ pub fn choose(db: &Connection, system: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where an emulator was the last time it was looked for, which is kept as nowhere if it wasn't found, as going through every place takes seconds.
+fn known(db: &Connection, e: &Emulator) -> Option<PathBuf> {
+    // The user's own word for where it is comes first.
+    if e.programs.iter().any(|p| Path::new(p).is_absolute()) {
+        return None;
+    }
+    crate::cloud::kept(db, &format!("prog:{}", e.name)).map(PathBuf::from).filter(|p| p.exists())
+}
+
+fn remember(db: &Connection, e: &Emulator, program: &Path) -> Result<()> {
+    if e.name == OWN || e.programs.iter().any(|p| Path::new(p).is_absolute()) {
+        return Ok(());
+    }
+    let Some(program) = program.to_str() else { return Ok(()) };
+    db.execute("INSERT OR REPLACE INTO kept VALUES('prog:'||?,?)", [&*e.name, program])?;
+    Ok(())
+}
+
+/// Looks again for the emulators whose places are remembered, as one may have been moved or have a newer version by now.
+pub fn look_again(data: &Path, db: &Connection) -> Result<()> {
+    let all = catalog(data);
+    let some: Vec<&Emulator> = all.iter().filter(|e| crate::cloud::kept(db, &format!("prog:{}", e.name)).is_some()).collect();
+    if some.is_empty() {
+        return Ok(());
+    }
+    let here = programs(&some);
+    for e in some {
+        match pick(e, &here) {
+            Some(p) => remember(db, e, &p)?,
+            None => remember(db, e, Path::new(""))?,
+        }
+    }
+    Ok(())
+}
+
+/// The first of these that's here and opens the game. Nothing is looked for if it's Deck, or the one in use and its place
+/// is known.
+fn first<'a, 'h>(db: &Connection, suits: &[&'a Emulator], used: Option<&str>, rom: &str, here: &dyn Fn() -> &'h [Found]) -> Option<(&'a Emulator, PathBuf)> {
+    suits.iter().filter(|e| opens(e, rom)).find_map(|e| {
+        let near = if e.name == OWN { pick(e, &[]) } else { known(db, e).filter(|_| used == Some(&e.name)) };
+        Some((*e, near.or_else(|| pick(e, here()))?))
+    })
+}
+
 /// The emulator that plays this game and how, or what else could when none here is known to.
 pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Result<Ready, Vec<Choice>>> {
     let used = used(db, system);
@@ -130,10 +175,11 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
     }
     let all = catalog(data);
     let suits = suited(&all, system, used.as_deref());
-    let here = programs(&suits);
-    let Some((e, program)) = suits.iter().filter(|e| opens(e, rom)).find_map(|e| Some((e, pick(e, &here)?))) else {
+    let here = LazyCell::new(|| programs(&suits));
+    let Some((e, program)) = first(db, &suits, used.as_deref(), rom, &|| &here[..]) else {
         return Ok(Err(choices(data, db, system)));
     };
+    remember(db, e, &program)?;
     let at = Path::new(rom);
     let save = save(e, &all, data, &program, system, at);
     let mut core_at = String::new();
@@ -148,7 +194,7 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
         "{core}" => core_at.clone(),
         "{folder}" => at.parent().unwrap_or(at).to_string_lossy().into_owned(),
         "{system}" => system.into(),
-        "{bios}" => bios(data, &suits, &here).to_string_lossy().into_owned(),
+        "{bios}" => bios(data, db, &suits, &|| &here[..]).to_string_lossy().into_owned(),
         "{name}" => at.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
         _ => a.replace("{rom}", rom),
     };
@@ -175,13 +221,18 @@ fn opens(e: &Emulator, rom: &str) -> bool {
 }
 
 /// Where the consoles' own software is: Deck's folder for it, or RetroArch's until something is put there.
-fn bios(data: &Path, suits: &[&Emulator], here: &[Found]) -> PathBuf {
+fn bios<'h>(data: &Path, db: &Connection, suits: &[&Emulator], here: &dyn Fn() -> &'h [Found]) -> PathBuf {
     let own = data.join("bios");
     let _ = std::fs::create_dir_all(&own);
     if std::fs::read_dir(&own).is_ok_and(|mut d| d.next().is_some()) {
         return own;
     }
-    let theirs = suits.iter().find(|e| e.name == "RetroArch").and_then(|e| retroarch(&pick(e, here)?).ok());
+    let theirs = suits.iter().find(|e| e.name == "RetroArch").and_then(|e| {
+        let gone = || crate::cloud::kept(db, "prog:RetroArch").is_some_and(|p| p.is_empty());
+        let program = known(db, e).or_else(|| if gone() { None } else { pick(e, here()) });
+        let _ = remember(db, e, program.as_deref().unwrap_or(Path::new("")));
+        retroarch(&program?).ok()
+    });
     let theirs = theirs.map(|(home, settings)| {
         setting(&settings, "system_directory").filter(|s| *s != "default").map_or_else(|| home.join("system"), |s| placed(&home, s))
     });
@@ -201,8 +252,8 @@ pub fn saves(data: &Path, db: &Connection, games: &[(String, String)]) -> Vec<Op
         let found = plays.entry((system.clone(), rom.to_lowercase().ends_with(".7z"))).or_insert_with(|| {
             let used = used(db, system).filter(|u| !Path::new(u).is_absolute());
             let suits = suited(&all, system, used.as_deref());
-            let here = programs(&suits);
-            suits.into_iter().filter(|e| opens(e, rom)).find_map(|e| Some((e, pick(e, &here)?)))
+            let here = LazyCell::new(|| programs(&suits));
+            first(db, &suits, used.as_deref(), rom, &|| &here[..])
         });
         let (e, program) = found.as_ref()?;
         Some((save(e, &all, data, program, system, Path::new(rom))?, e.name.clone()))
@@ -591,6 +642,36 @@ fn core(dir: &Path, name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_place_is_used_until_the_emulator_is_gone() {
+        let dir = std::env::temp_dir().join(format!("deck-known-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::open(&dir).unwrap();
+        let program = dir.join("some.exe");
+        std::fs::write(&program, "").unwrap();
+        let e = Emulator { name: "Some".into(), programs: vec!["some.exe".into()], ..Default::default() };
+        let looked = std::cell::Cell::new(0);
+        let here = || {
+            looked.set(looked.get() + 1);
+            &[][..]
+        };
+        let at = |used| first(&db, &[&e], used, "game.nds", &here).map(|f| f.1);
+        assert_eq!((at(Some("Some")), looked.get()), (None, 1));
+        remember(&db, &e, &program).unwrap();
+        assert_eq!((at(Some("Some")), looked.get()), (Some(program.clone()), 1));
+        // Only the one in use skips the search.
+        assert_eq!((at(None), looked.get()), (None, 2));
+        std::fs::remove_file(&program).unwrap();
+        assert_eq!((at(Some("Some")), looked.get()), (None, 3));
+        // The user's own word for where it is wins.
+        std::fs::write(&program, "").unwrap();
+        let set = Emulator { name: "Some".into(), programs: vec![dir.join("other.exe").to_string_lossy().into()], ..Default::default() };
+        assert_eq!(known(&db, &set), None);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn melonds_saves_are_where_it_is_set_to_keep_them() {

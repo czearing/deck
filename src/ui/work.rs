@@ -74,6 +74,9 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
                 meet(&db, false);
                 return Ok(());
             }
+            if let Err(e) = crate::emu::look_again(&data, &db) {
+                eprintln!("emulators: {e:#}");
+            }
             let (roots, sources) = (tag::roots(&data), tag::sources(&data));
             let mut found = tag::scan(&mut db, &roots, &sources)?;
             // One taken away meanwhile had its games listed again.
