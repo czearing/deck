@@ -69,7 +69,7 @@ fn extras(rom: &Path) -> Option<(u64, PathBuf, Vec<Extra>)> {
     Some((base, dir, all))
 }
 
-fn write(at: &Path, text: &str) -> Result<()> {
+fn write(at: &Path, text: impl AsRef<[u8]>) -> Result<()> {
     let part = at.with_extension("deckpart");
     std::fs::write(&part, text)?;
     Ok(std::fs::rename(&part, at)?)
@@ -235,14 +235,106 @@ pub fn game_of(dir: &Path) -> Option<u64> {
     named(dir).or_else(|| labelled(dir).map(|l| l.0)).or_else(|| labelled(dir.parent()?).map(|l| l.0))
 }
 
-/// The folder with a game's save in an emulator. Ryujinx only has one once the game was opened in it.
+/// Animal Crossing keeps its save for the whole console, which `enlist` doesn't make.
+const CONSOLE: u64 = 0x0100_6F80_0232_6000;
+
+/// Ryujinx's list of its saves: what each is for and where it is, both of 64 bytes, in the order it needs.
+fn list(save: &Path) -> Option<Vec<[u8; 128]>> {
+    let all = std::fs::read(save.join(LIST)).ok()?;
+    let count = u32::from_le_bytes(all.get(8..12)?.try_into().ok()?) as usize;
+    let whole = all.starts_with(b"IMKV") && all.len() == 12 + count * 140;
+    let each = all[12..].chunks_exact(140).map(|e| e.starts_with(b"IMEN\x40\0\0\0\x40\0\0\0").then(|| e[12..].try_into().ok())?);
+    each.collect::<Option<_>>().filter(|_| whole)
+}
+
+const LIST: &str = "system/save/8000000000000000/0/imkvdb.arc";
+const LAST: &str = "system/save/8000000000000000/0/lastPublishedId";
+
+fn long(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// What Ryujinx calls the save of a game for the player it opens games with.
+fn label(bis: &Path, game: u64) -> [u8; 64] {
+    let users = bis.parent().and_then(|home| read(&home.join("system/Profiles.json")).ok()?);
+    let user = users.and_then(|u| u128::from_str_radix(u["last_opened"].as_str().filter(|u| is_hex(u, 32))?, 16).ok()).unwrap_or(1 << 64);
+    let mut l = [0; 64];
+    l[..8].copy_from_slice(&game.to_le_bytes());
+    l[8..16].copy_from_slice(&((user >> 64) as u64).to_le_bytes());
+    l[16..24].copy_from_slice(&(user as u64).to_le_bytes());
+    l[32] = 1;
+    l
+}
+
+/// The folder Ryujinx has for a game's save, or else the one its next new save goes in.
+fn ryujinx_saves(bis: &Path, game: u64) -> Option<PathBuf> {
+    let saves = bis.join("user/save");
+    let Some(all) = list(bis) else {
+        let its = dirs_in(&saves).into_iter().filter_map(|d| Some((labelled(&d).filter(|l| l.0 == game)?.1, newest(&d), d)));
+        return Some(its.max()?.2);
+    };
+    let label = label(bis, game);
+    let whole = |e: &&[u8; 128]| long(*e, 0) == game && e[32] == 3;
+    let at = |id: u64| saves.join(format!("{id:016x}"));
+    if let Some(e) = all.iter().find(|e| e[..64] == label).or_else(|| all.iter().find(whole)) {
+        return Some(at(long(e, 64)));
+    }
+    let last = std::fs::read(bis.join(LAST)).ok().filter(|b| b.len() == 8).map(|b| long(&b, 0))?;
+    (game != CONSOLE).then(|| (last + 1..).map(at).find(|d| !d.exists()))?
+}
+
+/// Has Ryujinx know of a save that's about to be put in `dir`, as if the game had been opened in it before.
+pub fn enlist(dir: &Path, rom: &Path) -> Result<()> {
+    let Some(bis) = dir.ancestors().nth(4).filter(|b| dir.ends_with("0") && dir.starts_with(b.join("user/save")) && b.ends_with("bis")) else { return Ok(()) };
+    let (Some(mut all), Some(game), Some(at)) = (list(bis), number(rom), dir.parent()) else { return Ok(()) };
+    let game = game & !0x1FFF;
+    let id = at.file_name().and_then(|n| u64::from_str_radix(n.to_str()?, 16).ok()).context("not a save's folder")?;
+    let known = all.iter().any(|e| long(e, 64) == id && e[88] == 1);
+    if known && labelled(at).is_some() {
+        return Ok(());
+    }
+    // It would write its own list over this one.
+    anyhow::ensure!(!crate::running::open("ryujinx"), "Ryujinx is open");
+    let label = label(bis, game);
+    if labelled(at).is_none() && all.iter().all(|e| long(e, 64) != id || e[..64] == label) {
+        // Its owner, and the sizes Ryujinx gives one when the game doesn't say. It never holds a game to them.
+        let mut extra = [0; 512];
+        extra[..64].copy_from_slice(&label);
+        extra[64..72].copy_from_slice(&game.to_le_bytes());
+        for (at, n) in [(88, 0x4000u64), (96, 0x4000), (104, 1)] {
+            extra[at..at + 8].copy_from_slice(&n.to_le_bytes());
+        }
+        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(at.join("1"))?;
+        std::fs::write(at.join("ExtraData0"), extra)?;
+        std::fs::write(at.join("ExtraData1"), extra)?;
+    }
+    if known {
+        return Ok(());
+    }
+    let mut new = [0; 128];
+    new[..64].copy_from_slice(&label);
+    new[64..72].copy_from_slice(&id.to_le_bytes());
+    new[88] = 1;
+    let order = |e: &[u8; 128]| (long(e, 0), e[32], long(e, 8), long(e, 16), long(e, 24), u16::from_le_bytes([e[34], e[35]]), e[33]);
+    all.insert(all.partition_point(|e| order(e) < order(&new)), new);
+    let mut out = b"IMKV\0\0\0\0".to_vec();
+    out.extend((all.len() as u32).to_le_bytes());
+    for e in &all {
+        out.extend(b"IMEN\x40\0\0\0\x40\0\0\0");
+        out.extend(e);
+    }
+    let last = std::fs::read(bis.join(LAST)).ok().filter(|b| b.len() == 8).map_or(0, |b| long(&b, 0));
+    write(&bis.join(LAST), last.max(id).to_le_bytes())?;
+    write(&bis.join(LIST), out)
+}
+
+/// The folder with a game's save in an emulator, or where one would go.
 pub fn saves(program: &Path, game: u64) -> Option<PathBuf> {
     let name = program.file_stem()?.to_str()?.to_lowercase();
     if name.contains("ryujinx") {
-        let all = dirs_in(&ryujinx_home(program)?.join("bis/user/save"));
-        let its = all.into_iter().filter_map(|d| Some((labelled(&d).filter(|l| l.0 == game)?.1, newest(&d), d)));
         // It starts from what's in `0`, and only works in `1`.
-        return Some(its.max()?.2.join("0"));
+        return Some(ryujinx_saves(&ryujinx_home(program)?.join("bis"), game)?.join("0"));
     }
     // Eden, and others made from the same emulator.
     let name = name.split(|c: char| !c.is_ascii_alphanumeric()).next()?;

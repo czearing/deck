@@ -75,6 +75,11 @@ pub fn emulating(data: &Path, id: u32, rom: &str, pid: u32) {
     *EMULATED.lock().unwrap() = Some(Emulated { id, rom: rom.into(), pid });
 }
 
+/// Whether a program whose name starts like this is open.
+pub fn open(name: &str) -> bool {
+    os::programs().iter().any(|p| p.1.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(name)))
+}
+
 fn program(pid: u32) -> String {
     os::path(pid).unwrap_or_default().to_string_lossy().into_owned()
 }

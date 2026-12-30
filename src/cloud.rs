@@ -442,6 +442,9 @@ impl Game<'_> {
         if let Some(old) = at.read()?.filter(|old| sum(old) != sum(save)) {
             self.spare(at, &old)?;
         }
+        if self.copies() {
+            crate::switch::enlist(at.path(), Path::new(self.key))?;
+        }
         at.write(save)
     }
 
