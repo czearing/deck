@@ -158,6 +158,8 @@ pub struct App {
     starting: Option<running::Starting>,
     /// The game being played on the server.
     web: Option<stream::Web>,
+    /// Pages of games just left, still sending their saves.
+    parting: Vec<stream::Web>,
     /// The game whose saves are being looked for among the folders.
     saving: Option<Game>,
     /// When the running game was asked to close, and what to play after it.
@@ -437,6 +439,7 @@ impl App {
             running: None,
             starting: None,
             web: None,
+            parting: Vec::new(),
             saving: None,
             quitting: None,
             next: None,

@@ -152,6 +152,9 @@ as an `HttpOnly`, `SameSite=Strict` cookie that opens nothing but games. The pag
 back to Deck. When the player presses View and Menu together, the page gets a `deck:leave` event. Call its `preventDefault()` to
 save first, then `deck.close()`; otherwise Deck closes the page at once. Going to any other path closes it too.
 
+If the save is still uploading, pass its promise: `deck.close(upload)`. The player is back in Deck at once, and the page stays
+out of sight until the promise settles, for up to a minute. Stop the game and its sound first.
+
 `GET {api}/games/{id}` answers with the file, exactly `size` bytes long. `HEAD` does the same without the file: Deck asks
 that before it deletes its own copy.
 

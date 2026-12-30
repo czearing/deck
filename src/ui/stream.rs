@@ -5,6 +5,8 @@ use crate::server::{self, Server};
 
 /// Until its page has come.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// For a page left behind to finish sending its save.
+const LINGER: Duration = Duration::from_secs(60);
 
 pub struct Web {
     id: u32,
@@ -25,6 +27,9 @@ enum News {
     /// The page went to this path.
     At(String),
     Leave,
+    /// Leave, but the page has something to finish.
+    Hide,
+    Done,
 }
 
 /// Whether playing it means playing it on the server.
@@ -38,7 +43,12 @@ pub(super) fn streams(g: &Game) -> bool {
 const SCRIPT: &str = r#"(() => {
   const say = (m) => window.ipc.postMessage(m)
   const at = () => say('at:' + location.pathname)
-  window.deck = { close: () => say('leave') }
+  const done = () => say('done')
+  window.deck = { close: (until) => {
+    if (!until) return say('leave')
+    say('hide')
+    Promise.resolve(until).then(done, done)
+  } }
   addEventListener('DOMContentLoaded', at)
   addEventListener('popstate', at)
   for (const k of ['pushState', 'replaceState']) {
@@ -120,10 +130,14 @@ mod os {
                 if !within(&m.uri().to_string(), &own) {
                     return;
                 }
-                let news = match m.body().strip_prefix("at:") {
-                    Some(path) => News::At(path.into()),
-                    None if m.body() == "leave" => News::Leave,
-                    None => return,
+                let news = match m.body().as_str() {
+                    "leave" => News::Leave,
+                    "hide" => News::Hide,
+                    "done" => News::Done,
+                    other => match other.strip_prefix("at:") {
+                        Some(path) => News::At(path.into()),
+                        None => return,
+                    },
                 };
                 let _ = tell.send(news);
                 wake.request_repaint();
@@ -178,7 +192,7 @@ mod os {
     pub struct View;
 
     pub fn open(w: &Web, _: &Path, _: &Context, _: &eframe::Frame) -> anyhow::Result<View> {
-        let _ = (w.server.bearer(), &w.tell, News::Leave, News::At(String::new()));
+        let _ = (w.server.bearer(), &w.tell, News::Leave, News::Hide, News::Done, News::At(String::new()));
         anyhow::bail!("pages open in the browser here")
     }
 
@@ -213,11 +227,20 @@ impl App {
 
     /// Opens the page, shows it once it's there, and closes it when the player leaves.
     pub(super) fn tend(&mut self, ctx: &Context, frame: &eframe::Frame) {
+        self.parting.retain(|w| w.since.elapsed() < LINGER && !w.news.try_iter().any(|n| matches!(n, News::Done)));
+        if !self.parting.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(5));
+        }
         let Some(w) = &mut self.web else { return };
         if !std::mem::replace(&mut w.said, true) {
             return ctx.request_repaint();
         }
         if w.view.is_none() {
+            // Its last page is still sending the save this one starts from.
+            if self.parting.iter().any(|p| p.id == w.id) {
+                return;
+            }
+            w.since = Instant::now();
             match os::open(w, &self.data, ctx, frame) {
                 Ok(v) => w.view = Some(v),
                 Err(e) => {
@@ -249,6 +272,7 @@ impl App {
                     self.unstream();
                     return self.say("Your server didn't open this game. Try signing in to it again.");
                 }
+                News::Hide => return self.part(true),
                 _ => return self.unstream(),
             }
         }
@@ -264,7 +288,12 @@ impl App {
     }
 
     pub(super) fn unstream(&mut self) {
-        let Some(w) = self.web.take() else { return };
+        self.part(false);
+    }
+
+    /// Goes back to Deck. A page that's kept stays out of sight until it's done.
+    fn part(&mut self, keep: bool) {
+        let Some(mut w) = self.web.take() else { return };
         if let Some(v) = &w.view {
             v.hide();
         }
@@ -275,6 +304,10 @@ impl App {
                 app.relist();
                 let _ = app.check.send(Check::Steam);
             });
+        }
+        if keep {
+            w.since = Instant::now();
+            self.parting.push(w);
         }
         self.ctx.request_repaint();
     }
