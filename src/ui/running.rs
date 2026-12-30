@@ -61,7 +61,7 @@ impl App {
             new.host = "Steam".into();
         } else {
             // Finding its emulator takes a moment, and that may have something to download first.
-            let (g, data, tell) = (g.clone(), self.data.clone(), self.tell.clone());
+            let (g, data, tell, ctx) = (g.clone(), self.data.clone(), self.tell.clone(), self.ctx.clone());
             std::thread::spawn(move || {
                 let how = db::open(&data).and_then(|db| {
                     let program = g.system == pc::ID;
@@ -99,12 +99,12 @@ impl App {
                     }
                     Ok(Ok(how))
                 });
-                let how = match how {
-                    Ok(Err(times)) => return drop(tell.send(Told::Clash(Box::new(g), times))),
-                    Ok(Ok(how)) => Ok(how),
-                    Err(e) => Err(e),
-                };
-                let _ = tell.send(Told::Emulator(Box::new(g), how.map_err(|e| e.to_string())));
+                let _ = tell.send(match how {
+                    Ok(Err(times)) => Told::Clash(Box::new(g), times),
+                    Ok(Ok(how)) => Told::Emulator(Box::new(g), Ok(how)),
+                    Err(e) => Told::Emulator(Box::new(g), Err(e.to_string())),
+                });
+                ctx.request_repaint();
             });
         }
         self.starting = Some(new);

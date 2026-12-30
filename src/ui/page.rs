@@ -281,7 +281,12 @@ impl App {
         }
         let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
         let versions = versions::of(&self.db, g.id).unwrap_or_default().into();
-        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: crate::server::get(&self.data).is_some(), g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, read: 0.0, end: f32::INFINITY, x: [0.0; 3], follow: true, seen: vec![], lost: false }));
+        let server = crate::server::get(&self.data);
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: server.is_some(), g: g.clone(), more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, read: 0.0, end: f32::INFINITY, x: [0.0; 3], follow: true, seen: vec![], lost: false }));
+        // It's asked for this game's save before the game starts.
+        if let Some(s) = server.filter(|_| g.local && g.steam().is_none() && crate::net::online()) {
+            std::thread::spawn(move || s.warm());
+        }
     }
 
     /// Plays a game that's here or on the server, and downloads any other.

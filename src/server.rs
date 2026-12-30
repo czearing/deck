@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const FILE: &str = "server.json";
@@ -110,6 +110,9 @@ pub fn line() -> ureq::Agent {
 pub fn up() -> ureq::Agent {
     web().timeout_read(Duration::from_secs(120)).max_idle_connections_per_host(PIECES).redirects(0).build()
 }
+
+/// How long a connection nobody used is still trusted.
+const IDLE: Duration = Duration::from_secs(45);
 
 fn web() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(30)).user_agent("deck")
@@ -286,7 +289,23 @@ impl Server {
     }
 
     pub fn call(&self, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
-        self.call_on(&web().redirects(0).build(), method, path, heads, body, wait)
+        // Kept open between requests, as greeting the server again takes longer than most of its answers. After a while,
+        // which the device may have slept through, or once it fails, a new one is surer.
+        static LINE: Mutex<Option<(ureq::Agent, Instant)>> = Mutex::new(None);
+        let line = {
+            let mut kept = LINE.lock().unwrap_or_else(|e| e.into_inner());
+            let line = kept.take().filter(|l| l.1.elapsed() < IDLE).map_or_else(|| web().redirects(0).build(), |l| l.0);
+            *kept = Some((line.clone(), Instant::now()));
+            line
+        };
+        let how = self.call_on(&line, method, path, heads, body, wait);
+        *LINE.lock().unwrap_or_else(|e| e.into_inner()) = (!matches!(how, Err(Fail::Away))).then(|| (line, Instant::now()));
+        how
+    }
+
+    /// Opens the connection a game's save is about to be asked for on. What's asked for isn't there.
+    pub fn warm(&self) {
+        let _ = self.call("HEAD", "/saves/none", &[], None, 10);
     }
 
     fn call_on(&self, line: &ureq::Agent, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
