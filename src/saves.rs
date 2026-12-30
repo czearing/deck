@@ -602,7 +602,15 @@ fn place(db: &Connection, key: &str) -> Option<Place> {
 /// Where the folder a PC game came in says its saves go.
 fn told(key: &str) -> Option<Place> {
     let path = Path::new(key);
-    let saves = whole::saves(&whole::of(path).filter(|_| path.is_absolute() && pc::runs(path))?)?;
+    if !path.is_absolute() || !pc::runs(path) {
+        return None;
+    }
+    let Some(dir) = whole::of(path) else {
+        // One the player set up, in a folder of its own.
+        path.parent().filter(|d| crate::longshot::is(d))?;
+        return Some(Place { at: format!("{{game}}/{}", crate::longshot::SAVES), only: None, sure: true });
+    };
+    let saves = whole::saves(&dir)?;
     Some(Place { at: format!("{{game}}/{saves}"), only: None, sure: true })
 }
 

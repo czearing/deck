@@ -13,6 +13,7 @@ mod history;
 mod icons;
 mod input;
 mod libretro;
+mod longshot;
 mod look;
 mod net;
 mod pc;

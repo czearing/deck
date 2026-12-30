@@ -76,7 +76,7 @@ pub fn slot(n: &str) -> bool {
 /// Whether a file is one of a game's saves, or a copy of them that it keeps beside those.
 pub fn save(p: &str, saves: &str) -> bool {
     let (p, saves) = (p.to_lowercase(), saves.to_lowercase());
-    p.strip_prefix(&saves).is_some_and(|r| ["", "-backup", "-tx"].iter().any(|t| r.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/'))))
+    p.strip_prefix(&saves).is_some_and(|r| ["", "-backup", "-tx", "-work"].iter().any(|t| r.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/'))))
 }
 
 /// A file's place in a game's folder, with `/` between its parts.

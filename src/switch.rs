@@ -7,7 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub const FILES: &[&str] = &["nsp", "xci", "nsz", "xcz"];
+pub const FILES: &[&str] = &["nsp", "xci", "nsz", "xcz", "nup"];
 
 struct Extra {
     at: PathBuf,
@@ -224,6 +224,11 @@ fn listed(text: &str, dirs: &[PathBuf]) -> Option<String> {
     };
     lines.splice(at..at, add);
     Some(lines.join(end) + end)
+}
+
+/// Whether a file is only named after its game's number, such as "0400486024dec000_v131072".
+pub fn coded(stem: &str) -> bool {
+    stem.split(|c: char| !c.is_ascii_alphanumeric()).next().is_some_and(|n| is_hex(n, 16))
 }
 
 fn is_hex(s: &str, n: usize) -> bool {

@@ -5,7 +5,7 @@ use crate::guide::key;
 use crate::delta::{self, Old, Summed, Take};
 use crate::server::{self, Fail, Offer, Server};
 use crate::switch::{number, FILES as SWITCH};
-use crate::{db, emu, pc, saves, switch, tag, whole};
+use crate::{db, emu, longshot, pc, saves, switch, tag, whole};
 use serde_json::json;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashSet;
@@ -378,7 +378,7 @@ fn without_saves(game: &mut Game) {
         let console = tag::file_name(&p.run).eq_ignore_ascii_case("totk.exe") || game.system == "SWITCH" && run.is_some_and(|r| switch::recomp_saves(r).is_some());
         let named = |n: &&str| ["save", "saves", "savedata", "savegame", "savegames"].contains(&n.to_lowercase().as_str());
         let first = |by: &str| p.files.iter().find_map(|f| f.path.strip_prefix(by)?.split_once('/').map(|n| n.0).filter(named)).map(|n| format!("{by}{n}"));
-        p.saves = if console { Some(format!("{by}profile/save")) } else { first("").or_else(|| first(&by)) };
+        p.saves = if console { Some(format!("{by}profile/save")) } else if run.and_then(|r| r.parent()).is_some_and(longshot::is) { Some(format!("{by}{}", longshot::SAVES)) } else { first("").or_else(|| first(&by)) };
         let Some(saves) = &p.saves else { continue };
         let players = format!("{by}profile/player-").to_lowercase();
         p.files.retain(|f| !(whole::save(&f.path, saves) || console && f.path.to_lowercase().starts_with(&players)));
@@ -420,7 +420,7 @@ fn switch(mut files: Vec<Item>) -> Result<(Part, String)> {
     ensure!(games.iter().all(|g| g.0 == games[0].0), "There's more than one game in there. Send them one at a time.");
     let able: Vec<String> = games.iter().map(|g| format!("Game/{}", g.1)).collect();
     let run = able.iter().find(|r| ["nsp", "xci"].contains(&ext(r).as_str())).or(able.first()).cloned().unwrap_or_default();
-    let title = games.first().map(|g| &g.1).or(files.first().map(|f| &f.path)).map(|n| tag::split_name(stem(n)).0).unwrap_or_default();
+    let title = games.first().map(|g| &g.1).or(files.first().map(|f| &f.path)).map(|n| stem(n)).filter(|n| !switch::coded(n)).map(|n| tag::split_name(n).0).unwrap_or_default();
     Ok((Part { kind: Kind::Original, files, able, run, saves: None, on: true }, title))
 }
 

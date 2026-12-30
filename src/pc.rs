@@ -340,6 +340,7 @@ pub fn ready(path: &str) -> Result<Ready> {
     } else {
         (at, vec![])
     };
+    crate::longshot::ready(&program).with_context(|| format!("{name} couldn't be told where its game is"))?;
     let program = emu::inside(program).with_context(|| format!("{name} couldn't be opened"))?;
     Ok(Ready { name, key: String::new(), program, args, save: None })
 }

@@ -75,7 +75,7 @@ pub const SYSTEMS: &[System] = &[
     sys("WII", "Wii", &["wbfs", "rvz", "gcz", "ciso", "iso"], &[], "Nintendo - Wii", &["Nintendo Wii"], "wii"),
     sys("WIIU", "Wii U", &["wua", "wud", "wux"], &[], "Nintendo - Wii U", &["Nintendo Wii U"], "wiiu"),
     sys("SWITCH", "Switch", &["nsp", "xci"], &[], "", &["Nintendo Switch"], "switch"),
-    sys("SWITCH2", "Switch 2", &["nsp", "xci"], &["ns2", "nsw2"], "", &["Nintendo Switch 2"], "switch-2"),
+    sys("SWITCH2", "Switch 2", &["nsp", "xci", "nup"], &["ns2", "nsw2"], "", &["Nintendo Switch 2"], "switch-2"),
     sys("PS1", "PlayStation", &["chd", "cue", "m3u", "pbp", "iso"], &["psx", "ps", "playstation1"], "Sony - PlayStation", &["Sony Playstation"], "ps"),
     sys("PS2", "PlayStation 2", &["chd", "cso", "iso", "cue"], &[], "Sony - PlayStation 2", &["Sony Playstation 2"], "ps2"),
     sys("PS3", "PlayStation 3", &["iso"], &[], "Sony - PlayStation 3", &["Sony Playstation 3"], "ps3"),
@@ -221,6 +221,10 @@ fn parts(path: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn ext(path: &Path) -> String {
+    path.extension().unwrap_or_default().to_string_lossy().to_lowercase()
 }
 
 /// A disc after the first, which is reached from that one.
@@ -610,7 +614,11 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
             if !local && have.contains(&mark(file_name(p), size)) {
                 continue;
             }
-            some.push(File { path: p.into(), name: None, system: system.id, size, modified: meta.modified().map_or(0, secs) });
+            // A number says nothing, but its folder may.
+            let coded = switch::FILES.contains(&ext(path).as_str()) && path.file_stem().and_then(|n| n.to_str()).is_some_and(switch::coded);
+            let dir = path.parent().filter(|d| coded && *d != root).and_then(Path::file_name).and_then(|n| n.to_str());
+            let name = dir.filter(|d| !SYSTEMS.iter().any(|s| s.owns(d))).map(split_name);
+            some.push(File { path: p.into(), name, system: system.id, size, modified: meta.modified().map_or(0, secs) });
             if some.len() == 2000 {
                 changed += list(db, &mut some, local, &mut met)?;
             }
