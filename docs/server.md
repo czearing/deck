@@ -18,6 +18,7 @@ Only the first request is at a fixed address. The rest are under the `api` it na
 | `GET {api}/games`        | Lists games. Optional                           |
 | `GET {api}/games/{id}`   | Downloads a game. Optional                      |
 | `GET {api}/games/{id}/files` | Lists what's in a game that's a folder. Optional |
+| `GET {api}/games/{id}/sums` | Tells what changed in one. Optional      |
 | `POST {api}/uploads`     | Starts adding a game. Optional, admins only     |
 | `PUT {api}/uploads/{id}/{n}` | Sends a piece of it                         |
 | `POST {api}/uploads/{id}` | Finishes it                                    |
@@ -200,6 +201,18 @@ A game can have more than one of these, each with an id that is `PART-` and 40 h
 `My Game/Original`, and a recompilation's is `My Game/Recomp/Its Name`. Deck shows them as versions of one game. `saves` can
 be there too, for where the game keeps its saves.
 
+When a game can change, give it a `version` of up to 100 letters and digits in the list, and beside `files` too. Deck offers an
+update when it's no longer the one it downloaded.
+
+`GET {api}/games/{id}/sums` lets it fetch only what changed. It answers 200 with the SHA-1 of every `block` bytes of each file, in
+hex and one after another. The last block is shorter:
+
+```json
+{ "version": "…", "run": "game.exe", "block": 1048576, "files": [{ "path": "game.exe", "size": 3000, "sums": "…" }] }
+```
+
+`saves` is there too if the game has it. Answer 202 with `{ "done": 0.4 }` while it's still being worked out, and Deck asks again.
+
 When a part is added to a console game that's one folder, move what's there to `My Game/Original` first.
 
 ## Adding games
@@ -217,13 +230,15 @@ runs the server, check that on every request, and answer 403 to anyone else.
    same request again goes on with the same upload. `stamp` changes when the files do.
 
    `folder` can also be `My Game/Original` or `My Game/Recomp/Its Name`. `saves` is kept for the listing. `replace` is true
-   when this takes the place of what's in that folder. A file can have a `time`, to tell whether the one already there is the
-   same, and `keep` when it's one that's there already and isn't sent.
+   when this takes the place of what's in that folder, and `base` is then the `version` it was compared with. A file with `keep`
+   is there already and isn't sent. One with `take` is partly there: `[[at, "path", from, bytes]]` says which bytes of it, from
+   `at`, are those of a file there now, from `from`. Pieces that are taken whole from there are in `have`. Answer 409 if `base`
+   is no longer the version there.
 
 2. `PUT {api}/uploads/{id}/{n}` for every other piece, counted from 0, of all the files' bytes one after another. The last is
    shorter. It answers 204.
 
-3. `POST {api}/uploads/{id}` puts the game in the library and answers `{ "id": "PART-…" }`, or 400 if a piece is missing.
+3. `POST {api}/uploads/{id}` puts the game in the library and answers `{ "id": "PART-…", "version": "…" }`, or 400 if a piece is missing.
 
 Answer 409 when there's a game with that name already and `replace` isn't set, 413 when there's no room, and 404 if the server doesn't take games.
 Don't trust any name: refuse `..`, `\`, `:`, control characters, names Windows keeps for devices, and folders of the

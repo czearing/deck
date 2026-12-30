@@ -163,6 +163,9 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
             std::fs::copy(from, to)?;
         }
     }
+    if system == "SWITCH" {
+        crate::switch::ready(&e.name, &program, at);
+    }
     let save = save.map(|s| (s, e.name.clone()));
     Ok(Ok(Ready { name: e.name.clone(), key: e.name.clone(), args: e.run.iter().map(fill).collect(), program, save }))
 }

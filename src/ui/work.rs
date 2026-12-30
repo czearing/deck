@@ -83,8 +83,17 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
                 found += 1;
             }
             if let Some(s) = server::get(&data) {
+                let was = tag::late(&db)?;
                 match tag::scan_server(&mut db, &s) {
-                    Ok(n) => found += n,
+                    Ok(n) => {
+                        found += n;
+                        let now = tag::late(&db)?;
+                        match now.difference(&was).collect::<Vec<_>>()[..] {
+                            [] => {}
+                            [one] => say(Told::Note(format!("There's an update for {one} on your server"))),
+                            ref all => say(Told::Note(format!("There are updates for {} games on your server", all.len()))),
+                        }
+                    }
                     Err(server::Fail::Key) => say(Told::Note(server::AGAIN.into())),
                     Err(e) => eprintln!("server: {e:?}"),
                 }

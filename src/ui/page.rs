@@ -63,6 +63,8 @@ enum Spot {
     Main,
     /// Downloads a game that otherwise plays on the server.
     Get,
+    /// Gets what changed on the server.
+    Update,
     Fav,
     /// Languages, revisions, hacks and so on.
     Versions,
@@ -118,6 +120,9 @@ impl Page {
         let mut top = vec![Spot::Main];
         if stream::streams(&self.g) {
             top.push(Spot::Get);
+        }
+        if self.more.update && !self.running {
+            top.push(Spot::Update);
         }
         top.push(Spot::Fav);
         if !self.versions.is_empty() {
@@ -278,6 +283,9 @@ impl App {
         }
         if self.is_running(g.id) {
             return self.back_to();
+        }
+        if g.local && self.getting.contains_key(&g.id) {
+            return self.say("It's being updated. Play it once that's done.");
         }
         let plays = g.local || stream::streams(&g);
         if plays && self.running.is_some() {
@@ -528,7 +536,7 @@ impl App {
                 self.view = View::Game(page);
             }
             Spot::Main => self.main(g),
-            Spot::Get => self.fetch(&g),
+            Spot::Get | Spot::Update => self.fetch(&g),
             Spot::Versions => {
                 page.over = Over::Versions(page.versions.iter().position(|v| v.id == g.id).unwrap_or(0));
                 self.view = View::Game(page);
@@ -540,6 +548,7 @@ impl App {
             }
             Spot::With => self.play_with(g),
             Spot::Saves => self.saves_of(g),
+            Spot::Remove if self.getting.contains_key(&g.id) => self.say("It's being updated. Stop that first."),
             Spot::Remove => self.take_off(&g),
             Spot::Unplayed => {
                 self.say("Marked as unplayed. Your save is kept.");
@@ -669,6 +678,8 @@ impl App {
         let get = self.getting.get(&g.id);
         let streams = stream::streams(&g);
         let gets = match get {
+            Some(f) if g.local => format!("Updating {:.0}%", f * 100.0),
+            None if g.local => "Update".into(),
             Some(f) if *f > 0.0 => format!("Downloading {:.0}%", f * 100.0),
             Some(_) => "Waiting to download".into(),
             _ => format!("Download · {}", size(page.more.size)),
@@ -687,7 +698,7 @@ impl App {
             let (icon, name, text, fill) = match s {
                 Spot::Main if page.running || g.local || streams => (icon::PLAY, main.as_str(), BG, ACCENT),
                 Spot::Main => (icon::GET, main.as_str(), BG, ACCENT),
-                Spot::Get => (icon::GET, gets.as_str(), TEXT, SURFACE_3),
+                Spot::Get | Spot::Update => (icon::GET, gets.as_str(), TEXT, SURFACE_3),
                 Spot::Fav if g.fav => (icon::STAR, "In favorites", STAR, SURFACE_3),
                 Spot::Fav => (icon::STAR, "Favorite", TEXT, SURFACE_3),
                 Spot::Versions => (icon::VERSIONS, many.as_str(), TEXT, SURFACE_3),
@@ -698,7 +709,7 @@ impl App {
             let wide = (inside + 36.0).max(if *s == Spot::Main { 170.0 } else { 46.0 });
             let r = Rect::from_min_size(pos2(x, y), vec2(wide, 46.0));
             p.rect_filled(r, 10.0, fill);
-            if let Some(f) = get.filter(|_| *s == if streams { Spot::Get } else { Spot::Main }) {
+            if let Some(f) = get.filter(|_| *s == if g.local { Spot::Update } else if streams { Spot::Get } else { Spot::Main }) {
                 let bar = Rect::from_min_size(r.left_bottom() + vec2(12.0, -8.0), vec2((r.width() - 24.0) * f, 3.0));
                 p.rect_filled(bar, 1.5, text);
             }

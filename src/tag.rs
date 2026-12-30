@@ -1,15 +1,16 @@
 //! Finds games on disk and tags them. A scan lists files at once under their file names; tagging then works through the
 //! untagged ones by content hash, so it can stop anywhere and carry on next time.
 use crate::db::sort_key;
+use crate::delta::{self, Old, Summed, Take};
 use crate::server::{self, Fail, Offer, Server};
 use crate::{cloud, guide, pc, versions, whole};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 pub struct System {
@@ -630,21 +631,28 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
         }
     }
     let data = folder(db);
-    let (mut met, mut changed) = (Met::default(), 0);
+    let (mut met, mut changed, mut sure) = (Met::default(), 0, true);
     loop {
-        let (mut some, mut twins, mut clouds) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut some, mut twins, mut clouds, mut wholes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let same = wholes_here(db, &page.games)?;
         for g in page.games {
             let Some(system) = offered(&g) else { continue };
             if let Some((shelf, name)) = &g.whole {
+                let path = format!("{}/{}/{shelf}/{name}/{}", server.door.address, g.id, g.file);
                 if let Some(id) = same.get(&g.id) {
+                    // Where it came from can have moved.
+                    let sql = "UPDATE game SET origin=? WHERE id=? AND origin<>?1 AND origin>? AND origin<?";
+                    let [a, b] = ends(&root);
+                    db.prepare_cached(sql)?.execute(params![path, id, a, b])?;
+                    if let Some(v) = g.version {
+                        wholes.push((*id, g.id.clone(), v));
+                    }
                     if let Some(way) = whole::way(&Path::new(shelf).join(name)) {
                         let sql = "UPDATE game SET bond=? WHERE id=? AND bond IS NOT ?1";
                         changed += db.prepare_cached(sql)?.execute(params![way.bond(), id])?;
                     }
                     twins.push((*id, g.id));
                 } else {
-                    let path = format!("{}/{}/{shelf}/{name}/{}", server.door.address, g.id, g.file);
                     let name = Some(name_in(&data, &path, system));
                     some.push(File { path, name, system, size: g.size, modified: 0 });
                 }
@@ -679,6 +687,12 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
             };
         }
         tx.commit()?;
+        for (id, name, version) in wholes {
+            match behind(db, server, id, &name, &version)? {
+                Some(n) => changed += n,
+                None => sure = false,
+            }
+        }
         let Some(next) = page.next else { break };
         page = server.offers(Some(&next), None)?.context("The server's list changed")?;
         if page.next.as_ref() == Some(&next) {
@@ -691,11 +705,59 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
         versions::settle_all(&tx)?;
         tx.commit()?;
     }
-    if let Some(tag) = tag {
+    if let Some(tag) = tag.filter(|_| sure) {
         let v = format!("{tag} {}", here(db)?);
         cloud::keep(db, "offers", &v)?;
     }
     Ok(changed)
+}
+
+/// Notes which version of a whole folder is here, and the files that came with it.
+pub fn got<'a>(db: &Connection, dir: &Path, run: &Path, version: &str, files: impl Iterator<Item = &'a str>) -> Result<()> {
+    let all = serde_json::json!({ "version": version, "files": files.collect::<Vec<_>>() });
+    cloud::keep(db, &format!("got:{}", dir.to_string_lossy()), &all.to_string())?;
+    db.execute("DELETE FROM kept WHERE name=?", [format!("new:{}", run.to_string_lossy())])?;
+    Ok(())
+}
+
+fn had(db: &Connection, dir: &Path) -> Option<(String, HashSet<String>)> {
+    let v: serde_json::Value = serde_json::from_str(&cloud::kept(db, &format!("got:{}", dir.to_string_lossy()))?).ok()?;
+    let files = v["files"].as_array()?.iter().filter_map(|f| f.as_str().map(Into::into)).collect();
+    Some((v["version"].as_str()?.into(), files))
+}
+
+/// Notes whether a whole folder here isn't what the server has now, and answers if that's news. Nothing if it can't tell.
+fn behind(db: &Connection, server: &Server, id: usize, name: &str, version: &str) -> Result<Option<usize>> {
+    let path: String = db.query_row("SELECT path FROM game WHERE id=?", [id], |r| r.get(0))?;
+    let at = Path::new(&path);
+    // Only one that Deck downloaded.
+    let Some(dir) = whole::of(at) else { return Ok(Some(0)) };
+    let late = match had(db, &dir) {
+        Some((v, _)) => v != version,
+        // From before versions were noted.
+        None => {
+            let (Ok(made), Ok(kept)) = (server.files(name), whole::kept(&dir)) else { return Ok(None) };
+            let same = made.files.iter().filter(|f| !kept.contains(&f.0)).all(|(p, n)| whole::join(&dir, p).metadata().is_ok_and(|m| m.len() == *n));
+            if same {
+                got(db, &dir, at, made.version.as_deref().unwrap_or(version), made.files.iter().map(|f| f.0.as_str()))?;
+            }
+            !same
+        }
+    };
+    let key = format!("new:{path}");
+    if !late {
+        return Ok(Some(db.execute("DELETE FROM kept WHERE name=?", [key])?));
+    }
+    let news = cloud::kept(db, &key).as_deref() != Some(version);
+    cloud::keep(db, &key, version)?;
+    Ok(Some(news.into()))
+}
+
+/// The games here that have an update on the server.
+pub fn late(db: &Connection) -> Result<HashSet<String>> {
+    let mut q = db.prepare("SELECT g.title FROM kept k JOIN game g ON g.path=substr(k.name,5) WHERE k.name>'new:' AND k.name<'new;' AND g.local=1")?;
+    let all = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(all)
 }
 
 /// The games on this device that are the same whole folders as ones on offer, by the ids of those.
@@ -730,7 +792,7 @@ fn wholes_here(db: &Connection, games: &[Offer]) -> Result<HashMap<String, usize
         }
     }
     let added = "SELECT k.value,g.id FROM kept k JOIN game g ON g.path=substr(k.name,6)
-        WHERE k.name>'twin:' AND k.name<'twin;' AND k.value LIKE 'PART-%' AND g.local=1";
+        WHERE k.name>'twin:' AND k.name<'twin;' AND (k.value LIKE 'PART-%' OR k.value LIKE 'FOLDER-%') AND g.local=1";
     let mut q = db.prepare(added)?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
@@ -767,8 +829,11 @@ fn offered(g: &Offer) -> Option<&'static str> {
 }
 
 /// Copies a game from its source to this device. `step` hears how far along it is and stops it by returning false;
-/// a stopped or failed copy leaves nothing behind.
+/// a stopped or failed copy leaves nothing behind. One that's here already is updated.
 pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
+    if db.query_row("SELECT local=1 FROM game WHERE id=?", [id], |r| r.get(0))? {
+        return renew(db, id, step);
+    }
     let (from, system): (String, String) =
         db.query_row("SELECT path,system FROM game WHERE id=? AND local=0", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if let Some(name) = server::id_in(&from) {
@@ -832,20 +897,35 @@ pub fn download(db: &mut Connection, id: u32, root: &Path, mut step: impl FnMut(
     Ok(true)
 }
 
-/// Fetches a game's files in pieces, several at once if its server can. False if `step` stopped it.
+const FULL: &str = "Couldn't save it. Is this device full?";
+
+/// Fetches a game's files. False if `step` stopped it.
 fn pull(server: &Server, name: &str, files: &[(PathBuf, u64)], step: &mut impl FnMut(f32) -> bool) -> Result<bool> {
-    const FULL: &str = "Couldn't save it. Is this device full?";
+    for (at, size) in files {
+        std::fs::File::create(at).and_then(|f| f.set_len(*size)).context(FULL)?;
+    }
+    if !pull_some(server, name, files, &[(0, files.iter().map(|f| f.1).sum())], step)? {
+        return Ok(false);
+    }
+    for (at, _) in files.iter().filter(|f| f.1 > 1 << 20 || files.len() == 1) {
+        std::fs::OpenOptions::new().write(true).open(at)?.sync_all()?;
+    }
+    Ok(true)
+}
+
+/// Fetches some stretches of a game's files, in pieces and several at once if its server can, into files that are there.
+fn pull_some(server: &Server, name: &str, files: &[(PathBuf, u64)], want: &[(u64, u64)], step: &mut impl FnMut(f32) -> bool) -> Result<bool> {
     const CUT: &str = "The download was interrupted";
     let final_no = |e: &Fail| matches!(e, Fail::Key | Fail::Barred | Fail::Never | Fail::Stale);
     let line = server::line();
     let size: u64 = files.iter().map(|f| f.1).sum();
-    let piece = (size / server::PIECES as u64).clamp(512 << 10, 8 << 20);
-    for (at, size) in files {
-        std::fs::File::create(at).and_then(|f| f.set_len(*size)).context(FULL)?;
-    }
+    let due: u64 = want.iter().map(|w| w.1 - w.0).sum();
+    let piece = (due / server::PIECES as u64).clamp(512 << 10, 8 << 20);
+    let mut todo: Vec<(u64, u64)> = want.iter().flat_map(|&(a, b)| (a..b).step_by(piece as usize).map(move |n| (n, b.min(n + piece)))).collect();
+    let Some(&(from, to)) = todo.first() else { return Ok(true) };
     let mut tries = 0;
     let first = loop {
-        match server.part(&line, name, 0, piece.min(size)) {
+        match server.part(&line, name, from, to) {
             Ok(p) => break p,
             Err(e) if final_no(&e) || tries == 4 => anyhow::bail!(server::lost(&e)),
             Err(_) if !step(0.0) => return Ok(false),
@@ -854,11 +934,12 @@ fn pull(server: &Server, name: &str, files: &[(PathBuf, u64)], step: &mut impl F
         std::thread::sleep(Duration::from_millis(400 * tries));
     };
     // Without pieces, it's all one.
-    let piece = if first.some { piece } else { size };
-    let (next, done, quit) = (AtomicU64::new(piece), AtomicU64::new(0), AtomicBool::new(false));
+    if !first.some {
+        todo = want.to_vec();
+    }
+    let (next, done, quit) = (AtomicUsize::new(1), AtomicU64::new(0), AtomicBool::new(false));
     // Fills one piece, carrying on from where it was if the connection drops or goes quiet.
-    let fill = |mut at: u64, mut got: Option<server::Part>| -> Result<()> {
-        let to = (at + piece).min(size);
+    let fill = |(mut at, to): (u64, u64), mut got: Option<server::Part>| -> Result<()> {
         let mut out = whole::Spread::new(files);
         let (mut buf, mut tries) = (vec![0u8; 64 << 10], 0);
         while at < to && !quit.load(Relaxed) {
@@ -896,36 +977,146 @@ fn pull(server: &Server, name: &str, files: &[(PathBuf, u64)], step: &mut impl F
     let work = |first: Option<server::Part>| -> Result<()> {
         let run = || -> Result<()> {
             if first.is_some() {
-                fill(0, first)?;
+                fill(todo[0], first)?;
             }
-            loop {
-                let at = next.fetch_add(piece, Relaxed);
-                if at >= size || quit.load(Relaxed) {
-                    return Ok(());
-                }
-                fill(at, None)?;
+            while let Some(&one) = todo.get(next.fetch_add(1, Relaxed)).filter(|_| !quit.load(Relaxed)) {
+                fill(one, None)?;
             }
+            Ok(())
         };
         run().inspect_err(|_| quit.store(true, Relaxed))
     };
     std::thread::scope(|s| -> Result<()> {
         let work = &work;
         let mut all = vec![s.spawn(move || work(Some(first)))];
-        all.extend((1..size.div_ceil(piece).min(server::PIECES as u64)).map(|_| s.spawn(move || work(None))));
+        all.extend((1..todo.len().min(server::PIECES)).map(|_| s.spawn(move || work(None))));
         while all.iter().any(|t| !t.is_finished()) {
-            if !step(done.load(Relaxed) as f32 / size as f32) {
+            if !step(done.load(Relaxed) as f32 / due as f32) {
                 quit.store(true, Relaxed);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
         all.into_iter().try_for_each(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!(CUT))))
     })?;
-    if done.load(Relaxed) < size {
-        return Ok(false);
+    Ok(done.load(Relaxed) == due)
+}
+
+/// Brings a whole folder up to what the server has now, fetching only what's in none of its files. What the player added
+/// or changed in there stays, and so do saves.
+fn renew(db: &mut Connection, id: u32, mut step: impl FnMut(f32) -> bool) -> Result<bool> {
+    let (path, origin): (String, Option<String>) = db.query_row("SELECT path,origin FROM game WHERE id=?", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let dir = whole::of(Path::new(&path)).context("Its deck.txt is gone, so Deck can't update it")?;
+    let server = server::get(&folder(db)).context("Sign in to its server first, in Settings → Server")?;
+    let name = cloud::kept(db, &format!("twin:{path}")).context(server::lost(&Fail::Never))?;
+    let Some(new) = server.sums(&name, |_| step(0.0)).map_err(|e| anyhow::anyhow!(server::lost(&e)))? else { return Ok(false) };
+    let landed = dir.join(whole::MARK).metadata()?.modified()?;
+    let mut kept = whole::kept(&dir)?;
+    let had = had(db, &dir).map(|h| h.1);
+    let start = Path::new(&path).strip_prefix(&dir)?.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("/");
+    let changed = |rel: &str| whole::join(&dir, rel).metadata().and_then(|m| m.modified()).map_or(true, |t| t > landed);
+    let theirs = |rel: &str| had.as_ref().is_some_and(|h| !h.contains(rel)) || new.saves.as_ref().is_some_and(|s| whole::save(rel, s)) || changed(rel);
+
+    let mut here: Vec<String> = new.files.iter().map(|f| f.path.clone()).chain(had.iter().flatten().cloned()).chain([start.clone()]).collect();
+    here.sort();
+    here.dedup();
+    let own: Vec<(PathBuf, u64)> = here.iter().map(|rel| whole::join(&dir, rel)).map(|p| (p.metadata().map_or(0, |m| if m.is_file() { m.len() } else { 0 }), p)).map(|(n, p)| (p, n)).collect();
+    let Some(sums) = delta::read(&own, new.block, &mut |f| step(f * 0.3))? else { return Ok(false) };
+    let local: Vec<Summed> = here.into_iter().zip(&own).zip(sums).filter(|((_, o), _)| o.0.is_file()).map(|((path, o), sums)| Summed { path, size: o.1, sums }).collect();
+    let old = Old::new(&local, new.block);
+    let mut todo: Vec<(usize, Vec<Take>)> = Vec::new();
+    for (i, f) in new.files.iter().enumerate().filter(|f| !old.has(f.1)) {
+        let run = f.path == new.run;
+        if !run && whole::join(&dir, &f.path).exists() && (kept.contains(&f.path) || theirs(&f.path)) {
+            kept.insert(f.path.clone());
+        } else {
+            todo.push((i, old.takes(f)));
+        }
     }
-    for (at, _) in files.iter().filter(|f| f.1 > 1 << 20 || files.len() == 1) {
-        std::fs::OpenOptions::new().write(true).open(at)?.sync_all()?;
+    kept.remove(&new.run);
+
+    let part = dir.with_file_name(format!(".{}{}", dir.file_name().unwrap_or_default().to_string_lossy(), whole::PART));
+    let _ = std::fs::remove_dir_all(&part);
+    let mut build = || -> Result<bool> {
+        let all: Vec<(PathBuf, u64)> = new.files.iter().map(|f| (whole::join(&part, &f.path), f.size)).collect();
+        let starts: Vec<u64> = all.iter().scan(0, |at, f| { *at += f.1; Some(*at - f.1) }).collect();
+        let total = todo.iter().map(|t| all[t.0].1).sum::<u64>().max(1) as f32;
+        let (mut want, mut copied) = (Vec::new(), 0);
+        for (i, takes) in &todo {
+            let (at, size) = &all[*i];
+            std::fs::create_dir_all(at.parent().unwrap_or(&part)).context("Couldn't make a folder for it")?;
+            let mut out = std::fs::File::create(at).context(FULL)?;
+            out.set_len(*size).context(FULL)?;
+            for t in takes {
+                let mut from = std::fs::File::open(whole::join(&dir, &local[t.of].path))?;
+                from.seek(SeekFrom::Start(t.from))?;
+                out.seek(SeekFrom::Start(t.at))?;
+                let mut left = t.size;
+                while left > 0 {
+                    let n = std::io::copy(&mut (&mut from).take(left.min(64 << 20)), &mut out).context(FULL)?;
+                    ensure!(n > 0, "One of its files changed in the meantime. Try again.");
+                    left -= n;
+                    copied += n;
+                    if !step(0.3 + 0.1 * copied as f32 / total) {
+                        return Ok(false);
+                    }
+                }
+            }
+            want.extend(delta::lacks(takes, *size).into_iter().map(|(a, b)| (starts[*i] + a, starts[*i] + b)));
+        }
+        if !pull_some(&server, &name, &all, &want, &mut |f| step(0.4 + f * 0.5))? {
+            return Ok(false);
+        }
+        let made: Vec<(PathBuf, u64)> = todo.iter().map(|t| all[t.0].clone()).collect();
+        let Some(sums) = delta::read(&made, new.block, &mut |f| step(0.9 + f * 0.1))? else { return Ok(false) };
+        ensure!(todo.iter().zip(&sums).all(|(t, s)| new.files[t.0].sums == *s), "This game changed on your server. Try again in a moment");
+        for (at, _) in &made {
+            let f = std::fs::OpenOptions::new().write(true).open(at)?;
+            f.sync_all()?;
+            // Not the player's change, should this stop halfway.
+            f.set_modified(landed)?;
+        }
+
+        const HELD: &str = "Couldn't put the update in its folder. Is the game still running?";
+        let still: HashSet<String> = new.files.iter().map(|f| f.path.to_lowercase()).collect();
+        let old_ones = had.iter().flatten().filter(|f| **f != start).chain([&start]);
+        let left: Vec<&String> = old_ones.filter(|f| !still.contains(&f.to_lowercase()) && !kept.contains(*f) && !theirs(f)).collect();
+        let drop_one = |rel: &str| {
+            let at = whole::join(&dir, rel);
+            let _ = std::fs::remove_file(&at);
+            let _ = at.parent().filter(|d| *d != dir).map(std::fs::remove_dir);
+        };
+        left.iter().filter(|f| ***f != start).for_each(|f| drop_one(f));
+        // What starts it goes last, so a game that's running is left as it was.
+        for last in [false, true] {
+            for (i, _) in todo.iter().filter(|t| (new.files[t.0].path == new.run) == last) {
+                let to = whole::join(&dir, &new.files[*i].path);
+                std::fs::create_dir_all(to.parent().unwrap_or(&dir))?;
+                std::fs::rename(&all[*i].0, to).context(HELD)?;
+            }
+        }
+        left.iter().filter(|f| ***f == start).for_each(|f| drop_one(f));
+        #[cfg(unix)]
+        std::fs::set_permissions(whole::join(&dir, &new.run), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        whole::write(&dir, &new.run, new.saves.as_deref(), &kept.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(true)
+    };
+    let how = build();
+    let _ = std::fs::remove_dir_all(&part);
+    if !matches!(how, Ok(true)) {
+        return how;
     }
+    let run = whole::join(&dir, &new.run);
+    let (to, meta) = (run.to_str().context("This file's name can't be read")?, run.metadata()?);
+    let origin = origin.map(|o| whole::of(Path::new(&o)).map_or(o, |d| format!("{}/{}", d.display(), new.run)));
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM game WHERE path IN (?,?) AND id<>?", params![to, origin, id])?;
+    tx.execute("UPDATE game SET path=?,origin=?,size=?,modified=? WHERE id=?", params![to, origin, meta.len() as i64, meta.modified().map_or(0, secs), id])?;
+    if to != path {
+        tx.execute("DELETE FROM kept WHERE name IN ('twin:'||?1,'new:'||?1)", [&path])?;
+        cloud::keep(&tx, &format!("twin:{to}"), &name)?;
+    }
+    got(&tx, &dir, &run, &new.version, new.files.iter().map(|f| f.path.as_str()))?;
+    tx.commit()?;
     Ok(true)
 }
 
@@ -945,7 +1136,7 @@ fn fetch_whole(db: &mut Connection, id: u32, from: &str, name: &str, root: &Path
     let to = whole::join(&root.join(shelf), name_there);
     let part = to.with_file_name(format!(".{}{}", file_name(name_there), whole::PART));
     ensure!(!to.join(whole::MARK).exists() && !whole::join(&to, run).exists(), THERE);
-    let (files, saves) = server.files(name)?;
+    let server::Made { files, saves, version } = server.files(name)?;
     let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
     let same = files.iter().any(|f| f.0 == run) && files.iter().map(|f| f.1 as u128).sum::<u128>() == size as u128;
     ensure!(same, "This game changed on your server. Try again in a moment");
@@ -982,20 +1173,27 @@ fn fetch_whole(db: &mut Connection, id: u32, from: &str, name: &str, root: &Path
     if matches!(how, Ok(true)) {
         let run = whole::join(&to, run);
         landed(db, id, from, &run, run.metadata()?.len())?;
+        // Updates go by the server's name for it.
+        cloud::keep(db, &format!("twin:{}", run.to_string_lossy()), name)?;
+        if let Some(v) = version {
+            got(db, &to, &run, &v, files.iter().map(|f| f.0.as_str()))?;
+        }
     }
     how
 }
 
 /// Deletes the files of a whole folder that came from the server and haven't changed since. Its saves can be in there.
 fn remove_whole(db: &Connection, id: u32, path: &Path, origin: &str, name: &str) -> Result<()> {
-    let files = server_of(db, origin)?.files(name)?.0;
+    let files = server_of(db, origin)?.files(name)?.files;
     let dir = whole::of(path).context("Its deck.txt is gone, so Deck can't tell what's the game's. Delete its folder yourself.")?;
+    // The server can have a newer one by now.
+    let came = had(db, &dir).map_or_else(|| files.iter().map(|f| (f.0.clone(), Some(f.1))).collect::<Vec<_>>(), |h| h.1.into_iter().map(|f| (f, None)).collect());
     let kept = whole::kept(&dir)?;
     let landed = dir.join(whole::MARK).metadata()?.modified()?;
     std::fs::remove_file(path).context("Couldn't delete it. Is it still running?")?;
-    for (rel, size) in files.iter().filter(|f| !kept.contains(&f.0)) {
+    for (rel, size) in came.iter().filter(|f| !kept.contains(&f.0)) {
         let at = whole::join(&dir, rel);
-        if at.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == *size && m.modified().is_ok_and(|t| t <= landed)) {
+        if at.symlink_metadata().is_ok_and(|m| m.is_file() && size.is_none_or(|n| m.len() == n) && m.modified().is_ok_and(|t| t <= landed)) {
             let _ = std::fs::remove_file(at);
         }
     }
@@ -1010,6 +1208,7 @@ fn remove_whole(db: &Connection, id: u32, path: &Path, origin: &str, name: &str)
         }
     }
     gone(db, id, origin, 0)?;
+    db.execute("DELETE FROM kept WHERE name IN (?,?)", [format!("got:{}", dir.to_string_lossy()), format!("new:{}", path.to_string_lossy())])?;
     db.execute("UPDATE game SET size=? WHERE id=?", params![files.iter().map(|f| f.1 as i64).sum::<i64>(), id])?;
     Ok(())
 }

@@ -475,6 +475,8 @@ pub struct Detail {
     pub pad: Option<String>,
     pub origin: Option<String>,
     pub hidden: bool,
+    /// Its server has a newer one.
+    pub update: bool,
     pub looked: i64,
     pub size: i64,
     /// The overall verdict and how many wrote one.
@@ -516,6 +518,7 @@ pub fn detail(db: &Connection, g: &Game) -> Result<Detail> {
             Ok((d, r.get(6)?, r.get(7)?))
         },
     )?;
+    d.update = g.local && crate::cloud::kept(db, &format!("new:{}", g.path)).is_some();
     let known = |sql: &str, p: &[&dyn rusqlite::ToSql]| {
         db.prepare_cached(&format!("SELECT system,name,summary FROM known WHERE {sql} LIMIT 1"))?
             .query_row(p, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)))

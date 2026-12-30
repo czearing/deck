@@ -2,7 +2,9 @@
 //! updates and DLC, recompilations of it, or a PC game. The server takes them from admins only.
 use crate::cloud::keep;
 use crate::guide::key;
+use crate::delta::{self, Old, Summed, Take};
 use crate::server::{self, Fail, Offer, Server};
+use crate::switch::{number, FILES as SWITCH};
 use crate::{db, emu, pc, saves, tag, whole};
 use serde_json::json;
 use anyhow::{bail, ensure, Context, Result};
@@ -14,7 +16,6 @@ use std::time::{Duration, Instant};
 
 /// How many pieces to send at once.
 const LINES: usize = 6;
-const SWITCH: &[&str] = &["nsp", "xci", "nsz", "xcz"];
 
 macro_rules! say {
     ($($t:tt)*) => {{
@@ -84,6 +85,8 @@ struct Load {
     /// The one there now.
     old: Option<String>,
     fresh: usize,
+    /// How many look the same as there, which is only sure once they're read.
+    same: usize,
 }
 
 fn add(data: &Path, args: &[String]) -> Result<()> {
@@ -126,11 +129,18 @@ fn add(data: &Path, args: &[String]) -> Result<()> {
 
     let db = db::open(data)?;
     for (part, load) in game.parts.iter().zip(&loads).filter(|p| p.0.on) {
-        let id = if load.old.is_some() && load.fresh == 0 { load.old.clone() } else { send(&server, load, part.saves.as_deref())? };
+        let there = load.old.is_some() && load.fresh + load.same == 0;
+        let sent = if there { load.old.clone().map(|id| (id, None)) } else { send(&server, load, part.saves.as_deref())? };
         // This device knows its own copy as that one.
         let own = part.files.iter().find(|f| f.path == part.run).and_then(|f| f.from.as_ref());
-        if let Some((own, id)) = own.zip(id) {
+        if let Some((own, (id, version))) = own.zip(sent) {
             keep(&db, &format!("twin:{}", own.to_string_lossy()), &id)?;
+            // One that was downloaded and then changed here is the server's again, all of it.
+            let all = |d: &PathBuf| load.files.iter().all(|f| f.from.as_ref().is_some_and(|p| *p == whole::join(d, &f.path)));
+            if let Some((dir, version)) = whole::of(own).filter(all).zip(version) {
+                whole::write(&dir, &load.run, part.saves.as_deref(), &[])?;
+                tag::got(&db, &dir, own, &version, load.files.iter().map(|f| f.path.as_str()))?;
+            }
         }
     }
     let left = if game.out.is_empty() { "" } else { ", except what was left out" };
@@ -315,23 +325,6 @@ fn without_saves(game: &mut Game) {
     }
 }
 
-/// A Switch game's own number, in its name or the ticket that comes with it.
-fn number(f: &Item) -> Option<u64> {
-    let hex = |s: &str| u64::from_str_radix(s, 16).ok().filter(|_| s.len() == 16 && s.starts_with("01"));
-    if let Some(n) = f.path.split(['[', ']', '(', ')']).find_map(|s| hex(s.trim())) {
-        return Some(n);
-    }
-    let mut head = Vec::new();
-    std::fs::File::open(f.from.as_ref()?).ok()?.take(1 << 16).read_to_end(&mut head).ok()?;
-    let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?) as usize);
-    if !head.starts_with(b"PFS0") {
-        return None;
-    }
-    let from = 16 + word(4)?.checked_mul(24)?;
-    let names = String::from_utf8_lossy(head.get(from..(from + word(8)?).min(head.len()))?).into_owned();
-    names.split('\0').filter(|n| n.ends_with(".tik")).find_map(|n| hex(n.get(..16)?))
-}
-
 /// Puts a Switch game's files in `Game`, `Updates` and `DLC`.
 fn switch(mut files: Vec<Item>) -> Result<(Part, String)> {
     let mut games: Vec<(u64, String, u64)> = Vec::new();
@@ -339,7 +332,7 @@ fn switch(mut files: Vec<Item>) -> Result<(Part, String)> {
     for (i, f) in files.iter_mut().enumerate().filter(|f| SWITCH.contains(&ext(&f.1.path).as_str())) {
         let name = tag::file_name(&f.path).to_string();
         let low = f.path.to_lowercase();
-        let place = match number(f) {
+        let place = match f.from.as_ref().and_then(|p| number(p)) {
             Some(n) if n & 0xFFF == 0x800 => "Updates",
             Some(n) if n & 0x1FFF == 0 => {
                 games.push((n, name.clone(), f.size));
@@ -478,31 +471,33 @@ fn load(server: &Server, there: &[Offer], game: &Game, part: &Part) -> Result<Lo
     let (mut files, mut run) = (part.files.clone(), part.run.clone());
     if let Some(old) = old.filter(|_| part.on && matches!(part.kind, Kind::Original)) {
         // What's there stays, and this adds to it.
-        let have = server.files(&old.id)?.0;
+        let have = server.files(&old.id)?.files;
         let top = |p: &str| p.split_once('/').map(|p| p.0.to_lowercase());
         // Older ones have a Switch game's files side by side.
         let beside = |p: &str, f: &str| !p.contains('/') && SWITCH.contains(&ext(p).as_str()) && db::plain(p) == db::plain(tag::file_name(f));
-        files.retain(|f| {
-            !have.iter().any(|(p, n)| *n == f.size && (db::plain(p) == db::plain(&f.path) || beside(p, &f.path) || part.run.starts_with("Game/") && SWITCH.contains(&ext(p).as_str()) && top(p) == top(&f.path)))
-        });
-        let fresh = files.len();
+        let like = |p: &str, n: u64, f: &Item| n == f.size && (db::plain(p) == db::plain(&f.path) || beside(p, &f.path) || part.run.starts_with("Game/") && SWITCH.contains(&ext(p).as_str()) && top(p) == top(&f.path));
+        let there: Vec<Item> = files.extract_if(.., |f| have.iter().any(|(p, n)| like(p, *n, f))).collect();
+        let (fresh, mut same) = (files.len(), 0);
         for (path, size) in have {
             if !files.iter().any(|f| db::plain(&f.path) == db::plain(&path)) {
-                files.push(Item { path, from: None, size, time: 0 });
+                // A Switch game's files say what they are. Others can have changed without their size showing it.
+                let own = there.iter().find(|f| like(&path, size, f)).filter(|_| !SWITCH.contains(&ext(&path).as_str()));
+                same += usize::from(own.is_some());
+                files.push(Item { path, from: own.and_then(|f| f.from.clone()), size, time: own.map_or(0, |f| f.time) });
             }
         }
         if ext(&run) != "m3u" || !files.iter().any(|f| f.path == run) {
             run.clone_from(&old.file);
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        return Ok(Load { shelf, folder, files, run, old: Some(old.id.clone()), fresh });
+        return Ok(Load { shelf, folder, files, run, old: Some(old.id.clone()), fresh, same });
     }
     ensure!(!part.on || !run.is_empty(), "That's only an update or DLC. Add it together with the game.");
     let plays = !matches!(part.kind, Kind::Original) || !["nsz", "xcz"].contains(&ext(&run).as_str());
     ensure!(!part.on || plays, "Deck can't start a .{} file. Turn it into .nsp or .xci first.", ext(&run));
     whole::check(&files.iter().map(|f| (f.path.clone(), f.size)).collect::<Vec<_>>())?;
     let fresh = files.len();
-    Ok(Load { shelf, folder, files, run, old: old.map(|o| o.id.clone()), fresh })
+    Ok(Load { shelf, folder, files, run, old: old.map(|o| o.id.clone()), fresh, same: 0 })
 }
 
 fn show(server: &Server, game: &Game, loads: &[Load]) {
@@ -527,7 +522,8 @@ fn show(server: &Server, game: &Game, loads: &[Load]) {
         let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
         match (&l.old, &p.kind) {
             (Some(_), Kind::Original) if new.is_empty() => say!("already there\n"),
-            (Some(_), Kind::Original) => say!("adds {}, {size}, to the one there\n", files(new.len())),
+            (Some(_), Kind::Original) if l.fresh == 0 => say!("already there. Only what changed is sent.\n"),
+            (Some(_), Kind::Original) => say!("adds {}, up to {size}, to the one there\n", files(l.fresh)),
             (old, _) => {
                 let old = if old.is_some() { "\n               Takes the place of the one there. Only what changed is sent." } else { "" };
                 say!("{}, {size}, starts {}{old}\n", files(new.len()), l.run);
@@ -569,16 +565,68 @@ fn keep_at<T>(mut ask: impl FnMut() -> Result<T, Fail>) -> (Result<T, Fail>, boo
     }
 }
 
-/// Sends a part, and answers what the server calls it, unless that got lost.
-fn send(server: &Server, load: &Load, saves: Option<&str>) -> Result<Option<String>> {
+/// What of a part the server has already, by what's in its files: the version there, whether each file is the same there,
+/// and what it can take from it otherwise.
+struct Shared {
+    version: String,
+    all: bool,
+    keep: Vec<bool>,
+    take: Vec<Vec<Take>>,
+    there: Vec<Summed>,
+}
+
+fn shared(server: &Server, load: &Load, saves: Option<&str>) -> Result<Option<Shared>> {
+    // A Switch game's files have nothing in common with an update to it.
+    let any = load.files.iter().any(|f| f.from.is_some() && !SWITCH.contains(&ext(&f.path).as_str()));
+    let Some(old) = load.old.as_ref().filter(|_| any) else { return Ok(None) };
+    let told = |what: &str, f: f32| {
+        let line = format!("{what} {:.0}%", f * 100.0);
+        say!("\r{line:<70}");
+        true
+    };
+    say!("\nLooking at what changed in {}\n", load.folder);
+    let there = match server.sums(old, |f| told("Your server is reading its copy.", f)) {
+        // It's from before it could tell.
+        Err(Fail::Never) => return Ok(None),
+        how => how.map_err(why)?.context("Nothing was sent.")?,
+    };
+    let own: Vec<(PathBuf, u64)> = load.files.iter().filter_map(|f| Some((f.from.clone()?, f.size))).collect();
+    let mut sums = delta::read(&own, there.block, &mut |f| told("Reading yours.", f))?.context("Nothing was sent.")?.into_iter();
+    say!("\r{:<70}\r", "");
+    let old = Old::new(&there.files, there.block);
+    let (mut keep, mut take) = (Vec::new(), Vec::new());
+    for f in &load.files {
+        let mine = f.from.is_some().then(|| Summed { path: f.path.clone(), size: f.size, sums: sums.next().unwrap() });
+        let same = mine.as_ref().is_none_or(|m| old.has(m));
+        keep.push(same);
+        take.push(mine.filter(|_| !same).map_or(vec![], |m| old.takes(&m)));
+    }
+    let all = keep.iter().all(|k| *k) && keep.len() == there.files.len() && load.run == there.run && saves == there.saves.as_deref();
+    Ok(Some(Shared { version: there.version, all, keep, take, there: there.files }))
+}
+
+/// Sends a part, and answers what the server calls it and its version, unless that got lost.
+fn send(server: &Server, load: &Load, saves: Option<&str>) -> Result<Option<(String, Option<String>)>> {
     let (line, files) = (server::up(), &load.files);
     let size: u64 = files.iter().map(|f| f.size).sum();
+    let shared = shared(server, load, saves)?;
+    if let Some(s) = shared.as_ref().filter(|s| s.all) {
+        say!("It's the same there already.\n");
+        return Ok(load.old.clone().map(|id| (id, Some(s.version.clone()))));
+    }
     let stamp = saves::hex(files.iter().map(|f| format!("{}{}{}\n", f.path, f.size, f.time)).collect::<String>().as_bytes());
-    let list: Vec<_> = files
-        .iter()
-        .map(|f| if f.from.is_some() { json!({ "path": f.path, "size": f.size, "time": f.time }) } else { json!({ "path": f.path, "size": f.size, "keep": true }) })
-        .collect();
-    let plan = json!({ "in": load.shelf, "folder": load.folder, "run": load.run, "saves": saves, "files": list, "stamp": stamp, "replace": load.old.is_some() });
+    let one = |(i, f): (usize, &Item)| match &shared {
+        _ if f.from.is_none() => json!({ "path": f.path, "size": f.size, "keep": true }),
+        Some(s) if s.keep[i] => json!({ "path": f.path, "size": f.size, "keep": true }),
+        Some(s) => {
+            let take: Vec<_> = s.take[i].iter().map(|t| json!([t.at, s.there[t.of].path, t.from, t.size])).collect();
+            json!({ "path": f.path, "size": f.size, "take": take })
+        }
+        None => json!({ "path": f.path, "size": f.size }),
+    };
+    let list: Vec<_> = files.iter().enumerate().map(one).collect();
+    let base = shared.as_ref().map(|s| &s.version);
+    let plan = json!({ "in": load.shelf, "folder": load.folder, "run": load.run, "saves": saves, "files": list, "stamp": stamp, "replace": load.old.is_some(), "base": base });
     let begin = || server.begin(&line, &plan);
     say!("\nSending {}\n", load.folder);
     let (id, piece, have) = keep_at(begin).0.map_err(why)?;
@@ -588,8 +636,11 @@ fn send(server: &Server, load: &Load, saves: Option<&str>) -> Result<Option<Stri
     let count = size.div_ceil(piece);
     let left: Vec<u64> = (0..count).filter(|n| !have.contains(n)).collect();
     let bytes = |n: u64| piece.min(size - n * piece);
-    let had: u64 = size - left.iter().map(|n| bytes(*n)).sum::<u64>();
-    let (next, done, quit) = (AtomicUsize::new(0), AtomicU64::new(had), AtomicBool::new(false));
+    let due: u64 = left.iter().map(|n| bytes(*n)).sum();
+    if due < size {
+        say!("{} of {} has to go.\n", human(due), human(size));
+    }
+    let (next, done, quit) = (AtomicUsize::new(0), AtomicU64::new(0), AtomicBool::new(false));
     let work = || -> Result<()> {
         while let Some(&n) = left.get(next.fetch_add(1, Relaxed)).filter(|_| !quit.load(Relaxed)) {
             let body = read(files, n * piece, bytes(n))?;
@@ -604,8 +655,8 @@ fn send(server: &Server, load: &Load, saves: Option<&str>) -> Result<Option<Stri
         let all: Vec<_> = (0..LINES.min(left.len())).map(|_| s.spawn(run)).collect();
         while all.iter().any(|t| !t.is_finished()) {
             let now = done.load(Relaxed);
-            let speed = (now - had) as f64 / began.elapsed().as_secs_f64().max(0.1);
-            let line = format!("{}%  {} of {}  {}/s", now * 100 / size, human(now), human(size), human(speed as u64));
+            let speed = now as f64 / began.elapsed().as_secs_f64().max(0.1);
+            let line = format!("{}%  {} of {}  {}/s", now * 100 / due.max(1), human(now), human(due), human(speed as u64));
             say!("\r{line:<70}");
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -613,12 +664,10 @@ fn send(server: &Server, load: &Load, saves: Option<&str>) -> Result<Option<Stri
     })?;
     let how = match keep_at(|| server.finish(&line, &id)) {
         // The first answer got lost on its way.
-        (Err(Fail::Never), true) => match keep_at(begin).0 {
-            Err(Fail::Stale) if load.old.is_none() => Ok(None),
-            Ok((id, _, have)) if have.len() as u64 == count => server.finish(&line, &id),
-            Ok(_) => Err(Fail::Stale),
-            Err(e) => Err(e),
-        },
+        (Err(Fail::Never), true) => {
+            let is = |g: &Offer| g.whole.as_ref().is_some_and(|w| w.0 == load.shelf && w.1 == load.folder) && (base.is_none() || g.version.as_ref() != base);
+            offers(server)?.into_iter().find(is).map(|g| Some((g.id, g.version))).ok_or(Fail::Stale)
+        }
         (how, _) => how,
     };
     say!("\r{:<70}\n", "100%");

@@ -81,7 +81,13 @@ deck add "My Game"
 You can drag the folder into the terminal instead of typing it. Deck works out which game it is, what's the original and what's a
 recompilation, and shows you before anything is sent. The server keeps them as `Original` and `Recomp` in one folder for the
 game, and in Deck they're versions of one game that you download separately. Sending an update adds it to the game that's
-there, and sending a newer recompilation replaces the old one. If it stops halfway, run it again to go on.
+there, and sending a newer recompilation replaces the old one. Only what changed is sent. If it stops halfway, run it again to
+go on.
+
+**Updates** — when a game you downloaded changes on the server, its page gets an **Update** button, which fetches only what
+changed. Your saves, and settings and mods you changed or added, stay as they are. Ryujinx and Eden are told about a Switch
+game's updates and DLC when you play it, so there's nothing to install. Eden has to have been opened once before, and Ryujinx
+can't use `.nsz` or `.xcz` files.
 
 **Saves** — With a server connected, these are synced:
 

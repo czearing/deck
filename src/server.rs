@@ -1,5 +1,6 @@
 //! The player's own server: finding it, signing in to it, and asking it for saves and games. Any server that answers as
 //! `docs/server.md` says will do.
+use crate::delta::{Sum, Summed, Sums};
 use crate::{tag, whole};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection};
@@ -64,7 +65,13 @@ pub struct Wait {
     until: Instant,
 }
 
-type Files = Vec<(String, u64)>;
+/// What a game that's a whole folder is made of, in the order its bytes come.
+pub struct Made {
+    pub files: Vec<(String, u64)>,
+    /// Where in it its saves go.
+    pub saves: Option<String>,
+    pub version: Option<String>,
+}
 
 /// A game the server offers.
 pub struct Offer {
@@ -73,6 +80,8 @@ pub struct Offer {
     pub size: i64,
     /// The folder it's in and its own, when it's a whole folder. `file` is then the one in there to start.
     pub whole: Option<(String, String)>,
+    /// Another one once anything in that folder changes.
+    pub version: Option<String>,
     /// Where on the server it plays in a browser.
     pub cloud: Option<String>,
 }
@@ -255,7 +264,7 @@ pub fn forget(db: &Connection, address: &str) -> Result<()> {
     db.execute("UPDATE game SET origin=NULL WHERE origin>? AND origin<?", params![format!("{address}/"), format!("{address}0")])?;
     db.execute("UPDATE game SET cloud=NULL WHERE cloud IS NOT NULL", [])?;
     // What was the same here and there means nothing to another server.
-    db.execute("DELETE FROM kept WHERE name IN ('offers','states','slots','played') OR name GLOB 'save:*' OR name GLOB 'slots:*' OR name GLOB 'twin:*' OR name GLOB 'off:*'", [])?;
+    db.execute("DELETE FROM kept WHERE name IN ('offers','states','slots','played') OR name GLOB 'save:*' OR name GLOB 'slots:*' OR name GLOB 'twin:*' OR name GLOB 'off:*' OR name GLOB 'got:*' OR name GLOB 'new:*'", [])?;
     Ok(())
 }
 
@@ -337,7 +346,7 @@ impl Server {
         let v: Value = serde_json::from_slice(&read(res)?)?;
         let one = |g: &Value| {
             let s = |k: &str| g[k].as_str().map(str::to_string);
-            Some(Offer { id: s("id")?, file: s("file")?, size: g["size"].as_i64()?, whole: s("in").zip(s("folder")), cloud: s("cloud").filter(|p| page(p)) })
+            Some(Offer { id: s("id")?, file: s("file")?, size: g["size"].as_i64()?, whole: s("in").zip(s("folder")), version: s("version"), cloud: s("cloud").filter(|p| page(p)) })
         };
         let games = v["games"].as_array().context("The server's list has no games in it")?.iter().filter_map(one).collect();
         Ok(Some(Offers { games, next: v["next"].as_str().map(Into::into), tag }))
@@ -353,16 +362,60 @@ impl Server {
         Ok(Part { some, from: if some { from } else { 0 }, size, body: res.into_reader() })
     }
 
-    /// What a game that's a whole folder is made of, in the order its bytes come, and where in it its saves go. Nothing in it
-    /// can land elsewhere.
-    pub fn files(&self, id: &str) -> Result<(Files, Option<String>)> {
+    /// What a game that's a whole folder is made of. Nothing in it can land elsewhere.
+    pub fn files(&self, id: &str) -> Result<Made> {
         let res = self.call("GET", &format!("/games/{id}/files"), &[], None, 60).map_err(|e| anyhow::anyhow!(lost(&e)))?;
         let v: Value = serde_json::from_slice(&read(res)?)?;
         let one = |f: &Value| Some((f["path"].as_str()?.to_string(), f["size"].as_u64()?));
         let all: Option<Vec<_>> = v["files"].as_array().and_then(|l| l.iter().map(one).collect());
         let all = all.context("The server left out what's in this game")?;
         whole::check(&all)?;
-        Ok((all, v["saves"].as_str().filter(|s| whole::inside(s)).map(Into::into)))
+        let saves = v["saves"].as_str().filter(|s| whole::inside(s)).map(Into::into);
+        Ok(Made { files: all, saves, version: v["version"].as_str().map(Into::into) })
+    }
+
+    /// The same down to what each block of them adds up to, which a server can take minutes to find out. Nothing if `step`
+    /// stopped the wait.
+    pub fn sums(&self, id: &str, mut step: impl FnMut(f32) -> bool) -> Result<Option<Sums>, Fail> {
+        let mut tries = 0;
+        let v: Value = loop {
+            match self.call("GET", &format!("/games/{id}/sums"), &[], None, 60) {
+                Ok(r) if r.status() == 202 => {
+                    tries = 0;
+                    let v: Value = serde_json::from_slice(&read(r)?)?;
+                    if !step(v["done"].as_f64().unwrap_or(0.0) as f32) {
+                        return Ok(None);
+                    }
+                }
+                Ok(r) => break serde_json::from_slice(&read(r)?)?,
+                Err(Fail::Away) if tries < 6 => tries += 1,
+                Err(e) => return Err(e),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        let block = v["block"].as_u64().filter(|n| (1 << 16..=64 << 20).contains(n)).context("The server left out how it adds files up")?;
+        let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        let sum = |s: &[u8]| {
+            let mut out: Sum = [0; 20];
+            for (o, d) in out.iter_mut().zip(s.chunks(2)) {
+                *o = digit(d[0])? << 4 | digit(d[1])?;
+            }
+            Some(out)
+        };
+        let one = |f: &Value| {
+            let (path, size, all) = (f["path"].as_str()?.to_string(), f["size"].as_u64()?, f["sums"].as_str()?.as_bytes());
+            let sums = all.chunks_exact(40).map(sum).collect::<Option<Vec<_>>>()?;
+            Some(Summed { path, size, sums }).filter(|_| all.len() as u64 == size.div_ceil(block) * 40)
+        };
+        let files: Option<Vec<_>> = v["files"].as_array().and_then(|l| l.iter().map(one).collect());
+        let files = files.context("The server left out what's in this game")?;
+        whole::check(&files.iter().map(|f| (f.path.clone(), f.size)).collect::<Vec<_>>())?;
+        let run = text(&v, "run")?;
+        if !files.iter().any(|f| f.path == run) {
+            return Err(Fail::Other("the server's answer made no sense".into()));
+        }
+        let saves = v["saves"].as_str().filter(|s| whole::inside(s)).map(Into::into);
+        Ok(Some(Sums { version: text(&v, "version")?, run, saves, block, files }))
     }
 
     /// The small cover it has for a game.
@@ -399,11 +452,11 @@ impl Server {
         self.call_on(line, "PUT", &format!("/uploads/{id}/{n}"), &[], Some(body), 0).map(drop)
     }
 
-    /// Puts what was sent in the library, and answers what it's called there.
-    pub fn finish(&self, line: &ureq::Agent, id: &str) -> Result<Option<String>, Fail> {
+    /// Puts what was sent in the library, and answers what it's called there and its version.
+    pub fn finish(&self, line: &ureq::Agent, id: &str) -> Result<Option<(String, Option<String>)>, Fail> {
         let res = self.call_on(line, "POST", &format!("/uploads/{id}"), &[], Some(b"{}"), 0)?;
         let v: Option<Value> = read(res).ok().and_then(|b| serde_json::from_slice(&b).ok());
-        Ok(v.and_then(|v| Some(v["id"].as_str()?.to_string())))
+        Ok(v.and_then(|v| Some((v["id"].as_str()?.to_string(), v["version"].as_str().map(Into::into)))))
     }
 
     pub fn has(&self, id: &str) -> Result<()> {
