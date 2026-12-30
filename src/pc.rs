@@ -285,15 +285,26 @@ pub fn name(data: &Path, path: &str) -> Name {
 fn wholes(data: &Path, path: &str) -> Vec<String> {
     let at = Path::new(path);
     let folder = folder(&tag::roots(data), at);
-    let raws = [folder.as_deref().and_then(Path::file_name), at.file_stem()];
+    bare([folder.as_deref().and_then(Path::file_name), at.file_stem()])
+}
+
+fn bare(raws: [Option<&std::ffi::OsStr>; 2]) -> Vec<String> {
     let plain = |n: &String| INNER.iter().chain(&["launcher", "main", "start", "play", "run", "client"]).any(|p| n.eq_ignore_ascii_case(p));
     raws.into_iter().flatten().map(|n| tidy(&n.to_string_lossy()).0).filter(|n| !n.is_empty() && !plain(n)).collect()
 }
 
 /// What a program is on every device, whichever version of it that has.
 pub fn code(data: &Path, path: &str) -> String {
-    let all = wholes(data, path);
-    known(data, &all).map(|k| k.2).or(all.first().map(|n| key(n))).unwrap_or_default()
+    code_in(data, &wholes(data, path))
+}
+
+/// The same for one that's in a folder with this name.
+pub fn code_of(data: &Path, folder: &str, program: &Path) -> String {
+    code_in(data, &bare([Some(folder.as_ref()), program.file_stem()]))
+}
+
+fn code_in(data: &Path, all: &[String]) -> String {
+    known(data, all).map(|k| k.2).or(all.first().map(|n| key(n))).unwrap_or_default()
 }
 
 /// Names its saves could be under.

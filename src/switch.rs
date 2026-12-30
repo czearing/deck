@@ -389,7 +389,7 @@ fn files(at: &Path, deep: usize) -> impl Iterator<Item = walkdir::DirEntry> {
 }
 
 /// The game that the notes in a recompilation's folder name, if that's only one.
-fn noted(dir: &Path, deep: usize) -> Option<u64> {
+pub fn noted(dir: &Path, deep: usize) -> Option<u64> {
     let notes = files(dir, deep).filter(|e| ["json", "ini", "toml", "txt"].contains(&ext(e.path()).as_str()) && e.metadata().is_ok_and(|m| m.len() < 1 << 20));
     let mut named = std::collections::BTreeSet::new();
     for text in notes.filter_map(|e| std::fs::read_to_string(e.path()).ok()) {

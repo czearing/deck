@@ -700,8 +700,26 @@ fn console(data: &Path, db: &Connection, system: &str, path: &str, set: Option<&
         }
         _ => return None,
     };
-    let id = format!("SWITCH-{}", hex(format!("switch save {game:016x}").as_bytes()));
-    Some(Save { at: At::Folder(dir, None), key: path.into(), id: Some(id), shared: false })
+    Some(Save { at: At::Folder(dir, None), key: path.into(), id: Some(switch_id(game)), shared: false })
+}
+
+fn switch_id(game: u64) -> String {
+    format!("SWITCH-{}", hex(format!("switch save {game:016x}").as_bytes()))
+}
+
+/// The save in a folder that's being added to the server, as the copies downloaded from there will ask for it. It has `run`
+/// in it, keeps its saves in `saves`, and is called `name` there. `of` is the Switch game it's a recompilation of.
+pub fn added(data: &Path, run: &Path, saves: &Path, name: &str, of: Option<u64>) -> Option<Save> {
+    let path = run.to_string_lossy().into_owned();
+    let (dir, id, key) = match of.and_then(|n| Some((switch::recomp_saves(run)?, n))) {
+        Some((dir, n)) => (dir, switch_id(n), path),
+        None => {
+            let id = format!("{}-{}", pc::ID, hex(format!("program {}", pc::code_of(data, name, run)).as_bytes()));
+            // Where it is now, it can go by another name.
+            (saves.to_path_buf(), id, if whole::of(run).is_some() { path } else { format!("added:{path}") })
+        }
+    };
+    Some(Save { at: At::Folder(dir, None), key, id: Some(id), shared: false }).filter(|s| s.at.time().is_some())
 }
 
 /// What a PC game is called on the server, where one with saves still to be found here may have some.

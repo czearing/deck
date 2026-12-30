@@ -84,6 +84,9 @@ game, and in Deck they're versions of one game that you download separately. Sen
 there, and sending a newer recompilation replaces the old one. Only what changed is sent. If it stops halfway, run it again to
 go on.
 
+A save in the folder goes up too, if it's in `profile/save` or a folder called `saves` or the like. A recompilation's save
+becomes the one its emulators use as well. If your server has a different save of the game, Deck asks which to keep.
+
 **Updates** — when a game you downloaded changes on the server, its page gets an **Update** button, which fetches only what
 changed. Your saves, and settings and mods you changed or added, stay as they are. Ryujinx and Eden are told about a Switch
 game's updates and DLC when you play it, so there's nothing to install. Eden has to have been opened once before, and Ryujinx

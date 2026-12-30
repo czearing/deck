@@ -1,11 +1,11 @@
 //! `deck add`: puts a game on the player's server. It tells by itself what's in a folder: the game's own files with its
 //! updates and DLC, recompilations of it, or a PC game. The server takes them from admins only.
-use crate::cloud::keep;
+use crate::cloud::{self, keep, Done, Pick};
 use crate::guide::key;
 use crate::delta::{self, Old, Summed, Take};
 use crate::server::{self, Fail, Offer, Server};
 use crate::switch::{number, FILES as SWITCH};
-use crate::{db, emu, pc, saves, tag, whole};
+use crate::{db, emu, pc, saves, switch, tag, whole};
 use serde_json::json;
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashSet;
@@ -106,12 +106,13 @@ fn add(data: &Path, args: &[String]) -> Result<()> {
         game.out.push(format!("{links} links"));
     }
     game.title = settle(&there, &game, &game.title);
-    let loads = loop {
+    let (loads, own) = loop {
         let loads = game.parts.iter().map(|p| load(&server, &there, &game, p)).collect::<Result<Vec<_>>>()?;
-        show(&server, &game, &loads);
+        let own: Vec<_> = game.parts.iter().zip(&loads).map(|(p, l)| if p.on { save(data, &there, &game, p, l) } else { None }).collect();
+        show(&server, &game, &loads, &own);
         let said = ask("\nPress Enter to send it, or type a number to change it: ")?;
         match said.as_str() {
-            "" if game.parts.iter().any(|p| p.on) => break loads,
+            "" if game.parts.iter().any(|p| p.on) => break (loads, own),
             "" => say!("\nThere's nothing to send.\n"),
             "1" => {
                 let name = ask("The game's name: ")?;
@@ -143,10 +144,28 @@ fn add(data: &Path, args: &[String]) -> Result<()> {
             }
         }
     }
+    let mut kept = Vec::new();
+    for (part, save) in game.parts.iter().zip(&own).filter(|p| p.0.on) {
+        let Some(save) = save else {
+            if let Some(dir) = saved(part) {
+                say!("\nDeck can't tell which game that recompilation's save is of. Add the original too, then run this again.\n");
+                kept.push(dir.display().to_string());
+            }
+            continue;
+        };
+        match send_save(data, &db, save) {
+            Ok(true) => say!("\nYour save is on {} too.\n", server.door.name),
+            Ok(false) => kept.push(save.at.path().display().to_string()),
+            Err(e) => {
+                say!("\nYour save couldn't be sent: {:#}\n", why(e));
+                kept.push(save.at.path().display().to_string());
+            }
+        }
+    }
     let left = if game.out.is_empty() { "" } else { ", except what was left out" };
     say!("\nAll of it is on {}{left}. You can delete it here and download it again any time.\n", server.door.name);
-    if game.out.iter().any(|o| o.starts_with("saves (")) {
-        say!("Your saves in that folder weren't sent, so keep those.\n");
+    if !kept.is_empty() {
+        say!("The save in this folder wasn't sent, so keep that if you want it: {}\n", kept.join(", "));
     }
     Ok(())
 }
@@ -310,18 +329,59 @@ fn sort(data: &Path, at: &Path, files: Vec<Item>) -> Result<Game> {
     Ok(game)
 }
 
-/// Leaves out what a player saved, which Deck syncs by itself.
+/// The folder a part has its saves in, if there are any.
+fn saved(part: &Part) -> Option<PathBuf> {
+    let run = part.files.iter().find(|f| f.path == part.run)?.from.as_ref()?;
+    let dir = whole::join(run.ancestors().nth(part.run.split('/').count())?, part.saves.as_deref()?);
+    saves::At::Folder(dir.clone(), None).time().map(|_| dir)
+}
+
+/// The save that came with a part, to go up beside it. There's none for a Switch game that can't be told.
+fn save(data: &Path, there: &[Offer], game: &Game, part: &Part, load: &Load) -> Option<saves::Save> {
+    let dir = saved(part)?;
+    let run = part.files.iter().find(|f| f.path == part.run)?.from.as_ref()?;
+    let mut of = None;
+    if game.system == "SWITCH" && matches!(part.kind, Kind::Recomp(_)) && switch::recomp_saves(run).is_some() {
+        let rom = |p: &Path| SWITCH.contains(&ext(&p.to_string_lossy()).as_str());
+        let here = game.parts.iter().filter(|p| matches!(p.kind, Kind::Original)).flat_map(|p| &p.files).filter_map(|f| f.from.as_deref()).filter(|p| rom(p)).find_map(number);
+        let original = format!("{}/Original", game.title);
+        let theirs = || there.iter().filter(|g| g.whole.as_ref().is_some_and(|w| w.0 == load.shelf && w.1 == original)).map(|g| Path::new(&g.file)).filter(|p| rom(p)).find_map(number);
+        let top = run.ancestors().nth(part.run.split('/').count())?;
+        of = Some(here.or_else(theirs).map(|n| n & !0x1FFF).or_else(|| switch::noted(top, 2))?);
+    }
+    saves::added(data, run, &dir, tag::file_name(&load.folder), of)
+}
+
+/// Sends a save unless there's another on the server that the player would rather keep, and says whether it's there.
+fn send_save(data: &Path, db: &rusqlite::Connection, save: &saves::Save) -> Result<bool, Fail> {
+    let sync = |pick| cloud::sync(data, db, pc::ID, &save.key, save, pick);
+    let Done::Clash(here, there) = sync(Pick::Send)? else { return Ok(true) };
+    say!("\nYour server has another save of this game, from {}. The one in this folder is from {}.\n", when(there), when(here));
+    let mine = ask("Press Enter to keep the server's, or type 2 to use this one: ").is_ok_and(|s| s == "2");
+    if mine {
+        sync(Pick::Mine)?;
+    }
+    Ok(mine)
+}
+
+fn when(at: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(at, 0).single().map_or_else(|| "some time ago".into(), |t| t.format("%b %-d, %Y at %-I:%M %p").to_string())
+}
+
+/// Leaves out what a player saved, which goes up as a save instead.
 fn without_saves(game: &mut Game) {
     for p in game.parts.iter_mut().filter(|p| !matches!(p.kind, Kind::Original)) {
-        let totk = p.files.iter().any(|f| f.path.eq_ignore_ascii_case("totk.exe"));
+        // Beside the program, which can be in a folder of its own.
+        let by = p.run.rsplit_once('/').map_or(String::new(), |d| format!("{}/", d.0));
+        let run = p.files.iter().find(|f| f.path == p.run).and_then(|f| f.from.as_ref());
+        let console = tag::file_name(&p.run).eq_ignore_ascii_case("totk.exe") || game.system == "SWITCH" && run.is_some_and(|r| switch::recomp_saves(r).is_some());
         let named = |n: &&str| ["save", "saves", "savedata", "savegame", "savegames"].contains(&n.to_lowercase().as_str());
-        p.saves = if totk { Some("profile/save".into()) } else { p.files.iter().find_map(|f| f.path.split_once('/').map(|n| n.0).filter(named)).map(Into::into) };
+        let first = |by: &str| p.files.iter().find_map(|f| f.path.strip_prefix(by)?.split_once('/').map(|n| n.0).filter(named)).map(|n| format!("{by}{n}"));
+        p.saves = if console { Some(format!("{by}profile/save")) } else { first("").or_else(|| first(&by)) };
         let Some(saves) = &p.saves else { continue };
-        let was = p.files.len();
-        p.files.retain(|f| !(whole::save(&f.path, saves) || totk && f.path.to_lowercase().starts_with("profile/player-")));
-        if p.files.len() < was {
-            game.out.push(format!("saves ({saves})"));
-        }
+        let players = format!("{by}profile/player-").to_lowercase();
+        p.files.retain(|f| !(whole::save(&f.path, saves) || console && f.path.to_lowercase().starts_with(&players)));
     }
 }
 
@@ -500,7 +560,7 @@ fn load(server: &Server, there: &[Offer], game: &Game, part: &Part) -> Result<Lo
     Ok(Load { shelf, folder, files, run, old: old.map(|o| o.id.clone()), fresh, same: 0 })
 }
 
-fn show(server: &Server, game: &Game, loads: &[Load]) {
+fn show(server: &Server, game: &Game, loads: &[Load], own: &[Option<saves::Save>]) {
     say!("\n  1  Game      {}\n", game.title);
     say!("  {}  Console   {}\n", if game.system == pc::ID { ' ' } else { '2' }, tag::named(game.system));
     for (i, (p, l)) in game.parts.iter().zip(loads).enumerate() {
@@ -528,6 +588,9 @@ fn show(server: &Server, game: &Game, loads: &[Load]) {
                 let old = if old.is_some() { "\n               Takes the place of the one there. Only what changed is sent." } else { "" };
                 say!("{}, {size}, starts {}{old}\n", files(new.len()), l.run);
             }
+        }
+        if let Some(t) = own[i].as_ref().and_then(|s| s.at.time()) {
+            say!("               and your save, from {}\n", when(chrono::DateTime::<chrono::Utc>::from(t).timestamp()));
         }
         if matches!(p.kind, Kind::Original) {
             new.iter().filter(|f| SWITCH.contains(&ext(&f.path).as_str())).take(20).for_each(|f| say!("               {}\n", f.path));
