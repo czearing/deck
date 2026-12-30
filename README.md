@@ -96,10 +96,14 @@ game's updates and DLC when you play it, so there's nothing to install. Eden has
 can't use `.nsz` or `.xcz` files. That goes for games you put on the device yourself too, with updates and DLC anywhere in
 the same game folder. They aren't listed as games or versions, and an update you picked in Ryujinx stays picked.
 
-**Saves** — With a server connected, these are synced:
+**Uninstall** — in a game's **⋯** menu. One you downloaded can be downloaded again. One you put on the device yourself goes to the
+Recycle Bin (Trash on a Mac), and a PC game or port goes there with its whole folder.
+
+**Saves** — With a server connected, these are synced. If only the server has a save the first time you play a game on a
+device, Deck asks whether to use it:
 
 - **PC games, ports and other programs.** The first time you close one, Deck finds the folder it saved in and tells you.
-- **Emulators.** Cartridge saves, and the memory cards and save folders of DuckStation, PCSX2, PPSSPP, Dolphin, Cemu and RPCS3.
+- **Emulators.** Cartridge saves, in the folder melonDS is set to if that's the one, and the memory cards and save folders of DuckStation, PCSX2, PPSSPP, Dolphin, Cemu and RPCS3.
   3DS emulators have a folder for each game, which Deck finds after you've played it.
 - **Switch games.** Ryujinx, Eden and a recompilation of the game share one save, so you can go on in any of them, even
   one that never opened the game. Ryujinx itself has to have been opened once. A recompilation has to keep its saves the way a Switch does, in `profile/save`.

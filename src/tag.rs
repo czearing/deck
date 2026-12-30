@@ -1294,13 +1294,41 @@ fn landed(db: &mut Connection, id: u32, from: &str, to: &Path, size: u64) -> Res
     Ok(())
 }
 
-/// Deletes a downloaded game's file, only while its source still has it. Saves are kept.
+/// Moves a game the player put here to the Recycle Bin: its file, or the folder that's its own.
+fn discard(db: &Connection, id: u32, path: &str) -> Result<()> {
+    let (at, data) = (Path::new(path), folder(db));
+    let own = match whole::of(at) {
+        // A shortcut's program can be anywhere, and stays.
+        None if pc::runs(at) && ext(at) != "lnk" => pc::home(&data, path),
+        own => own,
+    };
+    if at.exists() {
+        let all = match own {
+            Some(dir) => {
+                anyhow::ensure!(roots(&data).iter().any(|r| dir != *r && dir.starts_with(r)), "Its folder isn't in one of yours, so delete it there yourself");
+                let [a, b] = ends(&dir);
+                let more: i64 = db.query_row("SELECT count(*) FROM game WHERE local=1 AND id<>? AND path>? AND path<?", params![id, a, b], |r| r.get(0))?;
+                anyhow::ensure!(more == 0, "Other games are in its folder too, so delete it there yourself");
+                vec![dir]
+            }
+            None => std::iter::once(at.to_path_buf()).chain(parts(at)).collect(),
+        };
+        crate::device::discard(&all)?;
+    }
+    hand_over(db, at)?;
+    let kin: Vec<u32> = versions::family(db, id)?.into_iter().filter(|k| *k != id).collect();
+    db.execute("DELETE FROM game WHERE id=?", [id])?;
+    versions::settle_each(db, &kin)
+}
+
+/// Deletes a downloaded game's file, only while its source still has it. Saves are kept. Others go to the Recycle Bin.
 pub fn remove(db: &Connection, id: u32) -> Result<()> {
-    let (path, origin, size): (String, String, i64) = db.query_row(
-        "SELECT path,origin,size FROM game WHERE id=? AND local=1 AND origin IS NOT NULL",
+    let (path, origin, size): (String, Option<String>, i64) = db.query_row(
+        "SELECT path,origin,size FROM game WHERE id=? AND local=1 AND system<>'STEAM'",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let Some(origin) = origin else { return discard(db, id, &path) };
     if let Some(name) = server::id_in(&origin) {
         if whole::of(Path::new(&origin)).is_some() {
             return remove_whole(db, id, Path::new(&path), &origin, name);
@@ -1515,4 +1543,40 @@ pub fn edit(db: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Puts small files in the Recycle Bin, so it's only run when asked for.
+    #[test]
+    #[ignore]
+    fn uninstalling_takes_a_game_and_nothing_else() {
+        let top = std::env::temp_dir().join(format!("deck-uninstall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (data, games) = (top.join("data"), top.join("games"));
+        let write = |rel: &str| {
+            let at = whole::join(&games, rel);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, rel).unwrap();
+            at
+        };
+        let (rom, save, other) = (write("A Game.nds"), write("A Game.sav"), write("Another.nds"));
+        let (port, data_of) = (write("Some Port/game.exe"), write("Some Port/data/x.bin"));
+        let mut db = crate::db::open(&data).unwrap();
+        db.execute("DELETE FROM folder", []).unwrap();
+        add_folder(&db, &games, true).unwrap();
+        scan(&mut db, &[games.clone()], &[]).unwrap();
+        let id = |p: &Path| db.query_row("SELECT id FROM game WHERE path=?", [p.to_str()], |r| r.get::<_, u32>(0));
+        remove(&db, id(&rom).unwrap()).unwrap();
+        assert!(!rom.exists() && save.exists() && other.exists() && port.exists());
+        assert!(id(&rom).is_err() && id(&other).is_ok());
+        if cfg!(windows) {
+            remove(&db, id(&port).unwrap()).unwrap();
+            assert!(!data_of.exists() && games.exists() && other.exists());
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&top);
+    }
 }

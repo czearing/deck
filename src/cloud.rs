@@ -38,6 +38,8 @@ pub enum Done {
     Fine,
     /// Saved both here and there since they were last the same, at these times.
     Clash(i64, i64),
+    /// Only saved there, at this time, and never played from here.
+    Found(i64),
 }
 
 /// What was the same here and on the server.
@@ -543,6 +545,12 @@ impl Game<'_> {
             return Ok(Done::Fine);
         }
         let Some(save) = here else {
+            match pick {
+                // Starts anew. What that saves meets the server's the next time.
+                Pick::Mine => return Ok(Done::Fine),
+                Pick::Ask if row.is_none() && !self.shared => return Ok(Done::Found(when)),
+                _ => {}
+            }
             self.put(at, &there)?;
             self.note(&rev, at, &at.stamp(), Some(&there))?;
             return Ok(Done::Fine);

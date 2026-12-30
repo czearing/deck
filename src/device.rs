@@ -14,6 +14,45 @@ pub fn quiet(program: &str) -> Command {
     c
 }
 
+/// What files that can still be got back are in.
+pub const BIN: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
+
+/// Moves files and folders there. Windows asks first when one is too big for it.
+pub fn discard(all: &[std::path::PathBuf]) -> Result<()> {
+    ensure!(all.iter().all(|p| p.is_absolute()), "That isn't a whole path");
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        // It only takes paths with its own separators.
+        let whole = |p: &std::path::PathBuf| p.components().collect::<std::path::PathBuf>();
+        let mut from: Vec<u16> = all.iter().flat_map(|p| whole(p).as_os_str().encode_wide().chain([0]).collect::<Vec<_>>()).collect();
+        from.push(0);
+        // SAFETY: the names outlive the call, and end as it wants them to.
+        let how = unsafe {
+            let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
+            op.hwnd = GetForegroundWindow();
+            op.wFunc = FO_DELETE;
+            op.pFrom = from.as_ptr();
+            op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT) as u16;
+            SHFileOperationW(&mut op)
+        };
+        ensure!(how == 0, "Windows couldn't move it to the Recycle Bin. Is it still open?");
+    }
+    #[cfg(target_os = "macos")]
+    for p in all {
+        let how = quiet("osascript").args(["-e", "on run argv", "-e", "tell application \"Finder\" to delete (POSIX file (item 1 of argv) as alias)", "-e", "end run"]).arg(p).output()?;
+        ensure!(how.status.success(), "It couldn't be moved to the Trash");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    for p in all {
+        ensure!(quiet("gio").arg("trash").arg(p).output()?.status.success(), "It couldn't be moved to the Trash");
+    }
+    ensure!(all.iter().all(|p| p.symlink_metadata().is_err()), "It wasn't moved to the {BIN}");
+    Ok(())
+}
+
 /// What the player calls this device.
 pub fn name() -> String {
     let asked = || Some(String::from_utf8_lossy(&quiet("hostname").output().ok()?.stdout).trim().trim_end_matches(".local").to_string());

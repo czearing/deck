@@ -241,6 +241,9 @@ fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &st
             at = at.replace("{data}", &data.to_string_lossy()).replace("{system}", system);
             let _ = std::fs::create_dir_all(Path::new(&at).parent()?);
         }
+        if at.contains("{melonds}") {
+            at = at.replace("{melonds}", &text(melonds_saves(program).or(rom.parent().map(Into::into))));
+        }
         at = at.replace("{folder}", &text(rom.parent().map(Into::into)));
         at = at.replace("{program}", &text(program.parent().map(Into::into)));
         at = at.replace("{documents}", &text(dirs::document_dir())).replace("{config}", &text(dirs::data_dir()));
@@ -262,6 +265,18 @@ fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &st
         Some(core) => At::Own(at, core.into()),
         None => At::File(at),
     })
+}
+
+/// The folder melonDS is set to keep saves in, unless that's each game's own.
+fn melonds_saves(program: &Path) -> Option<PathBuf> {
+    let beside = program.parent()?;
+    let mut homes = vec![beside.to_path_buf()];
+    homes.extend(dirs::config_dir().map(|d| d.join("melonDS")));
+    homes.extend(dirs::preference_dir().map(|d| d.join("melonDS")));
+    // Newer ones have a .toml, and leave the .ini they took over from behind.
+    let settings = homes.iter().flat_map(|h| ["melonDS.toml", "melonDS.ini"].map(|n| h.join(n))).find_map(|p| std::fs::read_to_string(p).ok())?;
+    let dir = setting(&settings, "SaveFilePath")?.trim_matches('\'').replace("\\\\", "\\");
+    Some(beside.join(dir))
 }
 
 /// The folder RetroArch has a core keep saves in, which by default is named after the core.
@@ -571,4 +586,25 @@ fn core(dir: &Path, name: &str) -> Result<PathBuf> {
             .context("Couldn't save what plays this system. Check there's space for it.")?;
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn melonds_saves_are_where_it_is_set_to_keep_them() {
+        let dir = std::env::temp_dir().join(format!("deck-melonds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("melonDS.exe");
+        let set = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+        set("melonDS.ini", "BIOS9Path=\nSaveFilePath=\nSavestatePath=x\n");
+        assert_eq!(melonds_saves(&program), None);
+        set("melonDS.ini", "SaveFilePath=C:/Some Folder/Saves\nSavestatePath=x\n");
+        assert_eq!(melonds_saves(&program), Some(dir.join("C:/Some Folder/Saves")));
+        set("melonDS.toml", "[Instance0]\nSaveFilePath = \"C:\\\\Some\\\\Saves\"\n");
+        assert_eq!(melonds_saves(&program), Some(dir.join("C:\\Some\\Saves")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -80,7 +80,8 @@ impl App {
                         }
                     };
                     match sync() {
-                        Ok(Done::Clash(mine, theirs)) => return Ok(Err([mine, theirs])),
+                        Ok(Done::Clash(mine, theirs)) => return Ok(Err((Some(mine), theirs))),
+                        Ok(Done::Found(theirs)) => return Ok(Err((None, theirs))),
                         Err(Fail::Other(e)) => drop(tell.send(Told::Note(format!("This save couldn't be synced: {e}")))),
                         _ => {}
                     }
@@ -153,8 +154,8 @@ impl App {
         }
     }
 
-    /// Asks which save to go on from.
-    pub(super) fn clash(&mut self, g: Game, [mine, theirs]: [i64; 2]) {
+    /// Asks which save to go on from. There may be none here.
+    pub(super) fn clash(&mut self, g: Game, (mine, theirs): (Option<i64>, i64)) {
         if self.starting.take_if(|s| s.id == g.id && s.host.is_empty()).is_none() {
             return;
         }
@@ -163,9 +164,13 @@ impl App {
         }
         if let View::Game(page) = &mut self.view {
             let name = |what: &str, at| format!("{what} · {}", cloud::ago(at));
-            page.over = Over::Keep(0, [name("Use this device's save", mine), name("Use the server's save", theirs)]);
+            let here = mine.map_or("Start without a save".into(), |at| name("Use this device's save", at));
+            page.over = Over::Keep(usize::from(mine.is_none()), [here, name("Use the server's save", theirs)]);
         }
-        self.say("Saved in two places. The other one is kept as a backup.");
+        self.say(match mine {
+            Some(_) => "Saved in two places. The other one is kept as a backup.",
+            None => "Your server has a save of this game. It stays there either way.",
+        });
     }
 
     pub(super) fn keep(&mut self, at: usize, g: Game) {
@@ -417,6 +422,7 @@ fn settled(data: &std::path::Path, g: &Game, pick: &saves::Pick) -> String {
     };
     match how() {
         Ok(None) => "Its saves stay on this device".into(),
+        Ok(Some(Done::Found(_))) => "Your server has a save of it. Pick whether to use that when you next play it.".into(),
         Ok(Some(Done::Clash(..))) => "It was also saved elsewhere. Pick a save when you next play it.".into(),
         Ok(_) => "Its saves are synced".into(),
         Err(Fail::Away) => "Your server is away. Its saves go up once it's back.".into(),

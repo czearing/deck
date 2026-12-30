@@ -12,7 +12,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The last step of `upgrade`, which goes up with each one added.
-const VERSION: i64 = 16;
+const VERSION: i64 = 17;
 
 pub fn open(dir: &Path) -> Result<Connection> {
     std::fs::create_dir_all(dir)?;
@@ -290,6 +290,11 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
         )?;
         crate::versions::settle_all(&tx)?;
         tx.commit()?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 17 {
+        // Nintendo DS saves were looked for beside the game even when melonDS keeps them elsewhere. The player's own there
+        // were never met, so they get to pick.
+        db.execute_batch("DELETE FROM kept WHERE name GLOB 'save:*.nds'; PRAGMA user_version=17")?;
     }
     Ok(())
 }

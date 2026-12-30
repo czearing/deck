@@ -144,17 +144,21 @@ impl Page {
     }
 
     fn extras(&self) -> Vec<Spot> {
-        let gone = self.g.steam().is_some() || self.more.origin.is_some();
         [
             (self.running, Spot::Quit),
             (self.g.played > 0 && !self.running, Spot::Unplayed),
             (self.more.hidden && !self.running, Spot::Show),
             (!self.advanced().is_empty(), Spot::Advanced),
-            (self.g.local && !self.running && gone, Spot::Remove),
+            (self.g.local && !self.running, Spot::Remove),
         ]
         .into_iter()
         .filter_map(|(has, s)| has.then_some(s))
         .collect()
+    }
+
+    /// Whether the player put it here, so nothing says it can be downloaded again.
+    fn theirs(&self) -> bool {
+        self.g.steam().is_none() && self.more.origin.is_none()
     }
 
     fn advanced(&self) -> Vec<Spot> {
@@ -348,7 +352,7 @@ impl App {
         }
     }
 
-    fn take_off(&mut self, g: &Game) {
+    fn take_off(&mut self, g: &Game, theirs: bool) {
         if let Some(app) = g.steam() {
             if device::open(&format!("steam://uninstall/{app}")).is_err() {
                 self.say("Steam couldn't be opened");
@@ -357,9 +361,19 @@ impl App {
         }
         let id = g.id;
         self.write(move |db| tag::remove(db, id), move |app, ()| {
-            app.say("Uninstalled. Your save is kept.");
-            app.refresh(id);
             app.facets.remove(&Facet::Place);
+            if theirs {
+                app.say(format!("Uninstalled. It's in the {} if you want it back.", device::BIN));
+                app.rows.remove(&id);
+                if matches!(&app.view, View::Game(p) if p.g.id == id) {
+                    app.view = View::Grid;
+                }
+                // The server may have it too, and offers it again.
+                let _ = app.check.send(Check::Files);
+            } else {
+                app.say("Uninstalled. Your save is kept.");
+                app.refresh(id);
+            }
             app.relist();
         });
     }
@@ -534,13 +548,14 @@ impl App {
 
     fn press(&mut self, spot: Spot, mut page: Box<Page>) {
         let g = page.g.clone();
-        if matches!(spot, Spot::Remove | Spot::Unplayed | Spot::Show | Spot::With | Spot::Saves) || spot == Spot::Quit && page.sure {
+        let asks = spot == Spot::Remove && page.theirs() && !page.sure;
+        if !asks && matches!(spot, Spot::Remove | Spot::Unplayed | Spot::Show | Spot::With | Spot::Saves) || spot == Spot::Quit && page.sure {
             page.over = Over::No;
             self.view = View::Game(page.clone());
         }
         match spot {
             Spot::More => {
-                page.over = Over::More(0);
+                (page.over, page.sure) = (Over::More(0), false);
                 self.view = View::Game(page);
             }
             Spot::Advanced => {
@@ -561,7 +576,11 @@ impl App {
             Spot::With => self.play_with(g),
             Spot::Saves => self.saves_of(g),
             Spot::Remove if self.getting.contains_key(&g.id) => self.say("It's being updated. Stop that first."),
-            Spot::Remove => self.take_off(&g),
+            Spot::Remove if asks => {
+                page.sure = true;
+                self.view = View::Game(page);
+            }
+            Spot::Remove => self.take_off(&g, page.theirs()),
             Spot::Unplayed => {
                 self.say("Marked as unplayed. Your save is kept.");
                 self.write(move |db| crate::history::forget(db, g.id), move |app, ()| {
@@ -985,6 +1004,7 @@ impl App {
                 Spot::With => Row::new(icon::PAD, "Emulator").opens(),
                 Spot::Saves => Row::new(icon::SAVE, "Save location").opens(),
                 Spot::Awake => Row::new(icon::BEHIND, "Keep running in background").switch(page.awake),
+                _ if page.sure => Row::new(icon::REMOVE, format!("Move it to the {}?", device::BIN)),
                 _ => Row::new(icon::REMOVE, "Uninstall"),
             };
             let title = if matches!(page.over, Over::Advanced(_)) { "Advanced" } else { "" };

@@ -112,7 +112,7 @@ enum Told {
     /// The emulator for a game that was asked for, or what else could play it.
     Emulator(Box<Game>, Result<Result<crate::emu::Ready, Vec<crate::emu::Choice>>, String>),
     /// A game was saved both here and on the server, at these times.
-    Clash(Box<Game>, [i64; 2]),
+    Clash(Box<Game>, (Option<i64>, i64)),
     Note(String),
     /// What could play a game.
     Choices(u32, Vec<crate::emu::Choice>),

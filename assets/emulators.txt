@@ -10,6 +10,7 @@
 # saves     where in-game saves go, for Deck to sync: {folder} and {name} as above, {program} the emulator's own folder,
 #           {data} Deck's data
 #           folder, {documents}, {config}, {local} and {home} the user's. Start with "SYSTEM SYSTEM: " when it's only for some. Can repeat.
+#           {melonds} is the folder melonDS is set to keep saves in, or else the game's.
 #           One that ends with / is a folder all games share, and is synced whole.
 # cores     for one that loads a core per system: SYSTEM:core. {core} is that core's path, and in
 #           saves {cores} is the folder that core keeps them in.
@@ -69,7 +70,7 @@ site = https://dolphin-emu.org/download
 systems = NDS
 programs = melonDS.exe melonDS.app melonDS*.AppImage melonDS
 run = -f {rom}
-saves = {folder}/{name}.sav
+saves = {melonds}/{name}.sav
 site = https://melonds.kuribo64.net/downloads.php
 
 [Azahar]
