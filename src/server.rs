@@ -64,6 +64,8 @@ pub struct Wait {
     until: Instant,
 }
 
+type Files = Vec<(String, u64)>;
+
 /// A game the server offers.
 pub struct Offer {
     pub id: String,
@@ -351,15 +353,16 @@ impl Server {
         Ok(Part { some, from: if some { from } else { 0 }, size, body: res.into_reader() })
     }
 
-    /// What a game that's a whole folder is made of, in the order its bytes come. Nothing in it can land elsewhere.
-    pub fn files(&self, id: &str) -> Result<Vec<(String, u64)>> {
+    /// What a game that's a whole folder is made of, in the order its bytes come, and where in it its saves go. Nothing in it
+    /// can land elsewhere.
+    pub fn files(&self, id: &str) -> Result<(Files, Option<String>)> {
         let res = self.call("GET", &format!("/games/{id}/files"), &[], None, 60).map_err(|e| anyhow::anyhow!(lost(&e)))?;
         let v: Value = serde_json::from_slice(&read(res)?)?;
         let one = |f: &Value| Some((f["path"].as_str()?.to_string(), f["size"].as_u64()?));
         let all: Option<Vec<_>> = v["files"].as_array().and_then(|l| l.iter().map(one).collect());
         let all = all.context("The server left out what's in this game")?;
         whole::check(&all)?;
-        Ok(all)
+        Ok((all, v["saves"].as_str().filter(|s| whole::inside(s)).map(Into::into)))
     }
 
     /// The small cover it has for a game.
@@ -382,10 +385,8 @@ impl Server {
     }
 
     /// Starts sending a folder, or goes on with it: the upload's id, how big its pieces are, and the ones already there.
-    pub fn begin(&self, line: &ureq::Agent, to: &str, name: &str, run: &str, files: &[(String, u64)], stamp: &str) -> Result<(String, u64, HashSet<u64>), Fail> {
-        let files: Vec<Value> = files.iter().map(|(p, n)| json!({ "path": p, "size": n })).collect();
-        let ask = json!({ "in": to, "folder": name, "run": run, "files": files, "stamp": stamp }).to_string();
-        let v: Value = serde_json::from_slice(&read(self.call_on(line, "POST", "/uploads", &[], Some(ask.as_bytes()), 0)?)?)?;
+    pub fn begin(&self, line: &ureq::Agent, plan: &Value) -> Result<(String, u64, HashSet<u64>), Fail> {
+        let v: Value = serde_json::from_slice(&read(self.call_on(line, "POST", "/uploads", &[], Some(plan.to_string().as_bytes()), 0)?)?)?;
         let id = text(&v, "id")?;
         let piece = v["piece"].as_u64().filter(|n| (1 << 16..=64 << 20).contains(n)).context("The server left out how to send it")?;
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -398,8 +399,11 @@ impl Server {
         self.call_on(line, "PUT", &format!("/uploads/{id}/{n}"), &[], Some(body), 0).map(drop)
     }
 
-    pub fn finish(&self, line: &ureq::Agent, id: &str) -> Result<(), Fail> {
-        self.call_on(line, "POST", &format!("/uploads/{id}"), &[], Some(b"{}"), 0).map(drop)
+    /// Puts what was sent in the library, and answers what it's called there.
+    pub fn finish(&self, line: &ureq::Agent, id: &str) -> Result<Option<String>, Fail> {
+        let res = self.call_on(line, "POST", &format!("/uploads/{id}"), &[], Some(b"{}"), 0)?;
+        let v: Option<Value> = read(res).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        Ok(v.and_then(|v| Some(v["id"].as_str()?.to_string())))
     }
 
     pub fn has(&self, id: &str) -> Result<()> {

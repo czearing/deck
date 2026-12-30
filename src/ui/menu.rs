@@ -129,6 +129,8 @@ enum Do {
 enum Set {
     Server,
     Folders,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Unfit,
     Sounds,
     #[cfg_attr(not(windows), allow(dead_code))]
     Boot,
@@ -138,10 +140,17 @@ enum Set {
 pub struct Settings {
     pub at: usize,
     boots: bool,
+    unfit: bool,
     server: Option<String>,
 }
 
-const SETS: &[Set] = if device::CAN_BOOT { &[Set::Server, Set::Folders, Set::Sounds, Set::Boot] } else { &[Set::Server, Set::Folders, Set::Sounds] };
+const SETS: &[Set] = if device::CAN_BOOT {
+    &[Set::Server, Set::Folders, Set::Unfit, Set::Sounds, Set::Boot]
+} else if cfg!(target_os = "linux") {
+    &[Set::Server, Set::Folders, Set::Sounds]
+} else {
+    &[Set::Server, Set::Folders, Set::Unfit, Set::Sounds]
+};
 
 impl App {
     fn powers(&self) -> Vec<Do> {
@@ -215,7 +224,7 @@ impl App {
     pub(super) fn settings(&mut self, at: usize) {
         self.look_again();
         let server = crate::server::get(&self.data).map(|s| s.door.name);
-        self.view = View::Settings(Settings { at, boots: device::boots(), server });
+        self.view = View::Settings(Settings { at, boots: device::boots(), unfit: db::shows_unfit(&self.db), server });
     }
 
     pub(super) fn act_settings(&mut self, a: Act) {
@@ -239,6 +248,24 @@ impl App {
         let done = match SETS[i] {
             Set::Server => return self.server(),
             Set::Folders => return self.folders(),
+            Set::Unfit => {
+                s.unfit = !s.unfit;
+                let on = s.unfit;
+                return self.write(
+                    move |db| {
+                        if on {
+                            crate::cloud::keep(db, "unfit", "shown")?;
+                        } else {
+                            db.execute("DELETE FROM kept WHERE name='unfit'", [])?;
+                        }
+                        db::hide_unfit(db)
+                    },
+                    |app, _| {
+                        app.facets.clear();
+                        app.relist();
+                    },
+                );
+            }
             Set::Sounds => self.sounds.turn().map_err(Into::into),
             Set::Boot => {
                 let done = device::boot(if s.boots { "off" } else { "on" });
@@ -256,6 +283,7 @@ impl App {
         let row = |what: &Set| match what {
             Set::Server => Row::new(icon::SERVER, "Server").says(s.server.as_deref().unwrap_or("Not connected")),
             Set::Folders => Row::new(icon::FOLDER, "Game folders").opens(),
+            Set::Unfit => Row::new(icon::SHOW, "Show unsupported games").switch(s.unfit),
             Set::Sounds => Row::new(icon::SOUND, "Sounds").switch(self.sounds.on),
             Set::Boot => Row::new(icon::START, "Open when device starts").switch(s.boots),
         };

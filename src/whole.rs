@@ -1,5 +1,8 @@
 //! Games that are whole folders: whatever's in one, a `deck.txt` at its top says which file to start, as
 //! `run = recomp/game.exe`. They're put on a server with `deck add`, and downloaded with everything in them.
+//!
+//! A console game that can be played in several ways has such a folder for each: `Switch/Some Game/Original` and
+//! `Switch/Some Game/Recomp/Its Name`.
 use anyhow::{ensure, Result};
 use std::collections::HashSet;
 use std::fs::File;
@@ -28,6 +31,54 @@ pub fn shelf(n: &str) -> bool {
     name(n) && !short && !n.starts_with(['.', '_', ' '])
 }
 
+/// Which way to play a game its folder is for.
+pub struct Way {
+    pub system: &'static str,
+    pub game: String,
+    /// What the recompilation is called, unless it's the original.
+    pub recomp: Option<String>,
+}
+
+impl Way {
+    /// What every way to play this game has in common.
+    pub fn bond(&self) -> String {
+        format!("{}/{}", self.system, self.game.to_lowercase())
+    }
+
+    pub fn edition(&self) -> &'static str {
+        if self.recomp.is_some() { "Recompiled" } else { "Original" }
+    }
+}
+
+/// Reads a game's folder as one way to play it, by where it is.
+pub fn way(dir: &Path) -> Option<Way> {
+    let up = |n: usize| dir.ancestors().nth(n)?.file_name()?.to_str();
+    let (recomp, at) = match up(0)? {
+        n if n.eq_ignore_ascii_case("Original") => (None, 1),
+        n if up(1)?.eq_ignore_ascii_case("Recomp") => (Some(n.to_string()), 2),
+        _ => return None,
+    };
+    let shelf = up(at + 1)?;
+    let system = crate::tag::SYSTEMS.iter().find(|s| s.id != crate::pc::ID && s.owns(shelf))?.id;
+    Some(Way { system, game: up(at)?.to_string(), recomp })
+}
+
+/// Whether a game's folder on a server can be called this: a name, or one with the way to play it.
+pub fn slot(n: &str) -> bool {
+    n.split('/').all(shelf) && match n.split('/').collect::<Vec<_>>()[..] {
+        [_] => true,
+        [_, kind] => kind == "Original",
+        [_, kind, _] => kind == "Recomp",
+        _ => false,
+    }
+}
+
+/// Whether a file is one of a game's saves, or a copy of them that it keeps beside those.
+pub fn save(p: &str, saves: &str) -> bool {
+    let (p, saves) = (p.to_lowercase(), saves.to_lowercase());
+    p.strip_prefix(&saves).is_some_and(|r| ["", "-backup", "-tx"].iter().any(|t| r.strip_prefix(t).is_some_and(|r| r.is_empty() || r.starts_with('/'))))
+}
+
 /// A file's place in a game's folder, with `/` between its parts.
 pub fn inside(p: &str) -> bool {
     p.len() <= 1000 && p.split('/').count() <= 32 && p.split('/').all(name)
@@ -51,34 +102,50 @@ pub fn join(dir: &Path, rel: &str) -> PathBuf {
     dir.join(rel.split('/').collect::<PathBuf>())
 }
 
-/// What a folder's `deck.txt` says to start, if that's there.
-pub fn run(dir: &Path) -> Option<PathBuf> {
+/// What a folder's `deck.txt` says about something.
+fn said(dir: &Path, what: &str) -> Option<String> {
     let at = dir.join(MARK);
     let text = File::open(&at).ok().filter(|f| f.metadata().is_ok_and(|m| m.is_file()))?;
     let mut start = Vec::new();
     text.take(4096).read_to_end(&mut start).ok()?;
     let text = String::from_utf8_lossy(&start);
-    let said = text.trim_start_matches('\u{feff}').lines().find_map(|l| l.split_once('=').filter(|l| l.0.trim().eq_ignore_ascii_case("run")))?;
-    let said = said.1.trim().replace('\\', "/");
-    Some(join(dir, &said)).filter(|p| inside(&said) && p.is_file())
+    let said = text.trim_start_matches('\u{feff}').lines().find_map(|l| l.split_once('=').filter(|l| l.0.trim().eq_ignore_ascii_case(what)))?;
+    Some(said.1.trim().replace('\\', "/")).filter(|s| inside(s))
+}
+
+/// What it says to start, if that's there.
+pub fn run(dir: &Path) -> Option<PathBuf> {
+    Some(join(dir, &said(dir, "run")?)).filter(|p| p.is_file())
+}
+
+/// Where in its folder it says the game keeps its saves.
+pub fn saves(dir: &Path) -> Option<String> {
+    said(dir, "saves")
 }
 
 /// `kept` are files that were there before the game's own, and so aren't the server's.
-pub fn write(dir: &Path, run: &str, kept: &[&str]) -> Result<()> {
+pub fn write(dir: &Path, run: &str, saves: Option<&str>, kept: &[&str]) -> Result<()> {
     let kept: String = kept.iter().map(|k| format!("kept = {k}\n")).collect();
-    Ok(std::fs::write(dir.join(MARK), format!("run = {run}\n{kept}"))?)
+    Ok(std::fs::write(dir.join(MARK), format!("run = {run}\n{}{kept}", saves.map(|s| format!("saves = {s}\n")).unwrap_or_default()))?)
 }
 
 pub fn kept(dir: &Path) -> Result<HashSet<String>> {
     Ok(std::fs::read_to_string(dir.join(MARK))?.lines().filter_map(|l| l.strip_prefix("kept = ")).map(Into::into).collect())
 }
 
-/// The folder a file's game is, on this device or as `https://host/FOLDER-…/Switch/Game` on a server.
+/// The folder a file's game is, on this device or as `https://host/FOLDER-…/Switch/Game` on a server,
+/// where one for a way to play a game starts with `PART-` and goes on with that.
 pub fn of(path: &Path) -> Option<PathBuf> {
     if let Some((_, rest)) = path.to_str().and_then(|p| p.split_once("://")) {
         let parts = rest.split('/').count();
-        let whole = rest.split('/').nth(1)?.starts_with("FOLDER-") && parts > 4;
-        return if whole { path.ancestors().nth(parts - 4).map(Into::into) } else { None };
+        let mut names = rest.split('/').skip(1);
+        let deep = match names.next()? {
+            id if id.starts_with("FOLDER-") => 4,
+            id if !id.starts_with("PART-") => return None,
+            _ if names.nth(2)? == "Recomp" => 6,
+            _ => 5,
+        };
+        return if parts > deep { path.ancestors().nth(parts - deep).map(Into::into) } else { None };
     }
     path.ancestors().skip(1).find(|d| d.join(MARK).is_file()).map(Into::into)
 }

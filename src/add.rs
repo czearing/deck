@@ -1,18 +1,20 @@
-//! `deck add`: puts a game's folder on the player's server, just as it is. The server takes them from admins only.
-use crate::server::{self, Fail, Server};
-use crate::{db, pc, saves, tag, whole};
+//! `deck add`: puts a game on the player's server. It tells by itself what's in a folder: the game's own files with its
+//! updates and DLC, recompilations of it, or a PC game. The server takes them from admins only.
+use crate::cloud::keep;
+use crate::guide::key;
+use crate::server::{self, Fail, Offer, Server};
+use crate::{db, emu, pc, saves, tag, whole};
+use serde_json::json;
 use anyhow::{bail, ensure, Context, Result};
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-const USE: &str = "deck add <the game's folder> --to <folder on the server> --run <file that starts it> [--saves <folder>]
-
-  deck add \"Mario Odyssey\" --to Switch --run recomp/game.exe
-  deck add Celeste --to PC --run Celeste.exe";
 /// How many pieces to send at once.
 const LINES: usize = 6;
+const SWITCH: &[&str] = &["nsp", "xci", "nsz", "xcz"];
 
 macro_rules! say {
     ($($t:tt)*) => {{
@@ -37,85 +39,506 @@ pub fn main(data: &Path, args: &[String]) {
     }
 }
 
+#[derive(Clone)]
+struct Item {
+    /// Where it goes in the game's folder.
+    path: String,
+    /// Where it is, or nothing for one that's on the server already.
+    from: Option<PathBuf>,
+    size: u64,
+    time: u64,
+}
+
+enum Kind {
+    Original,
+    Recomp(String),
+    /// A PC game, which is a folder by itself.
+    Pc,
+}
+
+/// One folder for the server.
+struct Part {
+    kind: Kind,
+    files: Vec<Item>,
+    /// The files that could start it, and the one that does.
+    able: Vec<String>,
+    run: String,
+    saves: Option<String>,
+    on: bool,
+}
+
+struct Game {
+    title: String,
+    system: &'static str,
+    parts: Vec<Part>,
+    /// What isn't sent.
+    out: Vec<String>,
+}
+
+/// What sending a part comes down to.
+struct Load {
+    shelf: String,
+    folder: String,
+    files: Vec<Item>,
+    run: String,
+    /// The one there now.
+    old: Option<String>,
+    fresh: usize,
+}
+
 fn add(data: &Path, args: &[String]) -> Result<()> {
-    let (mut dir, mut to, mut run, mut keep) = (None, None, None, None);
-    let mut rest = args.iter();
-    while let Some(a) = rest.next() {
-        let spot = match a.as_str() {
-            "--to" => &mut to,
-            "--run" => &mut run,
-            "--saves" => &mut keep,
-            _ if a.starts_with("--") => bail!("There's no {a}.\n\n{USE}"),
-            _ => &mut dir,
-        };
-        let value = if a.starts_with("--") { rest.next().with_context(|| format!("{a} needs something after it"))? } else { a };
-        ensure!(spot.replace(value.clone()).is_none(), "Put names with spaces in quotes.\n\n{USE}");
-    }
-    let (Some(dir), Some(to)) = (dir, to) else { bail!("{USE}") };
-    let dir = std::path::absolute(&dir)?.components().collect::<PathBuf>();
-    let real = dir.canonicalize().ok().filter(|d| d.is_dir()).with_context(|| format!("There's no folder at {}", dir.display()))?;
+    let typed = if args.is_empty() { ask("Drag a game's folder or file here, then press Enter: ")? } else { args.join(" ") };
+    let at = clean(&typed);
+    let at = std::path::absolute(&at)?.components().collect::<PathBuf>();
+    let real = at.canonicalize().with_context(|| format!("There's nothing at {}", at.display()))?;
     let within = |p: PathBuf| p.canonicalize().is_ok_and(|p| p.starts_with(&real));
     ensure!(!dirs::home_dir().is_some_and(within) && !tag::roots(data).into_iter().any(within), "Pick one game's folder, not all of them");
-    let name = real.file_name().and_then(|n| n.to_str()).context("That folder has no name")?;
-    ensure!(whole::shelf(name), "A game can't be called \"{name}\" on every device. Rename its folder first.");
-    ensure!(whole::shelf(&to), "--to is the name of one folder on the server, such as Switch");
-
-    let (files, stamp, links) = walk(&dir)?;
-    ensure!(!files.is_empty(), "That folder is empty");
-    whole::check(&files)?;
-    let was = whole::run(&dir).and_then(|r| Some(r.strip_prefix(&dir).ok()?.to_str()?.replace('\\', "/")));
-    let Some(run) = run.or(was.clone()) else {
-        let able = |p: &&(String, u64)| tag::system_in(Path::new(&p.0)).is_some() || p.0.to_lowercase().ends_with(".exe");
-        let some: Vec<String> = files.iter().filter(able).take(20).map(|f| format!("  --run \"{}\"", f.0)).collect();
-        bail!("Which file starts it?\n{}", some.join("\n"));
-    };
-    let run = Path::new(&run).strip_prefix(&dir).map_or(run.clone(), |r| r.to_string_lossy().into_owned()).replace('\\', "/");
-    let run = run.trim_start_matches("./").to_lowercase();
-    let run = files.iter().find(|f| f.0.to_lowercase() == run).map(|f| f.0.clone()).with_context(|| format!("There's no {run} in that folder"))?;
-    let size: u64 = files.iter().map(|f| f.1).sum();
-    ensure!(size > 0, "Its files are empty");
-    let game = whole::join(&dir, &run).to_string_lossy().into_owned();
-    let system = tag::system_in(&Path::new(&to).join(&run)).unwrap_or(pc::ID);
-    let keep = keep.map(|k| saves::chosen(data, system, &game, &std::path::absolute(k)?)).transpose()?;
-
     let server = server::get(data).context("Sign in first: open Deck and choose Settings → Server")?;
-    let links = if links > 0 { format!(", leaving out {links} links") } else { String::new() };
-    say!("{name} → {to} on {}, as {}\n{} files, {}{links}. Play opens {run}.\n", server.door.name, server.user, files.len(), human(size));
-    send(&server, &dir, name, &to, &run, &files, &stamp, size)?;
 
-    // This device goes by the same name for it, and starts the same file.
+    say!("Looking at what's in there…\n");
+    let (files, links) = walk(&at)?;
+    let there = offers(&server)?;
+    let mut game = sort(data, &at, files)?;
+    if links > 0 {
+        game.out.push(format!("{links} links"));
+    }
+    game.title = settle(&there, &game, &game.title);
+    let loads = loop {
+        let loads = game.parts.iter().map(|p| load(&server, &there, &game, p)).collect::<Result<Vec<_>>>()?;
+        show(&server, &game, &loads);
+        let said = ask("\nPress Enter to send it, or type a number to change it: ")?;
+        match said.as_str() {
+            "" if game.parts.iter().any(|p| p.on) => break loads,
+            "" => say!("\nThere's nothing to send.\n"),
+            "1" => {
+                let name = ask("The game's name: ")?;
+                if !name.is_empty() {
+                    game.title = settle(&there, &game, &name);
+                }
+            }
+            "2" if !matches!(game.parts[0].kind, Kind::Pc) => game.system = console()?,
+            n => match n.parse::<usize>().ok().and_then(|n| game.parts.get_mut(n.checked_sub(3)?)) {
+                Some(p) => change(p)?,
+                None => say!("\nThere's no {n}.\n"),
+            },
+        }
+    };
+
     let db = db::open(data)?;
-    if was.as_ref() != Some(&run) {
-        whole::write(&dir, &run, &[])?;
-        db.execute("DELETE FROM kept WHERE name=?", [format!("save:{game}")])?;
+    for (part, load) in game.parts.iter().zip(&loads).filter(|p| p.0.on) {
+        let id = if load.old.is_some() && load.fresh == 0 { load.old.clone() } else { send(&server, load, part.saves.as_deref())? };
+        // This device knows its own copy as that one.
+        let own = part.files.iter().find(|f| f.path == part.run).and_then(|f| f.from.as_ref());
+        if let Some((own, id)) = own.zip(id) {
+            keep(&db, &format!("twin:{}", own.to_string_lossy()), &id)?;
+        }
     }
-    if let Some(place) = keep {
-        saves::settle(data, &db, system, &game, &saves::Pick::Use(place))?;
+    let left = if game.out.is_empty() { "" } else { ", except what was left out" };
+    say!("\nAll of it is on {}{left}. You can delete it here and download it again any time.\n", server.door.name);
+    if game.out.iter().any(|o| o.starts_with("saves (")) {
+        say!("Your saves in that folder weren't sent, so keep those.\n");
     }
-    say!("\r{:<70}\nAdded. Deck shows it on every device soon.\n", "100%");
     Ok(())
 }
 
-type Files = Vec<(String, u64)>;
+fn ask(what: &str) -> Result<String> {
+    say!("{what}");
+    let mut line = String::new();
+    ensure!(std::io::stdin().read_line(&mut line)? > 0, "\nNothing was sent.");
+    Ok(line.trim().to_string())
+}
 
-/// Everything in a folder, something that's different once any of it changes, and how many links were passed over.
-fn walk(dir: &Path) -> Result<(Files, String, usize)> {
-    let (mut out, mut links, mut stamp) = (Vec::new(), 0, String::new());
-    for e in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
+/// A path as terminals write one that's dragged in.
+fn clean(typed: &str) -> PathBuf {
+    let t = typed.trim();
+    let t = t.strip_prefix("& ").unwrap_or(t).trim();
+    if let Some(t) = ['"', '\''].iter().find_map(|q| t.strip_prefix(*q)?.strip_suffix(*q)) {
+        return t.into();
+    }
+    if cfg!(windows) || Path::new(t).exists() {
+        return t.into();
+    }
+    let (mut out, mut all) = (String::new(), t.chars());
+    while let Some(c) = all.next() {
+        out.extend(if c == '\\' { all.next() } else { Some(c) });
+    }
+    out.into()
+}
+
+/// Everything in a folder, and how many links were passed over.
+fn walk(at: &Path) -> Result<(Vec<Item>, usize)> {
+    let (mut out, mut links) = (Vec::new(), 0);
+    let dir = if at.is_dir() { at } else { at.parent().context("That has no folder")? };
+    for e in walkdir::WalkDir::new(at).sort_by_file_name() {
         let e = e.context("Part of that folder can't be read")?;
         links += usize::from(e.path_is_symlink());
         let name = e.file_name().to_string_lossy().to_lowercase();
-        let ours = e.depth() == 1 && name == whole::MARK;
-        if !e.file_type().is_file() || ours || [".ds_store", "thumbs.db", "desktop.ini"].contains(&name.as_str()) {
+        if !e.file_type().is_file() || [whole::MARK, ".ds_store", "thumbs.db", "desktop.ini"].contains(&name.as_str()) || name.starts_with("._") {
             continue;
         }
         let rel: Option<Vec<&str>> = e.path().strip_prefix(dir)?.iter().map(|p| p.to_str()).collect();
         let meta = e.metadata()?;
-        out.push((rel.context("One of its files has a name that can't be read")?.join("/"), meta.len()));
-        let at = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        stamp = saves::hex(format!("{stamp}{at}").as_bytes());
+        let time = meta.modified()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        let path = rel.context("One of its files has a name that can't be read")?.join("/");
+        out.push(Item { path, from: Some(e.into_path()), size: meta.len(), time });
     }
-    Ok((out, stamp, links))
+    Ok((out, links))
+}
+
+fn ext(path: &str) -> String {
+    Path::new(path).extension().unwrap_or_default().to_string_lossy().to_lowercase()
+}
+
+fn stem(path: &str) -> &str {
+    Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or(path)
+}
+
+fn under(path: &str, dir: &str) -> bool {
+    dir.is_empty() || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+}
+
+/// Tells what each file of a game is part of.
+fn sort(data: &Path, at: &Path, files: Vec<Item>) -> Result<Game> {
+    ensure!(files.iter().any(|f| f.size > 0), "There's nothing in there");
+    let top = if at.is_dir() { at.file_name() } else { at.file_stem() }.and_then(|n| n.to_str()).context("That folder has no name")?;
+    let emulators = emu::names(data);
+    let program = |f: &&Item| {
+        let name = tag::file_name(&f.path).to_lowercase();
+        pc::could(Path::new(&f.path)) && !pc::aside(Path::new(&f.path)) && !emu::among(&emulators, &name)
+    };
+    let mut dirs: Vec<String> = files.iter().filter(program).map(|f| pc::above(Path::new(&f.path)).to_string_lossy().replace('\\', "/")).collect();
+    dirs.sort_by_key(|d| (d.len(), d.clone()));
+    dirs.dedup();
+    let mut apart: Vec<String> = Vec::new();
+    for d in dirs {
+        if !apart.iter().any(|a| under(&d, a)) {
+            apart.push(d);
+        }
+    }
+    // A game's own files, for some console. A port can come with some that are part of it, but not a Switch game.
+    let made = |f: &Item, all: bool| {
+        let e = ext(&f.path);
+        let zip = ["zip", "7z"].contains(&e.as_str());
+        SWITCH.contains(&e.as_str()) || (all || !zip) && !apart.iter().any(|d| under(&f.path, d)) && tag::SYSTEMS.iter().any(|s| s.reads(&e))
+    };
+    let zips = !files.iter().any(|f| made(f, false));
+    let rom = |f: &Item| made(f, zips);
+    let any = files.iter().any(rom);
+
+    let (mut parts, mut of, mut names, mut like) = (Vec::new(), None, Vec::new(), false);
+    for d in &apart {
+        let own = if d.is_empty() { top } else { tag::file_name(d) };
+        let mut able: Vec<&Item> = files.iter().filter(program).filter(|f| under(&f.path, d)).collect();
+        able.sort_by_key(|f| {
+            let (name, dir) = (key(stem(&f.path)), key(own));
+            let alike = name.chars().zip(dir.chars()).take_while(|(a, b)| a == b).count();
+            (f.path.matches('/').count(), std::cmp::Reverse(if alike > 2 { alike } else { 0 }), std::cmp::Reverse(f.size))
+        });
+        let says = pc::name(data, &able[0].from.as_ref().unwrap().to_string_lossy());
+        let system = says.of.filter(|s| s != pc::ID && s != "DOS").and_then(|s| Some(tag::system(&s)?.id));
+        like |= system.is_some() || [own, stem(&able[0].path)].iter().any(|n| n.to_lowercase().contains("recomp"));
+        of = of.or(system);
+        names.push(says.title);
+        let cut = |p: &str| if d.is_empty() { p.to_string() } else { p[d.len() + 1..].to_string() };
+        // One that's just in "recomp" goes by its program.
+        let bare = ["recomp", "recompiled", "recompilation", "recomps", "port", "ports", "pc"].contains(&own.to_lowercase().as_str());
+        let name = pc::plain(if bare { stem(&able[0].path) } else { own });
+        let able: Vec<String> = able.iter().take(9).map(|f| cut(&f.path)).collect();
+        let mine = files.iter().filter(|f| under(&f.path, d) && !rom(f)).map(|f| Item { path: cut(&f.path), ..f.clone() }).collect();
+        parts.push(Part { kind: Kind::Recomp(safe(&name)), files: mine, run: able[0].clone(), able, saves: None, on: true });
+    }
+    ensure!(any || !parts.is_empty(), "There's no game in there that Deck knows");
+    if !any && !like {
+        // A PC game, with everything in its folder.
+        let mut part = parts.swap_remove(0);
+        let full = |d: &str, p: &str| if d.is_empty() { p.to_string() } else { format!("{d}/{p}") };
+        part.able = part.able.iter().map(|p| full(&apart[0], p)).chain(files.iter().filter(program).map(|f| f.path.clone())).collect();
+        let mut met = HashSet::new();
+        part.able.retain(|p| met.insert(p.clone()));
+        part.able.truncate(9);
+        part.run = part.able[0].clone();
+        (part.kind, part.files) = (Kind::Pc, files);
+        let mut game = Game { title: top.into(), system: pc::ID, parts: vec![part], out: vec![] };
+        without_saves(&mut game);
+        return Ok(game);
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut system = of;
+    if any {
+        let dir_of = |p: &str| p.rsplit_once('/').map_or("", |d| d.0).to_string();
+        let homes: HashSet<String> = files.iter().filter(|f| rom(f)).map(|f| dir_of(&f.path)).collect();
+        let taken = |f: &Item| apart.iter().any(|d| under(&f.path, d)) && !rom(f);
+        let program = |f: &Item| ["exe", "dll"].contains(&ext(&f.path).as_str());
+        let mut mine: Vec<Item> = Vec::new();
+        for f in files.iter().filter(|f| !taken(f)) {
+            if rom(f) || !program(f) && (parts.is_empty() || homes.contains(&dir_of(&f.path))) {
+                mine.push(f.clone());
+            } else {
+                out.push(f.path.clone());
+            }
+        }
+        let roms: Vec<&Item> = files.iter().filter(|f| rom(f)).collect();
+        let (part, title) = if roms.iter().any(|f| SWITCH.contains(&ext(&f.path).as_str())) {
+            system = Some(if roms.iter().any(|f| tag::system_in(f.from.as_ref().unwrap()) == Some("SWITCH2")) { "SWITCH2" } else { "SWITCH" });
+            switch(mine)?
+        } else {
+            system = roms.iter().find_map(|f| tag::system_in(f.from.as_ref().unwrap()).filter(|s| *s != pc::ID)).or(system);
+            other(mine, &roms)?
+        };
+        names.push(title);
+        parts.insert(0, part);
+    }
+    names.push(top.into());
+    let title = names.into_iter().find(|n| !n.is_empty()).unwrap_or_default();
+    let system = match system {
+        Some(s) => s,
+        None => console()?,
+    };
+    let mut game = Game { title, system, parts, out };
+    without_saves(&mut game);
+    Ok(game)
+}
+
+/// Leaves out what a player saved, which Deck syncs by itself.
+fn without_saves(game: &mut Game) {
+    for p in game.parts.iter_mut().filter(|p| !matches!(p.kind, Kind::Original)) {
+        let totk = p.files.iter().any(|f| f.path.eq_ignore_ascii_case("totk.exe"));
+        let named = |n: &&str| ["save", "saves", "savedata", "savegame", "savegames"].contains(&n.to_lowercase().as_str());
+        p.saves = if totk { Some("profile/save".into()) } else { p.files.iter().find_map(|f| f.path.split_once('/').map(|n| n.0).filter(named)).map(Into::into) };
+        let Some(saves) = &p.saves else { continue };
+        let was = p.files.len();
+        p.files.retain(|f| !(whole::save(&f.path, saves) || totk && f.path.to_lowercase().starts_with("profile/player-")));
+        if p.files.len() < was {
+            game.out.push(format!("saves ({saves})"));
+        }
+    }
+}
+
+/// A Switch game's own number, in its name or the ticket that comes with it.
+fn number(f: &Item) -> Option<u64> {
+    let hex = |s: &str| u64::from_str_radix(s, 16).ok().filter(|_| s.len() == 16 && s.starts_with("01"));
+    if let Some(n) = f.path.split(['[', ']', '(', ')']).find_map(|s| hex(s.trim())) {
+        return Some(n);
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(f.from.as_ref()?).ok()?.take(1 << 16).read_to_end(&mut head).ok()?;
+    let word = |at: usize| Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?) as usize);
+    if !head.starts_with(b"PFS0") {
+        return None;
+    }
+    let from = 16 + word(4)?.checked_mul(24)?;
+    let names = String::from_utf8_lossy(head.get(from..(from + word(8)?).min(head.len()))?).into_owned();
+    names.split('\0').filter(|n| n.ends_with(".tik")).find_map(|n| hex(n.get(..16)?))
+}
+
+/// Puts a Switch game's files in `Game`, `Updates` and `DLC`.
+fn switch(mut files: Vec<Item>) -> Result<(Part, String)> {
+    let mut games: Vec<(u64, String, u64)> = Vec::new();
+    let mut unsure = Vec::new();
+    for (i, f) in files.iter_mut().enumerate().filter(|f| SWITCH.contains(&ext(&f.1.path).as_str())) {
+        let name = tag::file_name(&f.path).to_string();
+        let low = f.path.to_lowercase();
+        let place = match number(f) {
+            Some(n) if n & 0xFFF == 0x800 => "Updates",
+            Some(n) if n & 0x1FFF == 0 => {
+                games.push((n, name.clone(), f.size));
+                "Game"
+            }
+            Some(_) => "DLC",
+            None if low.contains("dlc") => "DLC",
+            None if low.contains("update") || low.contains("[upd]") => "Updates",
+            None => {
+                unsure.push((i, f.size, name));
+                continue;
+            }
+        };
+        f.path = format!("{place}/{name}");
+    }
+    // The biggest is the game itself, if nothing says so.
+    unsure.sort_by_key(|u| std::cmp::Reverse(u.1));
+    for (i, size, name) in unsure {
+        let place = if games.is_empty() { "Game" } else { "Updates" };
+        if games.is_empty() {
+            games.push((0, name.clone(), size));
+        }
+        files[i].path = format!("{place}/{name}");
+    }
+    ensure!(games.iter().all(|g| g.0 == games[0].0), "There's more than one game in there. Send them one at a time.");
+    let able: Vec<String> = games.iter().map(|g| format!("Game/{}", g.1)).collect();
+    let run = able.iter().find(|r| ["nsp", "xci"].contains(&ext(r).as_str())).or(able.first()).cloned().unwrap_or_default();
+    let title = games.first().map(|g| &g.1).or(files.first().map(|f| &f.path)).map(|n| tag::split_name(stem(n)).0).unwrap_or_default();
+    Ok((Part { kind: Kind::Original, files, able, run, saves: None, on: true }, title))
+}
+
+fn other(mut files: Vec<Item>, roms: &[&Item]) -> Result<(Part, String)> {
+    // Folders that all of it is in say nothing.
+    let mut shared = files[0].path.rsplit_once('/').map_or("", |d| d.0).to_string();
+    while !files.iter().all(|f| under(&f.path, &shared)) {
+        shared = shared.rsplit_once('/').map_or("", |d| d.0).to_string();
+    }
+    let skip = if shared.is_empty() { 0 } else { shared.len() + 1 };
+    files.iter_mut().for_each(|f| f.path = f.path[skip..].to_string());
+    let mut able: Vec<String> = roms.iter().map(|f| f.path[skip..].to_string()).collect();
+    let rank = |p: &str| match ext(p).as_str() {
+        "m3u" => 0,
+        "cue" | "gdi" => 1,
+        _ => 2,
+    };
+    able.sort_by_key(|p| (rank(p), p.clone()));
+    let run = able[0].clone();
+    let title = tag::split_name(stem(&run)).0;
+    able.truncate(9);
+    Ok((Part { kind: Kind::Original, files, able, run, saves: None, on: true }, title))
+}
+
+fn console() -> Result<&'static str> {
+    loop {
+        let name = ask("Which console is it for, such as Switch or N64? ")?;
+        match tag::SYSTEMS.iter().find(|s| s.id != pc::ID && s.owns(&name)) {
+            Some(s) => return Ok(s.id),
+            None => say!("Deck doesn't know that one.\n"),
+        }
+    }
+}
+
+fn change(p: &mut Part) -> Result<()> {
+    if !p.on {
+        p.on = true;
+        return Ok(());
+    }
+    say!("\n");
+    for (i, f) in p.able.iter().enumerate() {
+        say!("  {}  start {f}\n", i + 1);
+    }
+    let name = if matches!(p.kind, Kind::Recomp(_)) { ", a new name for it" } else { "" };
+    let said = ask(&format!("Type which file starts it{name}, or - to leave it out: "))?;
+    match (said.as_str(), said.parse::<usize>()) {
+        ("", _) => {}
+        ("-", _) => p.on = false,
+        (_, Ok(n)) if n > 0 && n <= p.able.len() => p.run.clone_from(&p.able[n - 1]),
+        _ if matches!(p.kind, Kind::Recomp(_)) => p.kind = Kind::Recomp(safe(&said)),
+        _ => say!("There's no {said}.\n"),
+    }
+    Ok(())
+}
+
+/// A title as a folder's name on any device.
+fn safe(title: &str) -> String {
+    let t = title.replace(": ", " - ").replace(['<', '>', ':', '"', '/', '\\', '|', '?', '*'], " ");
+    t.split_whitespace().collect::<Vec<_>>().join(" ").trim_matches(['.', ' ', '_']).to_string()
+}
+
+fn offers(server: &Server) -> Result<Vec<Offer>> {
+    let (mut all, mut next) = (Vec::new(), None);
+    loop {
+        let Some(page) = server.offers(next.as_deref(), None).map_err(why)? else { return Ok(all) };
+        all.extend(page.games.into_iter().filter(|g| g.whole.is_some()));
+        next = page.next;
+        if next.is_none() {
+            return Ok(all);
+        }
+    }
+}
+
+/// The folder on the server for a game's system, and the names in it.
+fn shelf(there: &[Offer], system: &str) -> String {
+    let sys = tag::system(system).unwrap();
+    let used = there.iter().filter_map(|g| g.whole.as_ref()).find(|w| sys.owns(&w.0));
+    used.map_or(sys.name.into(), |w| w.0.clone())
+}
+
+/// What the server calls a game, if it has it.
+fn settle(there: &[Offer], game: &Game, title: &str) -> String {
+    let shelf = shelf(there, game.system);
+    let all = there.iter().filter_map(|g| g.whole.as_ref()).filter(|w| w.0 == shelf);
+    all.map(|w| w.1.split('/').next().unwrap()).find(|n| key(n) == key(title)).map_or_else(|| safe(title), Into::into)
+}
+
+/// Works out what the server lacks of a part.
+fn load(server: &Server, there: &[Offer], game: &Game, part: &Part) -> Result<Load> {
+    let shelf = shelf(there, game.system);
+    let on = |w: &&(String, String)| w.0 == shelf;
+    let title = &game.title;
+    let folder = match &part.kind {
+        Kind::Pc => title.clone(),
+        Kind::Original => format!("{title}/Original"),
+        Kind::Recomp(name) => {
+            let same = |w: &(String, String)| w.1.strip_prefix(&format!("{title}/Recomp/")).filter(|n| key(n) == key(name)).map(str::to_string);
+            let name = there.iter().filter_map(|g| g.whole.as_ref()).filter(on).find_map(same).unwrap_or(name.clone());
+            format!("{title}/Recomp/{name}")
+        }
+    };
+    ensure!(whole::shelf(&shelf) && whole::slot(&folder), "A folder can't be called \"{folder}\" on every device");
+    let is = |f: &str| there.iter().find(|g| g.whole.as_ref().is_some_and(|w| w.0 == shelf && w.1.eq_ignore_ascii_case(f)));
+    ensure!(matches!(part.kind, Kind::Pc) || is(title).is_none(), "Your server has {title} in the old way, as one folder. Delete {shelf}/{title} there first, then run this again.");
+    let old = is(&folder);
+    let (mut files, mut run) = (part.files.clone(), part.run.clone());
+    if let Some(old) = old.filter(|_| part.on && matches!(part.kind, Kind::Original)) {
+        // What's there stays, and this adds to it.
+        let have = server.files(&old.id)?.0;
+        let top = |p: &str| p.split_once('/').map(|p| p.0.to_lowercase());
+        files.retain(|f| {
+            !have.iter().any(|(p, n)| *n == f.size && (db::plain(p) == db::plain(&f.path) || part.run.starts_with("Game/") && SWITCH.contains(&ext(p).as_str()) && top(p) == top(&f.path)))
+        });
+        let fresh = files.len();
+        for (path, size) in have {
+            if !files.iter().any(|f| db::plain(&f.path) == db::plain(&path)) {
+                files.push(Item { path, from: None, size, time: 0 });
+            }
+        }
+        if ext(&run) != "m3u" || !files.iter().any(|f| f.path == run) {
+            run.clone_from(&old.file);
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        return Ok(Load { shelf, folder, files, run, old: Some(old.id.clone()), fresh });
+    }
+    ensure!(!part.on || !run.is_empty(), "That's only an update or DLC. Add it together with the game.");
+    let plays = !matches!(part.kind, Kind::Original) || !["nsz", "xcz"].contains(&ext(&run).as_str());
+    ensure!(!part.on || plays, "Deck can't start a .{} file. Turn it into .nsp or .xci first.", ext(&run));
+    whole::check(&files.iter().map(|f| (f.path.clone(), f.size)).collect::<Vec<_>>())?;
+    let fresh = files.len();
+    Ok(Load { shelf, folder, files, run, old: old.map(|o| o.id.clone()), fresh })
+}
+
+fn show(server: &Server, game: &Game, loads: &[Load]) {
+    say!("\n  1  Game      {}\n", game.title);
+    say!("  {}  Console   {}\n", if game.system == pc::ID { ' ' } else { '2' }, tag::named(game.system));
+    for (i, (p, l)) in game.parts.iter().zip(loads).enumerate() {
+        let name = match &p.kind {
+            Kind::Original => "Original",
+            Kind::Recomp(_) => "Recomp",
+            Kind::Pc => "Files",
+        };
+        say!("  {}  {name:<8}  ", i + 3);
+        if !p.on {
+            say!("left out\n");
+            continue;
+        }
+        if let Kind::Recomp(_) = p.kind {
+            say!("{}, ", tag::file_name(&l.folder));
+        }
+        let new: Vec<&Item> = l.files.iter().filter(|f| f.from.is_some()).collect();
+        let size = human(new.iter().map(|f| f.size).sum());
+        let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
+        match (&l.old, &p.kind) {
+            (Some(_), Kind::Original) if new.is_empty() => say!("already there\n"),
+            (Some(_), Kind::Original) => say!("adds {}, {size}, to the one there\n", files(new.len())),
+            (old, _) => {
+                let old = if old.is_some() { "\n               Takes the place of the one there. Only what changed is sent." } else { "" };
+                say!("{}, {size}, starts {}{old}\n", files(new.len()), l.run);
+            }
+        }
+        if matches!(p.kind, Kind::Original) {
+            new.iter().filter(|f| SWITCH.contains(&ext(&f.path).as_str())).take(20).for_each(|f| say!("               {}\n", f.path));
+        }
+    }
+    if !game.out.is_empty() {
+        let more = game.out.len().saturating_sub(5);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        say!("     Left out  {}{more}\n", game.out[..game.out.len().min(5)].join(", "));
+    }
+    say!("     Goes to   {}/{} on {}, as {}\n", loads[0].shelf, game.title, server.door.name, server.user);
 }
 
 fn why(e: Fail) -> anyhow::Error {
@@ -124,7 +547,8 @@ fn why(e: Fail) -> anyhow::Error {
         Fail::Key => server::AGAIN.into(),
         Fail::Barred => "Only an admin of your server can add games".into(),
         Fail::Never => "Your server doesn't take games, or needs an update".into(),
-        Fail::Stale => "Your server already has a game with that name there".into(),
+        Fail::Stale => "What's on your server changed in the meantime. Run this again.".into(),
+        Fail::Other(e) if e.ends_with(" 400") => "Your server needs an update to take this".into(),
         Fail::Other(e) => e,
     })
 }
@@ -141,11 +565,22 @@ fn keep_at<T>(mut ask: impl FnMut() -> Result<T, Fail>) -> (Result<T, Fail>, boo
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn send(server: &Server, dir: &Path, name: &str, to: &str, run: &str, files: &Files, stamp: &str, size: u64) -> Result<()> {
-    let line = server::up();
-    let begin = || server.begin(&line, to, name, run, files, stamp);
+/// Sends a part, and answers what the server calls it, unless that got lost.
+fn send(server: &Server, load: &Load, saves: Option<&str>) -> Result<Option<String>> {
+    let (line, files) = (server::up(), &load.files);
+    let size: u64 = files.iter().map(|f| f.size).sum();
+    let stamp = saves::hex(files.iter().map(|f| format!("{}{}{}\n", f.path, f.size, f.time)).collect::<String>().as_bytes());
+    let list: Vec<_> = files
+        .iter()
+        .map(|f| if f.from.is_some() { json!({ "path": f.path, "size": f.size, "time": f.time }) } else { json!({ "path": f.path, "size": f.size, "keep": true }) })
+        .collect();
+    let plan = json!({ "in": load.shelf, "folder": load.folder, "run": load.run, "saves": saves, "files": list, "stamp": stamp, "replace": load.old.is_some() });
+    let begin = || server.begin(&line, &plan);
+    say!("\nSending {}\n", load.folder);
     let (id, piece, have) = keep_at(begin).0.map_err(why)?;
+    if !have.is_empty() && load.old.is_none() {
+        say!("Going on where it stopped.\n");
+    }
     let count = size.div_ceil(piece);
     let left: Vec<u64> = (0..count).filter(|n| !have.contains(n)).collect();
     let bytes = |n: u64| piece.min(size - n * piece);
@@ -153,7 +588,7 @@ fn send(server: &Server, dir: &Path, name: &str, to: &str, run: &str, files: &Fi
     let (next, done, quit) = (AtomicUsize::new(0), AtomicU64::new(had), AtomicBool::new(false));
     let work = || -> Result<()> {
         while let Some(&n) = left.get(next.fetch_add(1, Relaxed)).filter(|_| !quit.load(Relaxed)) {
-            let body = read(dir, files, n * piece, bytes(n))?;
+            let body = read(files, n * piece, bytes(n))?;
             keep_at(|| if quit.load(Relaxed) { Ok(()) } else { server.put(&line, &id, n, &body) }).0.map_err(why)?;
             done.fetch_add(body.len() as u64, Relaxed);
         }
@@ -172,20 +607,30 @@ fn send(server: &Server, dir: &Path, name: &str, to: &str, run: &str, files: &Fi
         }
         all.into_iter().try_for_each(|t| t.join().unwrap_or_else(|_| bail!("Something went wrong while sending it")))
     })?;
-    match keep_at(|| server.finish(&line, &id)) {
+    let how = match keep_at(|| server.finish(&line, &id)) {
         // The first answer got lost on its way.
-        (Err(Fail::Never), true) if matches!(begin(), Err(Fail::Stale)) => Ok(()),
-        (how, _) => how.map_err(why),
-    }
+        (Err(Fail::Never), true) => match keep_at(begin).0 {
+            Err(Fail::Stale) if load.old.is_none() => Ok(None),
+            Ok((id, _, have)) if have.len() as u64 == count => server.finish(&line, &id),
+            Ok(_) => Err(Fail::Stale),
+            Err(e) => Err(e),
+        },
+        (how, _) => how,
+    };
+    say!("\r{:<70}\n", "100%");
+    how.map_err(why)
 }
 
 /// Part of a folder's files, as if they were one after another.
-fn read(dir: &Path, files: &Files, from: u64, size: u64) -> Result<Vec<u8>> {
+fn read(files: &[Item], from: u64, size: u64) -> Result<Vec<u8>> {
     let (mut out, mut at) = (Vec::with_capacity(size as usize), 0);
-    for (name, len) in files {
+    for Item { path: name, from: place, size: len, .. } in files {
         let (a, b) = (from.max(at), (from + size).min(at + len));
-        if a < b {
-            let mut f = std::fs::File::open(whole::join(dir, name)).with_context(|| format!("{name} can't be read"))?;
+        // The server has it, and passes over this.
+        if place.is_none() && a < b {
+            out.resize(out.len() + (b - a) as usize, 0);
+        } else if let Some(place) = place.as_ref().filter(|_| a < b) {
+            let mut f = std::fs::File::open(place).with_context(|| format!("{name} can't be read"))?;
             f.seek(SeekFrom::Start(a - at))?;
             let n = f.take(b - a).read_to_end(&mut out).with_context(|| format!("{name} can't be read"))?;
             ensure!(n as u64 == b - a, "{name} changed in the meantime. Run this again.");

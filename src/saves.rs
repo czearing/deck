@@ -3,7 +3,7 @@
 //! or picked by the player.
 use crate::cloud::{keep, kept};
 use crate::guide::key;
-use crate::{emu, pc};
+use crate::{emu, pc, whole};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
@@ -595,7 +595,15 @@ impl Place {
 }
 
 fn place(db: &Connection, key: &str) -> Option<Place> {
-    Place::read(&serde_json::from_str(&kept(db, &format!("place:{key}"))?).ok()?)
+    let Some(set) = kept(db, &format!("place:{key}")) else { return told(key) };
+    Place::read(&serde_json::from_str(&set).ok()?)
+}
+
+/// Where the folder a PC game came in says its saves go.
+fn told(key: &str) -> Option<Place> {
+    let path = Path::new(key);
+    let saves = whole::saves(&whole::of(path).filter(|_| path.is_absolute() && pc::runs(path))?)?;
+    Some(Place { at: format!("{{game}}/{saves}"), only: None, sure: true })
 }
 
 /// Whether the player or Deck put this game's saves somewhere.

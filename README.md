@@ -68,17 +68,20 @@ What you last played is the same everywhere too. If a game was saved in two plac
 The server's games show up in your library, and take no space until you download them. Ones with a cloud play right away on the server, inside Deck and with the same save: **View + Menu** leaves. **Download** one to play it on the device instead. Without internet, Deck shows only what's on the device. Any server that answers
 [a few simple requests](docs/server.md) works.
 
-**Put a game on your server** — for games that are a whole folder, such as a recompilation or a DRM-free PC game. Only the
-server's admins can, and it never replaces a game.
+**Unsupported games** — Steam games that don't run on this device stay out of your library and suggestions. **Settings → Show
+unsupported games** brings them back.
+
+**Put a game on your server** — a Switch game with its updates, a recompilation, a DRM-free PC game, or all of a game's files
+at once. Only the server's admins can.
 
 ```
-deck add "My Game" --to Switch --run recomp/game.exe
+deck add "My Game"
 ```
 
-`--to` is any folder on the server and `--run` is the file that starts the game. The folder goes up as it is, whatever is in it,
-and other devices download all of it. If it stops halfway, run it again to go on. `--saves <folder>` says where the game keeps
-its saves, if Deck doesn't find them by itself. What starts a game is kept in a `deck.txt` in its folder, as
-`run = recomp/game.exe`, so you can also copy a folder to the server yourself and write that.
+You can drag the folder into the terminal instead of typing it. Deck works out which game it is, what's the original and what's a
+recompilation, and shows you before anything is sent. The server keeps them as `Original` and `Recomp` in one folder for the
+game, and in Deck they're versions of one game that you download separately. Sending an update adds it to the game that's
+there, and sending a newer recompilation replaces the old one. If it stops halfway, run it again to go on.
 
 **Saves** — With a server connected, these are synced:
 

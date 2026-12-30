@@ -12,7 +12,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The last step of `upgrade`, which goes up with each one added.
-const VERSION: i64 = 15;
+const VERSION: i64 = 16;
 
 pub fn open(dir: &Path) -> Result<Connection> {
     std::fs::create_dir_all(dir)?;
@@ -243,7 +243,8 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 15 {
         // Versions of a game under other titles or accents were games of their own.
         let tx = db.unchecked_transaction()?;
-        tx.execute_batch("CREATE INDEX g_guide ON game(system, guide) WHERE guide IS NOT NULL")?;
+        // `bond` is what the ways to play one game share, as "SWITCH/some game".
+        tx.execute_batch("ALTER TABLE game ADD bond TEXT; CREATE INDEX g_guide ON game(system, guide) WHERE guide IS NOT NULL")?;
         let rows = |sql: &str| -> Result<Vec<(u32, String, String)>> {
             Ok(tx.prepare(sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?)
         };
@@ -274,10 +275,34 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
                 (SELECT 1 FROM game o WHERE o.system=game.system AND o.guide=game.guide AND o.hidden=0);
             PRAGMA user_version=15;",
         )?;
+        tx.commit()?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 16 {
+        let tx = db.unchecked_transaction()?;
+        let has = "SELECT EXISTS(SELECT 1 FROM pragma_table_info('game') WHERE name='bond')";
+        if !tx.query_row(has, [], |r| r.get::<_, bool>(0))? {
+            tx.execute_batch("ALTER TABLE game ADD bond TEXT")?;
+        }
+        tx.execute_batch(
+            "ALTER TABLE game ADD unfit INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX g_bond ON game(bond, hidden) WHERE bond IS NOT NULL;
+            PRAGMA user_version=16;",
+        )?;
         crate::versions::settle_all(&tx)?;
         tx.commit()?;
     }
     Ok(())
+}
+
+/// Whether lists show games this device can't run.
+pub fn shows_unfit(db: &Connection) -> bool {
+    crate::cloud::kept(db, "unfit").is_some()
+}
+
+/// Hides games this device can't run, or shows them again. `hidden` is 3 for those.
+pub fn hide_unfit(db: &Connection) -> Result<usize> {
+    let n = db.execute("UPDATE game SET hidden=0 WHERE hidden=3 AND (unfit=0 OR ?)", [shows_unfit(db)])?;
+    Ok(n + db.execute("UPDATE game SET hidden=3 WHERE unfit=1 AND hidden=0 AND NOT ?", [shows_unfit(db)])?)
 }
 
 /// A new device starts from the `known.db` shipped beside the app, so games are recognised offline.
@@ -665,6 +690,11 @@ impl Catalog {
                 Facet::System if crate::tag::platform_id(v) == crate::pc::ID => {
                     set(db, "SELECT id FROM game WHERE system IN ('STEAM',?)", params![crate::pc::ID])?
                 }
+                // A recompilation is a PC program, but stands for the console's game.
+                Facet::System => {
+                    let sql = "SELECT id FROM game WHERE system=?1 UNION ALL SELECT id FROM game WHERE bond>?1||'/' AND bond<?1||'0'";
+                    set(db, sql, params![v])?
+                }
                 _ => set(db, &format!("SELECT id FROM game WHERE {c}=?"), params![v])?,
             });
         }
@@ -1002,6 +1032,14 @@ fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
     let mut q = db.prepare_cached(&sql)?;
     let mut out: Vec<(String, u32)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     if f == Facet::System {
+        let sql = format!("SELECT substr(bond,1,instr(bond,'/')-1), count(*) FROM game WHERE {here} AND bond IS NOT NULL AND system='PC' GROUP BY 1");
+        let more = db.prepare_cached(&sql)?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(String, u32)>, _>>()?;
+        for (system, n) in more {
+            match out.binary_search_by(|s| s.0.as_str().cmp(&system)) {
+                Ok(i) => out[i].1 += n,
+                Err(i) => out.insert(i, (system, n)),
+            }
+        }
         if let Some(i) = out.iter().position(|s| s.0 == "STEAM") {
             let n = out.remove(i).1;
             match out.iter_mut().find(|s| s.0 == crate::pc::ID) {

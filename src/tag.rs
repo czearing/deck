@@ -110,6 +110,11 @@ pub const SYSTEMS: &[System] = &[
 ];
 
 impl System {
+    /// Whether its games can have this ending.
+    pub fn reads(&self, ext: &str) -> bool {
+        self.exts.contains(&ext)
+    }
+
     /// Whether a folder is named after this system.
     pub fn owns(&self, folder: &str) -> bool {
         let bare = |s: &str| {
@@ -170,6 +175,9 @@ pub fn system_in(run: &Path) -> Option<&'static str> {
 
 /// What to call a folder's own game. A program's folder is told apart from other versions of the game as any port is.
 fn name_in(data: &Path, run: &str, system: &str) -> (String, Option<String>) {
+    if let Some(way) = whole::of(Path::new(run)).and_then(|d| whole::way(&d)).filter(|w| w.recomp.is_none()) {
+        return (split_name(&way.game).0, Some(way.edition().into()));
+    }
     if system == pc::ID {
         let pc::Name { title, edition, .. } = pc::name(data, run);
         return (title, edition);
@@ -482,6 +490,9 @@ fn list(db: &mut Connection, some: &mut Vec<File>, local: bool, met: &mut Met) -
                 ON CONFLICT(path) DO UPDATE SET system=excluded.system,size=excluded.size,modified=excluded.modified,state=0 RETURNING id",
             )?
             .query_row(params![p, title, sort_key(&title), f.system, edition, f.size, f.modified, local], |r| r.get(0))?;
+        if let Some(way) = f.name.as_ref().and_then(|_| whole::way(&whole::of(Path::new(p))?)) {
+            tx.prepare_cached("UPDATE game SET bond=? WHERE id=?")?.execute(params![way.bond(), id])?;
+        }
         met.add(id);
     }
     tx.commit()?;
@@ -627,6 +638,10 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
             let Some(system) = offered(&g) else { continue };
             if let Some((shelf, name)) = &g.whole {
                 if let Some(id) = same.get(&g.id) {
+                    if let Some(way) = whole::way(&Path::new(shelf).join(name)) {
+                        let sql = "UPDATE game SET bond=? WHERE id=? AND bond IS NOT ?1";
+                        changed += db.prepare_cached(sql)?.execute(params![way.bond(), id])?;
+                    }
                     twins.push((*id, g.id));
                 } else {
                     let path = format!("{}/{}/{shelf}/{name}/{}", server.door.address, g.id, g.file);
@@ -689,7 +704,15 @@ fn wholes_here(db: &Connection, games: &[Offer]) -> Result<HashMap<String, usize
     for g in games {
         if let Some((_, name)) = &g.whole {
             let end = format!("/{name}/{}", g.file).to_lowercase();
-            by_file.entry(file_name(&end).into()).or_default().push((end, &g.id));
+            let file = file_name(&end).to_string();
+            let all = by_file.entry(file.clone()).or_default();
+            // One that was here before it was added can be in any folder.
+            match name.rsplit_once('/') {
+                Some((_, "Original")) if file.contains("[0100") => all.push((format!("/{file}"), &g.id)),
+                Some((_, own)) if own != "Original" => all.push((format!("/{own}/{}", g.file).to_lowercase(), &g.id)),
+                _ => {}
+            }
+            all.push((end, &g.id));
         }
     }
     let mut out = HashMap::new();
@@ -706,6 +729,16 @@ fn wholes_here(db: &Connection, games: &[Offer]) -> Result<HashMap<String, usize
             out.insert(id.to_string(), r.get(1)?);
         }
     }
+    let added = "SELECT k.value,g.id FROM kept k JOIN game g ON g.path=substr(k.name,6)
+        WHERE k.name>'twin:' AND k.name<'twin;' AND k.value LIKE 'PART-%' AND g.local=1";
+    let mut q = db.prepare(added)?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        if games.iter().any(|g| g.id == id) {
+            out.entry(id).or_insert(r.get(1)?);
+        }
+    }
     Ok(out)
 }
 
@@ -718,8 +751,8 @@ pub fn plain_name(name: &str) -> bool {
 /// The system of a game on offer, if Deck knows it and its name can be a file's on any device.
 fn offered(g: &Offer) -> Option<&'static str> {
     if let Some((shelf, name)) = &g.whole {
-        let id = g.id.strip_prefix("FOLDER-").is_some_and(|sum| sum.len() == 40 && sum.bytes().all(|b| b.is_ascii_hexdigit()));
-        let safe = id && whole::shelf(shelf) && whole::shelf(name) && whole::inside(&g.file) && g.size > 0;
+        let id = g.id.strip_prefix(if name.contains('/') { "PART-" } else { "FOLDER-" }).is_some_and(|sum| sum.len() == 40 && sum.bytes().all(|b| b.is_ascii_hexdigit()));
+        let safe = id && whole::shelf(shelf) && whole::slot(name) && whole::inside(&g.file) && g.size > 0;
         // A shortcut leads to something on whoever's device it's from.
         let link = g.file.to_lowercase().ends_with(".lnk");
         return if safe && !link { system_in(&Path::new(shelf).join(name).join(&g.file)) } else { None };
@@ -906,13 +939,13 @@ fn fetch_whole(db: &mut Connection, id: u32, from: &str, name: &str, root: &Path
     const THERE: &str = "A folder with this name is already on this device";
     let server = server_of(db, from)?;
     let away = whole::of(Path::new(from)).context("It has no folder")?;
-    let own = |p: &Path| p.file_name().and_then(|n| n.to_str()).filter(|n| whole::shelf(n)).map(str::to_string);
-    let (folder, shelf) = own(&away).zip(away.parent().and_then(own)).context("Its folder can't have that name")?;
+    let within = away.to_str().and_then(|a| a.split_once("://")?.1.splitn(3, '/').nth(2));
+    let (shelf, name_there) = within.and_then(|w| w.split_once('/')).filter(|w| whole::shelf(w.0) && whole::slot(w.1)).context("Its folder can't have that name")?;
     let run = from.strip_prefix(&format!("{}/", away.display())).context("Nothing in it can be started")?;
-    let dir = root.join(shelf);
-    let (to, part) = (dir.join(&folder), dir.join(format!(".{folder}{}", whole::PART)));
+    let to = whole::join(&root.join(shelf), name_there);
+    let part = to.with_file_name(format!(".{}{}", file_name(name_there), whole::PART));
     ensure!(!to.join(whole::MARK).exists() && !whole::join(&to, run).exists(), THERE);
-    let files = server.files(name)?;
+    let (files, saves) = server.files(name)?;
     let size: i64 = db.query_row("SELECT size FROM game WHERE id=?", [id], |r| r.get(0))?;
     let same = files.iter().any(|f| f.0 == run) && files.iter().map(|f| f.1 as u128).sum::<u128>() == size as u128;
     ensure!(same, "This game changed on your server. Try again in a moment");
@@ -941,7 +974,7 @@ fn fetch_whole(db: &mut Connection, id: u32, from: &str, name: &str, root: &Path
         }
         #[cfg(unix)]
         std::fs::set_permissions(whole::join(&to, run), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-        whole::write(&to, run, &kept)?;
+        whole::write(&to, run, saves.as_deref(), &kept)?;
         Ok(true)
     };
     let how = get();
@@ -955,7 +988,7 @@ fn fetch_whole(db: &mut Connection, id: u32, from: &str, name: &str, root: &Path
 
 /// Deletes the files of a whole folder that came from the server and haven't changed since. Its saves can be in there.
 fn remove_whole(db: &Connection, id: u32, path: &Path, origin: &str, name: &str) -> Result<()> {
-    let files = server_of(db, origin)?.files(name)?;
+    let files = server_of(db, origin)?.files(name)?.0;
     let dir = whole::of(path).context("Its deck.txt is gone, so Deck can't tell what's the game's. Delete its folder yourself.")?;
     let kept = whole::kept(&dir)?;
     let landed = dir.join(whole::MARK).metadata()?.modified()?;
@@ -970,6 +1003,11 @@ fn remove_whole(db: &Connection, id: u32, path: &Path, origin: &str, name: &str)
     // Only empty ones go.
     for d in walkdir::WalkDir::new(&dir).contents_first(true).into_iter().flatten().filter(|d| d.file_type().is_dir()) {
         let _ = std::fs::remove_dir(d.path());
+    }
+    if whole::way(&dir).is_some() {
+        for d in dir.ancestors().skip(1).take(2) {
+            let _ = std::fs::remove_dir(d);
+        }
     }
     gone(db, id, origin, 0)?;
     db.execute("UPDATE game SET size=? WHERE id=?", params![files.iter().map(|f| f.1 as i64).sum::<i64>(), id])?;
@@ -1091,7 +1129,7 @@ pub fn tag(db: &mut Connection, n: usize, only: Option<u32>) -> Result<usize> {
     // Read outside the transaction, so a slow drive doesn't hold up the library.
     let read: Vec<_> = todo
         .iter()
-        .map(|(_, p, sys, local)| if let Some((_, sum)) = server::id_in(p).and_then(|id| id.split_once('-')).filter(|id| id.0 != "FOLDER") {
+        .map(|(_, p, sys, local)| if let Some((_, sum)) = server::id_in(p).and_then(|id| id.split_once('-')).filter(|id| !["FOLDER", "PART"].contains(&id.0)) {
             vec![sum.to_uppercase()]
         } else if *local && sys != pc::ID { hashes(Path::new(p)).unwrap_or_default() } else { vec![] })
         .collect();

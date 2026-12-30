@@ -122,7 +122,9 @@ pub fn edition_of(path: &str) -> Option<String> {
 fn weight(edition: &str, known: bool, path: &str) -> i64 {
     let low = edition.to_lowercase();
     let has = |all: &[&str]| low.split(|c: char| !c.is_alphanumeric()).any(|w| all.contains(&w));
-    let kind = if low.starts_with("english translation") {
+    let kind = if low.starts_with("recompiled") {
+        5
+    } else if low.starts_with("english translation") {
         3
     } else if low.contains("translation") || low.contains("bad dump") || has(&["hack", "pirate", "bootleg"]) {
         0
@@ -142,15 +144,16 @@ fn weight(edition: &str, known: bool, path: &str) -> i64 {
 }
 
 /// Every version of the game `id` is one of: those with its title, or that the guide knows as the same game under
-/// another title, like a translated one. PC games go by title alone, since their guide is often the console game's.
+/// another title, like a translated one, or that share a folder as ways to play it. PC games go by title alone, since their guide is often the console game's.
 pub fn family(db: &Connection, id: u32) -> Result<Vec<u32>> {
     let mut q = db.prepare_cached(
-        "WITH RECURSIVE kin(id,system,sort,guide) AS (
-            SELECT id,system,sort,guide FROM game WHERE id=?
-            UNION SELECT g.id,g.system,g.sort,g.guide FROM kin JOIN game g ON g.system=kin.system AND g.sort=kin.sort
+        "WITH RECURSIVE kin(id,system,sort,guide,bond) AS (
+            SELECT id,system,sort,guide,bond FROM game WHERE id=?
+            UNION SELECT g.id,g.system,g.sort,g.guide,g.bond FROM kin JOIN game g ON g.system=kin.system AND g.sort=kin.sort
                 WHERE kin.system<>'STEAM'
-            UNION SELECT g.id,g.system,g.sort,g.guide FROM kin JOIN game g ON g.system=kin.system AND g.guide=kin.guide
-                WHERE kin.system NOT IN ('STEAM','PC'))
+            UNION SELECT g.id,g.system,g.sort,g.guide,g.bond FROM kin JOIN game g ON g.system=kin.system AND g.guide=kin.guide
+                WHERE kin.system NOT IN ('STEAM','PC')
+            UNION SELECT g.id,g.system,g.sort,g.guide,g.bond FROM kin JOIN game g ON g.bond=kin.bond)
         SELECT id FROM kin",
     )?;
     let all = q.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
@@ -191,7 +194,7 @@ fn settle(db: &Connection, family: &[u32]) -> Result<()> {
         return Ok(());
     };
     let (played, fav) = (all.iter().map(|v| v.played).max().unwrap_or(0), all.iter().any(|v| v.fav));
-    let hidden = all.iter().any(|v| v.hidden == 1) as i64;
+    let hidden = if all.iter().any(|v| v.hidden == 1) { 1 } else if all.iter().all(|v| v.hidden == 3) { 3 } else { 0 };
     let mut set = db.prepare_cached("UPDATE game SET played=?,fav=?,hidden=? WHERE id=?")?;
     for v in &all {
         let want = if v.id == lead { (played, fav, hidden) } else { (0, false, BEHIND) };
@@ -226,6 +229,7 @@ pub fn settle_all(db: &Connection) -> Result<()> {
     let mut q = db.prepare(
         "SELECT min(id) FROM game WHERE system<>'STEAM' GROUP BY system,sort HAVING count(*)>1
         UNION SELECT min(id) FROM game WHERE system NOT IN ('STEAM','PC') AND guide IS NOT NULL GROUP BY system,guide HAVING count(*)>1
+        UNION SELECT min(id) FROM game WHERE bond IS NOT NULL GROUP BY bond HAVING count(*)>1
         UNION SELECT id FROM game WHERE hidden=2",
     )?;
     let all = q.query_map([], |r| r.get(0))?.collect::<Result<Vec<u32>, _>>()?;
@@ -280,8 +284,9 @@ pub fn of(db: &Connection, id: u32) -> Result<Vec<Version>> {
     all.sort_by_key(|v| (Reverse(v.weight), v.id));
     let name = |v: &One| {
         let clear = !v.name.is_empty() && all.iter().filter(|o| o.name == v.name).count() == 1;
-        let name = if clear { &v.name } else { file_name(&v.path) };
-        if v.local { name.to_string() } else { format!("{name} · to download") }
+        let recomp = || crate::whole::way(&crate::whole::of(Path::new(&v.path))?)?.recomp;
+        let name = if clear { v.name.clone() } else { recomp().map_or_else(|| file_name(&v.path).into(), |r| format!("Recompiled · {r}")) };
+        if v.local { name } else { format!("{name} · to download") }
     };
     Ok(all.iter().map(|v| Version { id: v.id, name: name(v) }).collect())
 }

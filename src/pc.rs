@@ -81,6 +81,32 @@ fn folder(roots: &[PathBuf], path: &Path) -> Option<PathBuf> {
     (!shelf(roots, dir) && dir.parent().is_some()).then(|| dir.to_path_buf())
 }
 
+/// Whether a file is a program some device could start, and likely the game itself.
+pub fn could(path: &Path) -> bool {
+    ["exe", "appimage", "x86_64"].contains(&low(path.extension()).as_str()) && !helper(path)
+}
+
+/// Whether a folder it's in is for programs that aren't games.
+pub fn aside(path: &Path) -> bool {
+    path.iter().any(|n| ASIDE.contains(&low(Some(n)).as_str()))
+}
+
+/// What a port's folder is called, without its version and the like.
+pub fn plain(raw: &str) -> String {
+    let name = tidy(raw).0;
+    if key(&name) == key(raw) { raw.to_string() } else { name }
+}
+
+/// The folder a program's game is in, for one that's in a folder of its own inside that.
+pub fn above(path: &Path) -> &Path {
+    let mut dir = path.parent().unwrap_or(path);
+    while INNER.contains(&low(dir.file_name()).as_str()) {
+        let Some(up) = dir.parent() else { break };
+        dir = up;
+    }
+    dir
+}
+
 /// Finds games among the files of a library.
 pub struct Seek<'a> {
     roots: &'a [PathBuf],
@@ -195,8 +221,8 @@ fn tidy(raw: &str) -> (String, String, bool) {
     (whole.unwrap_or_else(|| short.clone()), short, port)
 }
 
-/// The game a port is of, from the user's list and then Deck's.
-fn known(data: &Path, names: &[String]) -> Option<(String, Option<String>, String)> {
+/// The game a port is of, from the user's list and then Deck's, its system, and what that port goes by.
+pub fn known(data: &Path, names: &[String]) -> Option<(String, Option<String>, String)> {
     let own = std::fs::read_to_string(data.join("ports.txt")).unwrap_or_default();
     let names: Vec<String> = names.iter().map(|n| key(n)).collect();
     own.lines().chain(include_str!("../assets/ports.txt").lines()).filter(|l| !l.starts_with('#')).find_map(|l| {
@@ -240,6 +266,16 @@ pub fn name(data: &Path, path: &str) -> Name {
         edition = tries.iter().max_by_key(|t| t.len()).filter(|t| key(t) != key(&game)).cloned();
         title.clone_from(&game);
         (tries, of) = (vec![game], system);
+    }
+    if let Some(way) = folder.as_deref().and_then(whole::way) {
+        let game = tag::split_name(&way.game).0;
+        if of.is_none() {
+            (title, tries) = (game, vec![]);
+        }
+        if !tries.contains(&title) {
+            tries.push(title.clone());
+        }
+        return Name { title, edition: Some(way.edition().into()), tries, of: Some(way.system.into()), port: true };
     }
     let edition = [edition, tags].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     Name { title, edition: Some(edition).filter(|e| !e.is_empty()), tries, of, port }

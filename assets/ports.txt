@@ -52,3 +52,4 @@ D2X Rebirth = Descent II | DOS
 TR1X, OpenLara = Tomb Raider
 TR2X = Tomb Raider II
 Isle Portable = LEGO Island | PC
+TotK Recomp, totk, totk-pc-recomp = The Legend of Zelda: Tears of the Kingdom | SWITCH

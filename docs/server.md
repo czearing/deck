@@ -196,6 +196,10 @@ folders, and `size` is that of all its files together. `GET {api}/games/{id}/fil
 `GET {api}/games/{id}` then answers with their bytes one after another in that order, whole or in ranges as for any game.
 Deck refuses a list with a path that could lead out of the game's folder.
 
+A game can have more than one of these, each with an id that is `PART-` and 40 hex digits. The original's `folder` is
+`My Game/Original`, and a recompilation's is `My Game/Recomp/Its Name`. Deck shows them as versions of one game. `saves` can
+be there too, for where the game keeps its saves.
+
 ## Adding games
 
 `deck add` sends a folder to the server. What's in it runs on other people's devices, so take it only from an account that
@@ -210,11 +214,15 @@ runs the server, check that on every request, and answer 403 to anyone else.
    It answers `{ "id": "…", "piece": 8388608, "have": [0, 1] }`: how many bytes a piece is, and the ones already there. The
    same request again goes on with the same upload. `stamp` changes when the files do.
 
+   `folder` can also be `My Game/Original` or `My Game/Recomp/Its Name`. `saves` is kept for the listing. `replace` is true
+   when this takes the place of what's in that folder. A file can have a `time`, to tell whether the one already there is the
+   same, and `keep` when it's one that's there already and isn't sent.
+
 2. `PUT {api}/uploads/{id}/{n}` for every other piece, counted from 0, of all the files' bytes one after another. The last is
    shorter. It answers 204.
 
-3. `POST {api}/uploads/{id}` puts the game in the library, or answers 400 if a piece is missing.
+3. `POST {api}/uploads/{id}` puts the game in the library and answers `{ "id": "PART-…" }`, or 400 if a piece is missing.
 
-Answer 409 when there's a game with that name already, 413 when there's no room, and 404 if the server doesn't take games.
+Answer 409 when there's a game with that name already and `replace` isn't set, 413 when there's no room, and 404 if the server doesn't take games.
 Don't trust any name: refuse `..`, `\`, `:`, control characters, names Windows keeps for devices, and folders of the
 server's own. Keep a game out of the library until all of it is there.

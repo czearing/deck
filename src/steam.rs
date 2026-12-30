@@ -231,6 +231,18 @@ fn account(steam: &Path) -> Option<PathBuf> {
         .map(|x| x.1)
 }
 
+/// Whether Steam says a game runs on this device. Linux runs those for Windows too. A Mac runs no 32-bit ones since 2019,
+/// which are those not marked otherwise.
+fn fits(common: &Value) -> bool {
+    let has = |key: &str, what: &str| common[key].as_str().is_some_and(|l| l.split(',').any(|o| o.trim() == what));
+    if cfg!(target_os = "macos") {
+        let apple = cfg!(target_arch = "aarch64") && has("osextended", "macosapplesilicon");
+        has("oslist", "macos") && (apple || has("osextended", "macos64") || number(&common["osarch"]) == 64)
+    } else {
+        !cfg!(windows) || common["oslist"].as_str().is_none_or(|l| l.is_empty()) || has("oslist", "windows")
+    }
+}
+
 /// Changes whenever a game is installed, removed or bought, so a sync can be skipped.
 pub fn stamp() -> Vec<SystemTime> {
     let Some(steam) = dir() else { return vec![] };
@@ -309,7 +321,7 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
         if blind {
             let (local, size) = (on.is_some_and(|i| i.ready), on.map_or(0, |i| i.size));
             let known = tx
-                .prepare_cached("UPDATE game SET local=?, size=?, played=max(played,?) WHERE path=?")?
+                .prepare_cached("UPDATE game SET local=?1, size=?2, played=max(played,?3), unfit=unfit AND NOT ?1 WHERE path=?4")?
                 .execute(params![local, size, played(id), format!("steam:{id}")])?;
             if known > 0 {
                 changed += known;
@@ -373,8 +385,12 @@ pub fn sync(db: &mut Connection) -> Result<usize> {
             format!("steam:{id}/{}", asset(c, "library_hero", "library_hero.jpg")),
             path
         ])?;
+        // One that's installed runs somehow.
+        let unfit = on.is_none() && !fits(c);
+        tx.prepare_cached("UPDATE game SET unfit=?1 WHERE path=?2 AND unfit<>?1")?.execute(params![unfit, path])?;
         met.insert(path);
     }
+    changed += crate::db::hide_unfit(&tx)?;
     let all: Vec<String> =
         tx.prepare("SELECT path FROM game WHERE system='STEAM'")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
     for path in all.iter().filter(|p| !met.contains(*p)) {
