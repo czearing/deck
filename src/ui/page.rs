@@ -33,7 +33,8 @@ pub enum Over {
 #[derive(Clone)]
 pub struct Page {
     pub g: Game,
-    more: Detail,
+    /// Shared, as the page is copied to draw it.
+    more: Rc<Detail>,
     versions: Rc<Vec<Version>>,
     /// Games like it, which come a moment later.
     like: Rc<Vec<Game>>,
@@ -55,6 +56,8 @@ pub struct Page {
     /// How far down it goes, from when it was last drawn.
     end: f32,
     x: [f32; 3],
+    /// Where those were last drawn.
+    strips: [Rect; 3],
     follow: bool,
     /// The first place in sight in each row that has one.
     seen: Vec<(usize, usize)>,
@@ -219,7 +222,7 @@ impl App {
         }
         if let Some(g) = game {
             let on = page.spot();
-            page.more = db::detail(&self.db, &g).unwrap_or_default();
+            page.more = db::detail(&self.db, &g).unwrap_or_default().into();
             page.versions = versions::of(&self.db, id).unwrap_or_default().into();
             if let Over::Versions(at) = page.over {
                 page.over = if page.versions.is_empty() { Over::No } else { Over::Versions(at.min(page.versions.len() - 1)) };
@@ -282,7 +285,7 @@ impl App {
         let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
         let versions = versions::of(&self.db, g.id).unwrap_or_default().into();
         let server = crate::server::get(&self.data);
-        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: server.is_some(), g: g.clone(), more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, read: 0.0, end: f32::INFINITY, x: [0.0; 3], follow: true, seen: vec![], lost: false }));
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: server.is_some(), g: g.clone(), more: more.into(), versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, read: 0.0, end: f32::INFINITY, x: [0.0; 3], strips: [Rect::NOTHING; 3], follow: true, seen: vec![], lost: false }));
         // It's asked for this game's save before the game starts.
         if let Some(s) = server.filter(|_| g.local && g.steam().is_none() && crate::net::online()) {
             std::thread::spawn(move || s.warm());
@@ -641,7 +644,7 @@ impl App {
         const SHOT: Vec2 = vec2(272.0, 153.0);
         let View::Game(page) = &mut self.view else { return };
         if page.over == Over::No && page.more.shots.iter().any(|s| self.art.missing(s)) {
-            page.more.shots.retain(|s| !self.art.missing(s));
+            Rc::make_mut(&mut page.more).shots.retain(|s| !self.art.missing(s));
             page.clamp();
         }
         let mut page = page.clone();
@@ -659,13 +662,14 @@ impl App {
         let whole = |r: Rect| view.expand(1.0).contains_rect(r);
         let mut pan = touch::Pan::default();
         if page.over == Over::No {
-            pan = touch::pan(ui.ctx(), &touch);
-            let by = ui.input(|i| i.smooth_scroll_delta.y) + pan.by.y;
-            if by != 0.0 || pan.by.x != 0.0 {
+            pan = touch::pan(ui.ctx(), &touch, |at| Some(page.strips.iter().position(|r| r.contains(at)).unwrap_or(touch::NONE)));
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel != 0.0 || pan.moved() {
                 page.follow = false;
-                touch::push(ui.ctx(), &mut page.y, by, page.end);
+                pan.push(ui.ctx(), None, &mut page.y, wheel, page.end);
             }
         }
+        page.strips = [Rect::NOTHING; 3];
         p.rect_filled(full, 0.0, BG);
         let top = view.top() - home::whole(page.y, ui);
         // A picture from the game, faded into the page.
@@ -768,7 +772,7 @@ impl App {
         }
         y += 46.0 + 24.0;
         if let Some(s) = &page.more.summary {
-            let short = s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let short = s.split_whitespace().take(500).collect::<Vec<_>>().join(" ");
             let lines = ((cover.bottom() - y) / 20.0).clamp(3.0, 5.0) as usize;
             let r = wrapped(&p, pos2(left, y), &short, plain(15.0), TEXT_2, w, lines);
             let r = Rect::from_min_size(r.min, vec2(w, r.height()));
@@ -797,7 +801,7 @@ impl App {
             y = titled(y, "Screenshots", "");
             let at = if let Some(Spot::Shot(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), SHOT.y));
-            for (i, r, ends) in self.strip(ui, pan, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
+            for (i, r, ends) in self.strip(ui, &pan, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page, 1) {
                 seen.extend(whole(r).then_some(Spot::Shot(i)));
                 p.rect_filled(r, 8.0, SURFACE_2);
                 if let Some(t) = self.art.get(&page.more.shots[i], Size::Shot) {
@@ -827,7 +831,7 @@ impl App {
             y = titled(y, "Reviews", &note);
             let at = if let Some(Spot::Review(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), CARD.y));
-            for (i, r, ends) in self.strip(ui, pan, strip, count, CARD.x, at.filter(|_| page.follow), &mut page.x[0]) {
+            for (i, r, ends) in self.strip(ui, &pan, strip, count, CARD.x, at.filter(|_| page.follow), &mut page, 0) {
                 seen.extend(whole(r).then_some(Spot::Review(i)));
                 self.review(&p, r, &page.more.reviews[i]);
                 if at == Some(i) {
@@ -853,7 +857,7 @@ impl App {
             y = titled(y, "More like this", "");
             let at = if let Some(Spot::Like(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), TILE + 48.0));
-            for (i, r, ends) in self.strip(ui, pan, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
+            for (i, r, ends) in self.strip(ui, &pan, strip, count, TILE, at.filter(|_| page.follow), &mut page, 2) {
                 seen.extend(whole(r).then_some(Spot::Like(i)));
                 self.tile(&p, &page.like[i], r.min, TILE, true);
                 if at == Some(i) {
@@ -917,6 +921,7 @@ impl App {
         }
         if let View::Game(p) = &mut self.view {
             (p.y, p.end, p.x, p.follow) = (page.y, page.end, page.x, page.follow);
+            p.strips = page.strips;
             (p.seen, p.lost) = (page.seen.clone(), page.lost);
         }
         if page.over != Over::No {
@@ -936,16 +941,15 @@ impl App {
 
     /// The places of a row's cards that are in sight, now and once it has stopped, keeping card `at` there.
     #[allow(clippy::too_many_arguments)]
-    fn strip(&self, ui: &Ui, pan: touch::Pan, r: Rect, count: usize, w: f32, at: Option<usize>, x: &mut f32) -> Vec<(usize, Rect, Rect)> {
+    fn strip(&self, ui: &Ui, pan: &touch::Pan, r: Rect, count: usize, w: f32, at: Option<usize>, page: &mut Page, row: usize) -> Vec<(usize, Rect, Rect)> {
         const GAP: f32 = 16.0;
         let width = r.width() - GUTTER * 2.0;
         let end = (count as f32 * (w + GAP) - GAP - width).max(0.0);
-        if ui.rect_contains_pointer(r) {
-            *x -= ui.input(|i| i.smooth_scroll_delta.x);
-        }
-        if r.contains(pan.from) {
-            touch::push(ui.ctx(), x, pan.by.x, end);
-        }
+        // Its title is part of it.
+        page.strips[row] = r.with_min_y(r.top() - 40.0);
+        let x = &mut page.x[row];
+        let wheel = if page.over == Over::No && ui.rect_contains_pointer(r) { ui.input(|i| i.smooth_scroll_delta.x) } else { 0.0 };
+        pan.push(ui.ctx(), Some(row), x, wheel, end);
         *x = x.clamp(0.0, end);
         let mut stop = *x;
         if let Some(i) = at {
@@ -955,9 +959,10 @@ impl App {
         }
         let (along, stop) = (home::whole(*x, ui), home::whole(stop, ui));
         let place = |i: usize, along: f32| Rect::from_min_size(pos2(r.left() + GUTTER + i as f32 * (w + GAP) - along, r.top()), vec2(w, r.height()));
+        let sight = ui.clip_rect();
         (0..count)
             .map(|i| (i, place(i, along), place(i, stop)))
-            .filter(|(i, c, _)| at == Some(*i) || c.right() > r.left() && c.left() < r.right())
+            .filter(|(i, c, _)| at == Some(*i) || c.intersects(sight))
             .collect()
     }
 
@@ -992,7 +997,7 @@ impl App {
         if let Some(y) = said.year {
             p.text(inner.right_top() + vec2(0.0, 9.0), Align2::RIGHT_CENTER, y.to_string(), plain(12.0), TEXT_3);
         }
-        let text = said.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = said.text.split_whitespace().take(200).collect::<Vec<_>>().join(" ");
         wrapped(p, inner.min + vec2(0.0, 30.0), &text, plain(14.0), TEXT_2, inner.width(), 4);
         line(p, inner.left_bottom() - vec2(0.0, 13.0), &by(said), plain(12.0), TEXT_3, inner.width());
     }
@@ -1066,17 +1071,17 @@ impl App {
         let p = ui.painter().clone();
         let (mut over, mut read) = (page.over.clone(), page.read);
         let tap = ui.interact(full, Id::new("over"), Sense::click_and_drag());
-        let pan = touch::pan(ui.ctx(), &tap);
+        let pan = touch::pan(ui.ctx(), &tap, |_| Some(0));
         p.rect_filled(full, 0.0, if matches!(over, Over::Shot(_)) { Color32::from_black_alpha(245) } else { BG });
         match &mut over {
             Over::Shot(i) => {
                 // How far it's been swiped aside, with the next one coming in after it.
                 let (n, wide) = (page.more.shots.len(), full.width());
                 if pan.held && n > 1 {
-                    read = (read + pan.by.x).clamp(-wide, wide);
+                    read = (read + pan.by(Some(0))).clamp(-wide, wide);
                 } else {
+                    touch::stop(ui.ctx());
                     if let Some(speed) = pan.thrown {
-                        touch::stop(ui.ctx());
                         let far = if speed.abs() > 300.0 { speed } else if read.abs() > wide * 0.3 { read } else { 0.0 };
                         if n > 1 && far * read > 0.0 {
                             *i = if far < 0.0 { (*i + 1) % n } else { (*i + n - 1) % n };
@@ -1110,11 +1115,11 @@ impl App {
                     }
                 };
                 let g = p.layout(text, plain(17.0), TEXT, size.x);
-                let by = ui.input(|i| i.smooth_scroll_delta.y) + pan.by.y;
+                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
                 let end = (g.size().y - size.y).max(0.0);
                 *y = y.clamp(0.0, end);
-                touch::push(ui.ctx(), y, by, end);
-                read = (read - by).clamp(0.0, end);
+                pan.push(ui.ctx(), None, y, wheel, end);
+                read = (read - wheel - pan.by(None)).clamp(0.0, end);
                 home::glide(&mut read, *y, self.pace, ui.ctx());
                 p.with_clip_rect(area).galley(area.min - vec2(0.0, home::whole(read, ui)), g, TEXT);
             }

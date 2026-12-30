@@ -77,11 +77,9 @@ pub(super) fn menu(ui: &mut Ui, full: Rect, title: &str, rows: &[Row], at: usize
     let left = ui.data(|d| d.get_temp::<(usize, f32, u64)>(key)).filter(|l| l.0 == at && l.2 + 1 >= pass);
     let mut y = left.map_or(from as f32 * H, |l| l.1);
     let list = Rect::from_min_size(panel.min + vec2(10.0, 10.0 + head), vec2(wide, fits as f32 * H));
-    let by = touch::pan(ui.ctx(), &shade).by.y + ui.input(|i| i.smooth_scroll_delta.y);
-    if by != 0.0 {
-        touch::push(ui.ctx(), &mut y, by, (rows.len().saturating_sub(fits)) as f32 * H);
-    }
-    if by != 0.0 || left.is_some() {
+    let (pan, wheel) = (touch::pan(ui.ctx(), &shade, |_| Some(touch::NONE)), ui.input(|i| i.smooth_scroll_delta.y));
+    pan.push(ui.ctx(), None, &mut y, wheel, rows.len().saturating_sub(fits) as f32 * H);
+    if wheel + pan.by(None) != 0.0 || left.is_some() {
         ui.data_mut(|d| d.insert_temp(key, (at, y, pass)));
     }
     let down = home::whole(y, ui);

@@ -1022,6 +1022,7 @@ impl App {
 
     fn browse(&mut self, ui: &mut Ui, ctx: &Context) {
         self.typed(ctx);
+        touch::begin(ctx);
         let typing = self.view.board().is_some() || matches!(self.view, View::Server(_));
         #[cfg(feature = "script")]
         {
@@ -1050,12 +1051,15 @@ impl App {
         let full = ui.max_rect();
         let p = ui.painter().clone();
         p.rect_filled(full, 0.0, BG);
-        if self.at_home() {
-            self.home(ui, full);
-        } else {
-            self.grid(ui, full);
+        // A game's page covers all of it.
+        if !matches!(self.view, View::Game(_)) {
+            if self.at_home() {
+                self.home(ui, full);
+            } else {
+                self.grid(ui, full);
+            }
+            self.header(ui, full);
         }
-        self.header(ui, full);
         match self.view {
             View::Grid => {}
             View::Game(..) => self.game(ui, full),
@@ -1243,10 +1247,11 @@ impl App {
 
         let drag = ui.interact(area, Id::new("grid"), Sense::click_and_drag());
         let wheel = if drag.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
-        let by = wheel + touch::pan(ui.ctx(), &drag).by.y;
-        if by != 0.0 {
+        let open = typing || matches!(self.view, View::Grid);
+        let pan = touch::pan(ui.ctx(), &drag, |at| (open && clear.contains(at)).then_some(touch::NONE));
+        if wheel + pan.by(None) != 0.0 {
             self.follow = false;
-            touch::push(ui.ctx(), &mut self.top, by, max);
+            pan.push(ui.ctx(), None, &mut self.top, wheel, max);
             if typing {
                 self.view = View::Grid;
             }
@@ -1385,12 +1390,11 @@ impl App {
         let q = p.with_clip_rect(list);
         let f = Facet::ALL[facet];
         let end = (self.facets.get(&f).map_or(0, Vec::len) as f32 * H + 12.0 - list.height()).max(0.0);
-        let pan = touch::pan(ui.ctx(), &shade);
+        let pan = touch::pan(ui.ctx(), &shade, |at| list.contains(at).then_some(touch::NONE));
         let wheel = if ui.rect_contains_pointer(list) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
-        let by = wheel + if list.contains(pan.from) { pan.by.y } else { 0.0 };
-        if by != 0.0 {
+        if wheel + pan.by(None) != 0.0 {
             follow = false;
-            touch::push(ui.ctx(), &mut top, by, end);
+            pan.push(ui.ctx(), None, &mut top, wheel, end);
             let last = self.facets.get(&f).map_or(0, |v| v.len().saturating_sub(1));
             at = touch::near(at, last, H, 4.0, top - 8.0, list.height());
         }

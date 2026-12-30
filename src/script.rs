@@ -11,12 +11,21 @@ pub struct Script {
     /// Seconds each frame took to work out and draw, without waiting for the screen.
     pub work: Vec<f32>,
     press: Vec<Event>,
-    /// A finger on its way: from, to, since when, for how long, and whether it has landed.
-    drag: Option<(Pos2, Pos2, Instant, f32, bool)>,
+    /// Fingers on their way, and since when.
+    drag: Option<(Vec<Drag>, Instant)>,
     /// What a controller is holding, until when.
     hold: Option<(Act, Instant)>,
     /// Where the page and the highlight were in each frame.
     pub track: Vec<[f32; 2]>,
+}
+
+struct Drag {
+    from: Pos2,
+    to: Pos2,
+    /// For how long.
+    long: f32,
+    landed: bool,
+    lifted: bool,
 }
 
 impl Default for Script {
@@ -34,17 +43,25 @@ impl Script {
 
     /// What happened since the last frame.
     pub fn pressed(&mut self) -> Vec<Event> {
-        if let Some((from, to, since, long, landed)) = &mut self.drag {
-            let part = (since.elapsed().as_secs_f32() / *long).min(1.0);
-            let pos = *from + (*to - *from) * part;
-            let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(0), phase, pos, force: None };
-            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
-            if !std::mem::replace(landed, true) {
-                self.press.extend([touch(TouchPhase::Start), Event::PointerMoved(pos), button(true)]);
-            } else if part < 1.0 {
-                self.press.extend([touch(TouchPhase::Move), Event::PointerMoved(pos)]);
-            } else {
-                self.press.extend([touch(TouchPhase::End), button(false), Event::PointerGone]);
+        if let Some((all, since)) = &mut self.drag {
+            for (n, d) in all.iter_mut().enumerate().filter(|d| !d.1.lifted) {
+                let part = (since.elapsed().as_secs_f32() / d.long).min(1.0);
+                let pos = d.from + (d.to - d.from) * part;
+                let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(n as u64), phase, pos, force: None };
+                let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+                // The first is a mouse too, as it really is.
+                let (phase, mouse) = if !std::mem::replace(&mut d.landed, true) {
+                    (TouchPhase::Start, vec![Event::PointerMoved(pos), button(true)])
+                } else if part < 1.0 {
+                    (TouchPhase::Move, vec![Event::PointerMoved(pos)])
+                } else {
+                    d.lifted = true;
+                    (TouchPhase::End, vec![button(false), Event::PointerGone])
+                };
+                self.press.push(touch(phase));
+                self.press.extend(mouse.into_iter().filter(|_| n == 0));
+            }
+            if all.iter().all(|d| d.lifted) {
                 self.drag = None;
             }
         }
@@ -96,10 +113,13 @@ impl Script {
                 self.press.extend((!pressed).then_some(Event::PointerGone));
             }
         } else if let Some(d) = s.strip_prefix("drag:") {
-            // drag:<x>:<y>:<x>:<y>:<ms>, with a finger. The next step comes as it lifts.
-            let n: Vec<f32> = d.split(':').filter_map(|n| n.parse().ok()).collect();
-            let [ax, ay, bx, by, ms] = n[..] else { return vec![] };
-            self.drag = Some((pos2(ax, ay), pos2(bx, by), Instant::now(), ms / 1000.0, false));
+            // drag:<x>:<y>:<x>:<y>:<ms>, with a finger, and + between more of them. The next step comes as they lift.
+            let one = |d: &str| {
+                let n: Vec<f32> = d.split(':').filter_map(|n| n.parse().ok()).collect();
+                let [ax, ay, bx, by, ms] = n[..] else { return None };
+                Some(Drag { from: pos2(ax, ay), to: pos2(bx, by), long: ms / 1000.0, landed: false, lifted: false })
+            };
+            self.drag = Some((d.split('+').filter_map(one).collect(), Instant::now()));
             self.next = Instant::now();
         } else if let Some(m) = s.strip_prefix("mouse:") {
             let n: Vec<f32> = m.split(':').filter_map(|n| n.parse().ok()).collect();

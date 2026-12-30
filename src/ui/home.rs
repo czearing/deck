@@ -188,21 +188,21 @@ impl App {
         let width = area.width() - GUTTER * 2.0;
         let touch = ui.interact(area, Id::new("home"), Sense::click_and_drag());
         let pointer = touch.hover_pos().or(touch.interact_pointer_pos());
-        let mut by = if touch.hovered() { ui.input(|i| i.smooth_scroll_delta) } else { Vec2::ZERO };
-        let pan = touch::pan(ui.ctx(), &touch);
-        by += pan.by;
+        let wheel = if touch.hovered() { ui.input(|i| i.smooth_scroll_delta) } else { Vec2::ZERO };
+        let (y, browsing) = (self.home.y, matches!(self.view, View::Grid));
+        let row = |at: Pos2| ((at.y - area.top() + y) / ROW) as usize;
+        let pan = touch::pan(ui.ctx(), &touch, |at| browsing.then(|| row(at)));
         let max = (self.home.rows.len() as f32 * ROW - area.height()).max(0.0);
         self.home.size = vec2(width, area.height());
-        if by != Vec2::ZERO {
+        if wheel != Vec2::ZERO || pan.moved() {
             self.home.follow = false;
-            if by.y.abs() >= by.x.abs() {
-                touch::push(ui.ctx(), &mut self.home.y, by.y, max);
-            } else if let Some(at) = if pan.by.x != 0.0 { Some(pan.from) } else { pointer } {
-                let i = ((at.y - area.top() + self.home.y) / ROW) as usize;
+            let (down, aside) = if wheel.y.abs() >= wheel.x.abs() { (wheel.y, None) } else { (0.0, pointer.map(row)) };
+            pan.push(ui.ctx(), None, &mut self.home.y, down, max);
+            for i in pan.rows().chain(aside) {
                 if let Some(r) = self.home.rows.get_mut(i) {
                     let end = ((r.last() + 1) as f32 * step - GAP - width).max(0.0);
                     r.loose = true;
-                    touch::push(ui.ctx(), &mut r.x, by.x, end);
+                    pan.push(ui.ctx(), Some(i), &mut r.x, if aside == Some(i) { wheel.x } else { 0.0 }, end);
                 }
             }
         }
@@ -219,7 +219,6 @@ impl App {
 
         let first = (self.home.y / ROW) as usize;
         let last = (((self.home.y + area.height()) / ROW) as usize + 1).min(self.home.rows.len());
-        let browsing = matches!(self.view, View::Grid);
         let mut hit = None;
         for i in first..last {
             let on = i == self.home.at;
