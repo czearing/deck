@@ -65,7 +65,8 @@ struct Pads {
     since: Option<Instant>,
 }
 
-/// How long presses are ignored for after that: they were meant for the game that just closed.
+/// How long a controller's presses are ignored for after that: they were meant for the game that just closed. Keys only
+/// ever come to the app in front.
 const QUIET: Duration = Duration::from_millis(350);
 
 /// Seconds before a held direction repeats, and between repeats.
@@ -260,10 +261,9 @@ impl Input {
     pub fn acts(&mut self, ctx: &egui::Context, typing: bool) -> Vec<Act> {
         let mut out = Vec::new();
         let mut desk = false;
-        let quiet = self.pads.lock().unwrap().since.is_some_and(|t| t.elapsed() <= QUIET);
         ctx.input(|i| {
             for e in &i.events {
-                if let (false, egui::Event::Key { key, pressed: true, repeat, .. }) = (quiet, e) {
+                if let egui::Event::Key { key, pressed: true, repeat, .. } = e {
                     desk = true;
                     let act = KEYS.iter().find(|k| k.0 == *key).map(|k| k.1);
                     // Held keys repeat here as buttons do: the system's own repeats come unevenly.

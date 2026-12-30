@@ -233,6 +233,10 @@ impl App {
         }
         let Some(v) = &mut w.view else { return };
         v.fit(ctx);
+        // Coming back to the window gives Deck the keys, which are the page's.
+        if w.shown && ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) {
+            v.show();
+        }
         let own = w.page.split('?').next().unwrap_or_default();
         while let Ok(news) = w.news.try_recv() {
             match news {
