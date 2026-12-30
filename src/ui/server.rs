@@ -177,12 +177,12 @@ impl App {
             }
             Look(_) => {
                 p.rect_filled(full, 0.0, Color32::from_black_alpha(170));
-                ui.interact(full, Id::new("shade"), Sense::click());
+                ui.interact(full, Id::new("shade"), Sense::click_and_drag());
                 centered(&p, full, "Looking for your server…", bold(18.0), TEXT);
             }
             Allow { name, code, url, qr, .. } => {
                 p.rect_filled(full, 0.0, Color32::from_black_alpha(170));
-                ui.interact(full, Id::new("shade"), Sense::click());
+                ui.interact(full, Id::new("shade"), Sense::click_and_drag());
                 let panel = Rect::from_center_size(full.center(), vec2((full.width() - 40.0).min(720.0), 304.0));
                 p.rect(panel, 16.0, SURFACE, Stroke::new(1.0, SURFACE_3), StrokeKind::Inside);
                 let white = Rect::from_min_size(panel.min + Vec2::splat(28.0), Vec2::splat(248.0));

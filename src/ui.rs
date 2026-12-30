@@ -9,6 +9,7 @@ pub mod play;
 mod running;
 mod server;
 mod stream;
+mod touch;
 mod work;
 
 use crate::art::{Art, Size};
@@ -126,7 +127,7 @@ const SHELVES: [Shelf; 4] = [Shelf::Home, Shelf::All, Shelf::Recent, Shelf::Favo
 enum View {
     Grid,
     Game(Box<Page>),
-    Filter { facet: usize, at: usize, top: f32 },
+    Filter { facet: usize, at: usize, top: f32, follow: bool },
     Search(keyboard::Board),
     Power(usize),
     Settings(menu::Settings),
@@ -191,6 +192,8 @@ pub struct App {
     cols: usize,
     top: f32,
     follow: bool,
+    /// How tall a row of the grid is, and how much of them is in sight.
+    sight: (f32, f32),
     /// How much of the way to what's selected things move in this frame.
     pace: f32,
     mark: Option<Mark>,
@@ -463,6 +466,7 @@ impl App {
             cols: 1,
             top: 0.0,
             follow: true,
+            sight: (1.0, 0.0),
             pace: 1.0,
             mark: None,
             trail: Vec::new(),
@@ -646,6 +650,14 @@ impl App {
         }
     }
 
+    /// Counts what's in the filters again, right away for one that's open.
+    fn recount(&mut self) {
+        self.facets.clear();
+        if let View::Filter { facet, .. } = self.view {
+            self.want_facet(facet);
+        }
+    }
+
     fn hear(&mut self) {
         while let Ok(t) = self.told.try_recv() {
             match t {
@@ -668,17 +680,14 @@ impl App {
                 Told::Folders(at, all) => self.sought(at, all),
                 Told::Changed => {
                     self.rows.clear();
-                    self.facets.clear();
+                    self.recount();
                     if let View::Game(page) = &self.view {
                         self.refresh(page.g.id);
-                    }
-                    if let View::Filter { facet, .. } = self.view {
-                        self.want_facet(facet);
                     }
                     self.relist();
                 }
                 Told::Net => {
-                    self.facets.clear();
+                    self.recount();
                     self.listed = false;
                     self.relist();
                     if let View::Game(page) = &self.view {
@@ -700,7 +709,7 @@ impl App {
                         Ok(true) => {
                             let name = db::games(&self.db, &[id]).ok().and_then(|mut v| v.pop()).map(|g| g.title);
                             self.say(format!("{} is ready to play", name.unwrap_or_default()));
-                            self.facets.clear();
+                            self.recount();
                             self.relist();
                         }
                         Ok(false) => self.say("Download stopped"),
@@ -729,7 +738,12 @@ impl App {
                             m.1 = db::detail(&self.db, g).unwrap_or_default();
                         }
                     }
-                    self.facets.remove(&Facet::Rating);
+                    // One being looked at stays until its new counts come.
+                    if matches!(self.view, View::Filter { facet, .. } if Facet::ALL[facet] == Facet::Rating) {
+                        let _ = self.ask.send(Ask::Facet(Facet::Rating));
+                    } else {
+                        self.facets.remove(&Facet::Rating);
+                    }
                 }
             }
         }
@@ -898,7 +912,7 @@ impl App {
                 let page = page.clone();
                 self.act_game(a, page);
             }
-            View::Filter { facet, at, top } => self.act_filter(a, facet, at, top),
+            View::Filter { facet, at, top, .. } => self.act_filter(a, facet, at, top),
         }
     }
 
@@ -923,7 +937,7 @@ impl App {
             Act::Back | Act::Filter => return self.view = View::Grid,
             _ => {}
         }
-        self.view = View::Filter { facet, at, top };
+        self.view = View::Filter { facet, at, top, follow: true };
     }
 
     /// Narrows to a tag, replacing any of its kind. From a game's page it starts afresh.
@@ -936,9 +950,26 @@ impl App {
         self.show(q);
     }
 
+    /// Selects something in sight after scrolling by hand. True if that wasn't so already.
+    fn near(&mut self) -> bool {
+        if self.at_home() {
+            return self.home.near();
+        }
+        if self.follow || self.ids.is_empty() {
+            return false;
+        }
+        let (row, (h, long)) = (self.at / self.cols, self.sight);
+        let to = touch::near(row, (self.ids.len() - 1) / self.cols, h, 12.0, self.top, long);
+        self.select(to * self.cols + self.at % self.cols);
+        to != row
+    }
+
     fn act_grid(&mut self, a: Act) {
         let (cols, last) = (self.cols, self.ids.len().saturating_sub(1));
         let step = 1 + self.input.run as usize / 14;
+        if matches!(a, Act::Up | Act::Down | Act::Left | Act::Right | Act::PrevLetter | Act::NextLetter | Act::Ok | Act::Favorite) && self.near() {
+            return;
+        }
         match a {
             Act::Up | Act::Down | Act::Left | Act::Right | Act::PrevLetter | Act::NextLetter | Act::Ok if self.at_home() => {
                 self.act_home(a)
@@ -960,7 +991,7 @@ impl App {
                 }
             }
             Act::Filter => {
-                self.view = View::Filter { facet: 0, at: self.query.sort(), top: 0.0 };
+                self.view = View::Filter { facet: 0, at: self.query.sort(), top: 0.0, follow: true };
                 self.want_facet(0);
             }
             Act::PrevShelf | Act::NextShelf => {
@@ -1006,6 +1037,9 @@ impl App {
         self.wait(&mut acts);
         if !acts.is_empty() || ctx.input(|i| i.pointer.any_down() || i.smooth_scroll_delta != Vec2::ZERO) {
             self.touched = Some(Instant::now());
+        }
+        if !acts.is_empty() {
+            touch::stop(ctx);
         }
         for a in acts {
             self.act(a, ctx);
@@ -1204,14 +1238,15 @@ impl App {
         let w = (width - GAP * (self.cols - 1) as f32) / self.cols as f32;
         let h = w + 64.0;
         let rows = self.ids.len().div_ceil(self.cols);
+        self.sight = (h, clear.height());
         let max = (rows as f32 * h - clear.height() + 12.0).max(0.0);
 
         let drag = ui.interact(area, Id::new("grid"), Sense::click_and_drag());
         let wheel = if drag.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
-        let by = wheel + if drag.dragged() { drag.drag_delta().y } else { 0.0 };
+        let by = wheel + touch::pan(ui.ctx(), &drag).by.y;
         if by != 0.0 {
             self.follow = false;
-            self.top -= by;
+            touch::push(ui.ctx(), &mut self.top, by, max);
             if typing {
                 self.view = View::Grid;
             }
@@ -1255,7 +1290,7 @@ impl App {
             let min = pos2(area.left() + GUTTER + c as f32 * (w + GAP), area.top() + 12.0 + (r as f32 * h - home::whole(to, ui)));
             self.point(&p, ("grid", self.asked), Rect::from_min_size(min, Vec2::splat(w)), 8.0, self.follow);
         }
-        if let (true, Some(at)) = (drag.clicked(), drag.interact_pointer_pos()) {
+        if let (true, Some(at)) = (drag.clicked() && !touch::caught(ui.ctx()), drag.interact_pointer_pos()) {
             if typing {
                 self.view = View::Grid;
             }
@@ -1327,9 +1362,9 @@ impl App {
     }
 
     fn filter(&mut self, ui: &mut Ui, full: Rect) {
-        let View::Filter { mut facet, mut at, mut top } = self.view else { return };
+        let View::Filter { mut facet, mut at, mut top, mut follow } = self.view else { return };
         let p = ui.painter().clone();
-        let shade = ui.interact(full, Id::new("shade"), Sense::click());
+        let shade = ui.interact(full, Id::new("shade"), Sense::click_and_drag());
         p.rect_filled(full, 0.0, Color32::from_black_alpha(150));
         let panel = Rect::from_min_max(pos2(full.right() - 560.0, full.top()), full.max);
         p.rect_filled(panel, 0.0, SURFACE);
@@ -1341,20 +1376,30 @@ impl App {
             }
             line(&p, r.min + vec2(14.0, 11.0), f.label(), bold(15.0), if i == facet { TEXT } else { TEXT_2 }, 130.0);
             if ui.interact(r, Id::new(("facet", i)), Sense::click()).clicked() {
-                (facet, at, top) = (i, if i == 0 { self.query.sort() } else { 0 }, 0.0);
+                (facet, at, top, follow) = (i, if i == 0 { self.query.sort() } else { 0 }, 0.0, true);
                 self.want_facet(i);
             }
         }
         const H: f32 = 44.0;
         let list = Rect::from_min_max(panel.min + vec2(180.0, 16.0), panel.max - vec2(14.0, FOOT));
         let q = p.with_clip_rect(list);
+        let f = Facet::ALL[facet];
+        let end = (self.facets.get(&f).map_or(0, Vec::len) as f32 * H + 12.0 - list.height()).max(0.0);
+        let pan = touch::pan(ui.ctx(), &shade);
+        let wheel = if ui.rect_contains_pointer(list) { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let by = wheel + if list.contains(pan.from) { pan.by.y } else { 0.0 };
+        if by != 0.0 {
+            follow = false;
+            touch::push(ui.ctx(), &mut top, by, end);
+            let last = self.facets.get(&f).map_or(0, |v| v.len().saturating_sub(1));
+            at = touch::near(at, last, H, 4.0, top - 8.0, list.height());
+        }
         let y = at as f32 * H;
-        let to = top.clamp((y + H * 2.0 - list.height()).max(0.0), (y - H).max(0.0).max(y + H * 2.0 - list.height()));
+        let to = if !follow { top } else { top.clamp((y + H * 2.0 - list.height()).max(0.0), (y - H).max(0.0).max(y + H * 2.0 - list.height())) };
         top += (to - top) * 0.4;
         if (to - top).abs() > 0.5 {
             ui.ctx().request_repaint();
         }
-        let f = Facet::ALL[facet];
         if let Some(values) = self.facets.get(&f) {
             let from = (top / H) as usize;
             for (i, (v, n)) in values.iter().enumerate().skip(from).take((list.height() / H) as usize + 2) {
@@ -1371,7 +1416,7 @@ impl App {
                     _ => commas(*n as usize),
                 };
                 q.text(r.right_center() - vec2(14.0, 0.0), Align2::RIGHT_CENTER, n, plain(13.0), TEXT_3);
-                if ui.interact(r.intersect(list), Id::new(("value", i)), Sense::click()).clicked() {
+                if ui.interact(r.intersect(list), Id::new(("value", i)), Sense::click()).clicked() && !touch::caught(ui.ctx()) {
                     pick = Some((f, v.clone()));
                 }
             }
@@ -1379,7 +1424,7 @@ impl App {
                 q.text(list.center(), Align2::CENTER_CENTER, "Nothing here yet", plain(14.0), TEXT_3);
             }
         }
-        self.view = View::Filter { facet, at, top };
+        self.view = View::Filter { facet, at, top, follow };
         if let Some(t) = pick {
             self.tagged(t);
         } else if shade.clicked() && shade.interact_pointer_pos().is_some_and(|c| !panel.contains(c)) {
@@ -1472,7 +1517,7 @@ impl eframe::App for App {
 
     #[cfg(feature = "script")]
     fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
-        raw.events.extend(self.script.press.drain(..));
+        raw.events.extend(self.script.pressed());
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {

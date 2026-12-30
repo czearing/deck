@@ -622,7 +622,7 @@ impl App {
     /// Everything a screen of its own to type on shows: what it's for, what's written and the keyboard.
     pub(super) fn draw_entry(&mut self, ui: &mut Ui, full: Rect, title: &str, note: &str) {
         let p = ui.painter().clone();
-        let shade = ui.interact(full, Id::new("shade"), Sense::click());
+        let shade = ui.interact(full, Id::new("shade"), Sense::click_and_drag());
         p.rect_filled(full, 0.0, Color32::from_black_alpha(220));
         let r = area(full);
         let field = Rect::from_min_size(r.min - vec2(0.0, 68.0), vec2(r.width(), 52.0));

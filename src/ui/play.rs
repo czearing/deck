@@ -896,7 +896,7 @@ fn colors(f: &libretro::Frame) -> Vec<Color32> {
 impl eframe::App for Player {
     #[cfg(feature = "script")]
     fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
-        raw.events.append(&mut self.script.press);
+        raw.events.extend(self.script.pressed());
     }
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {

@@ -1,6 +1,6 @@
 //! Plays back steps from DECK_SCRIPT and saves screenshots, for checking the app without hands: `--features script`.
 use crate::input::Act;
-use eframe::egui::{pos2, vec2, Context, Event, Key, MouseWheelUnit, PointerButton, TouchDeviceId, TouchId, TouchPhase, ViewportCommand};
+use eframe::egui::{pos2, vec2, Context, Pos2, Event, Key, MouseWheelUnit, PointerButton, TouchDeviceId, TouchId, TouchPhase, ViewportCommand};
 use std::time::{Duration, Instant};
 
 pub struct Script {
@@ -10,7 +10,9 @@ pub struct Script {
     frames: Vec<f32>,
     /// Seconds each frame took to work out and draw, without waiting for the screen.
     pub work: Vec<f32>,
-    pub press: Vec<Event>,
+    press: Vec<Event>,
+    /// A finger on its way: from, to, since when, for how long, and whether it has landed.
+    drag: Option<(Pos2, Pos2, Instant, f32, bool)>,
     /// What a controller is holding, until when.
     hold: Option<(Act, Instant)>,
     /// Where the page and the highlight were in each frame.
@@ -21,13 +23,32 @@ impl Default for Script {
     fn default() -> Self {
         let s = std::env::var("DECK_SCRIPT").unwrap_or_default();
         let steps: Vec<String> = s.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect();
-        Script { steps: steps.into_iter(), next: Instant::now() + Duration::from_secs(2), shot: None, frames: vec![], work: vec![], press: vec![], hold: None, track: vec![] }
+        Script { steps: steps.into_iter(), next: Instant::now() + Duration::from_secs(2), shot: None, frames: vec![], work: vec![], press: vec![], drag: None, hold: None, track: vec![] }
     }
 }
 
 impl Script {
     pub fn held(&self) -> Option<Act> {
         self.hold.filter(|h| Instant::now() < h.1).map(|h| h.0)
+    }
+
+    /// What happened since the last frame.
+    pub fn pressed(&mut self) -> Vec<Event> {
+        if let Some((from, to, since, long, landed)) = &mut self.drag {
+            let part = (since.elapsed().as_secs_f32() / *long).min(1.0);
+            let pos = *from + (*to - *from) * part;
+            let touch = |phase| Event::Touch { device_id: TouchDeviceId(1), id: TouchId(0), phase, pos, force: None };
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            if !std::mem::replace(landed, true) {
+                self.press.extend([touch(TouchPhase::Start), Event::PointerMoved(pos), button(true)]);
+            } else if part < 1.0 {
+                self.press.extend([touch(TouchPhase::Move), Event::PointerMoved(pos)]);
+            } else {
+                self.press.extend([touch(TouchPhase::End), button(false), Event::PointerGone]);
+                self.drag = None;
+            }
+        }
+        std::mem::take(&mut self.press)
     }
 
     pub fn step(&mut self, ctx: &Context) -> Vec<Act> {
@@ -42,7 +63,7 @@ impl Script {
                 }
             }
         }
-        if Instant::now() < self.next || self.shot.is_some() {
+        if Instant::now() < self.next || self.shot.is_some() || self.drag.is_some() {
             return vec![];
         }
         self.next = Instant::now() + Duration::from_millis(120);
@@ -74,6 +95,16 @@ impl Script {
                 self.press.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() });
                 self.press.extend((!pressed).then_some(Event::PointerGone));
             }
+        } else if let Some(d) = s.strip_prefix("drag:") {
+            // drag:<x>:<y>:<x>:<y>:<ms>, with a finger. The next step comes as it lifts.
+            let n: Vec<f32> = d.split(':').filter_map(|n| n.parse().ok()).collect();
+            let [ax, ay, bx, by, ms] = n[..] else { return vec![] };
+            self.drag = Some((pos2(ax, ay), pos2(bx, by), Instant::now(), ms / 1000.0, false));
+            self.next = Instant::now();
+        } else if let Some(m) = s.strip_prefix("mouse:") {
+            let n: Vec<f32> = m.split(':').filter_map(|n| n.parse().ok()).collect();
+            let [x, y] = n[..] else { return vec![] };
+            self.press = vec![Event::PointerMoved(pos2(x, y))];
         } else if let Some(y) = s.strip_prefix("wheel:").and_then(|y| y.parse().ok()) {
             // Straight away, so a shot right after shows the frame it moves in.
             self.next = Instant::now();

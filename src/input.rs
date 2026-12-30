@@ -77,6 +77,8 @@ const SLACK: f64 = 0.04;
 
 /// Keys and mouse moves this soon after a button come from a program that turns the controller into them.
 const ECHO: Duration = Duration::from_millis(150);
+/// Windows moves the mouse to where a finger was, some time after it lifts, and clicks there after a long press.
+const WAKE: Duration = Duration::from_millis(1500);
 
 pub struct Input {
     pads: Arc<Mutex<Pads>>,
@@ -93,6 +95,9 @@ pub struct Input {
     /// Something has been used, so a controller being there no longer decides the hints.
     chosen: bool,
     pressed: Option<Instant>,
+    /// A controller has been there, even if it's gone quiet.
+    seen: bool,
+    touched: Option<Instant>,
     /// Held by a script, as if by a controller.
     #[cfg(feature = "script")]
     pub fake: (Option<Act>, Option<Act>),
@@ -229,7 +234,7 @@ impl Input {
         let (share, awake, ctx) = (pads.clone(), focused.clone(), ctx.clone());
         let thread = std::thread::spawn(move || follow(&share, &awake, || ctx.request_repaint()));
         let thread = thread.thread().clone();
-        Input { pads, focused, thread, next: None, until: 0.0, run: 0, pad: false, chosen: false, pressed: None, #[cfg(feature = "script")] fake: (None, None) }
+        Input { pads, focused, thread, next: None, until: 0.0, run: 0, pad: false, chosen: false, pressed: None, seen: false, touched: None, #[cfg(feature = "script")] fake: (None, None) }
     }
 
     pub fn focus(&mut self, on: bool) {
@@ -243,9 +248,16 @@ impl Input {
     }
 
     /// Shows hints for what was used last, from this frame on.
-    fn used(&mut self, desk: bool, pad: bool, connected: bool) {
-        if pad {
-            (self.pad, self.chosen, self.pressed) = (true, true, Some(Instant::now()));
+    fn used(&mut self, desk: bool, pad: bool, touch: bool, connected: bool) {
+        self.seen |= connected || pad;
+        if touch {
+            self.touched = Some(Instant::now());
+        }
+        if pad || touch && self.seen {
+            (self.pad, self.chosen) = (true, true);
+            if pad {
+                self.pressed = Some(Instant::now());
+            }
         } else if desk && self.pressed.is_none_or(|t| t.elapsed() > ECHO) {
             (self.pad, self.chosen) = (false, true);
         } else if !self.chosen {
@@ -260,12 +272,14 @@ impl Input {
     /// deleting.
     pub fn acts(&mut self, ctx: &egui::Context, typing: bool) -> Vec<Act> {
         let mut out = Vec::new();
-        let mut desk = false;
+        let (mut desk, mut touch) = (false, false);
+        let wake = self.touched.is_some_and(|t| t.elapsed() < WAKE);
         ctx.input(|i| {
             for e in &i.events {
                 if let egui::Event::Key { key, pressed: true, repeat, .. } = e {
-                    desk = true;
                     let act = KEYS.iter().find(|k| k.0 == *key).map(|k| k.1);
+                    // A handheld's own buttons can come as arrows, Enter and the like.
+                    desk |= act.is_none() || !(self.seen && self.touched.is_some());
                     // Held keys repeat here as buttons do: the system's own repeats come unevenly.
                     if *repeat {
                         continue;
@@ -278,9 +292,9 @@ impl Input {
                     }
                 }
             }
-            // Touches also move the pointer, and say nothing about keys or buttons.
-            let touch = i.any_touches() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
-            desk |= !touch && (i.pointer.delta().length() > 2.0 || i.pointer.any_pressed() || i.raw_scroll_delta != egui::Vec2::ZERO);
+            // Touches also move the pointer. They're how a handheld is held, so they go with its buttons.
+            touch = i.any_touches() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+            desk |= !touch && !wake && (i.pointer.delta().length() > 2.0 || i.pointer.any_pressed() || i.raw_scroll_delta != egui::Vec2::ZERO);
         });
         #[allow(unused_mut)]
         let (mut taps, mut held, connected) = {
@@ -295,7 +309,7 @@ impl Input {
             self.fake.1 = now;
         }
         let keys = |a: &Act| KEYS.iter().any(|k| k.1 == *a && ctx.input(|i| i.key_down(k.0)));
-        self.used(desk, !taps.is_empty() || (self.pad && !held.is_empty()), connected);
+        self.used(desk, !taps.is_empty() || (self.pad && !held.is_empty()), touch, connected);
         let now = ctx.input(|i| i.time);
         let pads = out.len();
         out.extend(taps);

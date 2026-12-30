@@ -56,6 +56,10 @@ pub struct Page {
     end: f32,
     x: [f32; 3],
     follow: bool,
+    /// The first place in sight in each row that has one.
+    seen: Vec<(usize, usize)>,
+    /// What's selected was scrolled out of sight.
+    lost: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -273,7 +277,7 @@ impl App {
         }
         let awake = crate::running::awake(&self.data, g.steam().unwrap_or(&g.path));
         let versions = versions::of(&self.db, g.id).unwrap_or_default().into();
-        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: crate::server::get(&self.data).is_some(), g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, read: 0.0, end: f32::INFINITY, x: [0.0; 3], follow: true }));
+        self.view = View::Game(Box::new(Page { running: self.is_running(g.id), awake, server: crate::server::get(&self.data).is_some(), g, more, versions, like: Rc::default(), from, at: (0, 0), over: Over::No, sure: false, y: 0.0, read: 0.0, end: f32::INFINITY, x: [0.0; 3], follow: true, seen: vec![], lost: false }));
     }
 
     /// Plays a game that's here or on the server, and downloads any other.
@@ -477,11 +481,19 @@ impl App {
         }
         let rows = page.spots();
         let (row, col) = page.at;
+        let seen = |row| page.seen.iter().find(|s| s.0 == row).copied();
+        if page.lost && !matches!(a, Act::Back | Act::Favorite) {
+            if let Some(at) = seen(row).or(page.seen.first().copied()) {
+                (page.at, page.lost) = (at, false);
+                self.view = View::Game(page);
+                return;
+            }
+        }
         match a {
             Act::Left => page.at.1 = col.saturating_sub(1),
             Act::Right => page.at.1 = (col + 1).min(rows[row].len() - 1),
-            Act::Up if row > 0 => page.at = (row - 1, 0),
-            Act::Down if row + 1 < rows.len() => page.at = (row + 1, 0),
+            Act::Up if row > 0 => page.at = seen(row - 1).unwrap_or((row - 1, 0)),
+            Act::Down if row + 1 < rows.len() => page.at = seen(row + 1).unwrap_or((row + 1, 0)),
             Act::Ok => return self.press(rows[row][col].clone(), page),
             Act::Favorite => return self.press(Spot::Fav, page),
             Act::Back => return self.back_from(page.from),
@@ -593,7 +605,7 @@ impl App {
                 self.open_from(page.like[i].clone(), from);
             }
             Spot::Shot(i) => {
-                page.over = Over::Shot(i);
+                (page.over, page.read) = (Over::Shot(i), 0.0);
                 self.view = View::Game(page);
             }
         }
@@ -613,15 +625,21 @@ impl App {
         let rows = page.spots();
         let on = page.spot().filter(|_| page.over == Over::No);
         let mut hit = None;
+        // The first of each row in sight.
+        let mut seen: Vec<Spot> = vec![];
         // The selected spot and how round it is.
         let mut mark: Option<(Rect, f32)> = None;
         let view = Rect::from_min_max(full.min, full.max - vec2(0.0, FOOT));
         let p = ui.painter().with_clip_rect(view);
         let touch = ui.interact(view, Id::new("page"), Sense::click_and_drag());
+        let whole = |r: Rect| view.expand(1.0).contains_rect(r);
+        let mut pan = touch::Pan::default();
         if page.over == Over::No {
-            let by = ui.input(|i| i.smooth_scroll_delta.y) + if touch.dragged() { touch.drag_delta().y } else { 0.0 };
-            if by != 0.0 {
-                (page.follow, page.y) = (false, (page.y - by).clamp(0.0, page.end));
+            pan = touch::pan(ui.ctx(), &touch);
+            let by = ui.input(|i| i.smooth_scroll_delta.y) + pan.by.y;
+            if by != 0.0 || pan.by.x != 0.0 {
+                page.follow = false;
+                touch::push(ui.ctx(), &mut page.y, by, page.end);
             }
         }
         p.rect_filled(full, 0.0, BG);
@@ -755,7 +773,8 @@ impl App {
             y = titled(y, "Screenshots", "");
             let at = if let Some(Spot::Shot(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), SHOT.y));
-            for (i, r, ends) in self.strip(ui, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
+            for (i, r, ends) in self.strip(ui, pan, strip, count, SHOT.x, at.filter(|_| page.follow), &mut page.x[1]) {
+                seen.extend(whole(r).then_some(Spot::Shot(i)));
                 p.rect_filled(r, 8.0, SURFACE_2);
                 if let Some(t) = self.art.get(&page.more.shots[i], Size::Shot) {
                     let shape = epaint::RectShape::filled(r, 8.0, Color32::WHITE);
@@ -784,7 +803,8 @@ impl App {
             y = titled(y, "Reviews", &note);
             let at = if let Some(Spot::Review(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), CARD.y));
-            for (i, r, ends) in self.strip(ui, strip, count, CARD.x, at.filter(|_| page.follow), &mut page.x[0]) {
+            for (i, r, ends) in self.strip(ui, pan, strip, count, CARD.x, at.filter(|_| page.follow), &mut page.x[0]) {
+                seen.extend(whole(r).then_some(Spot::Review(i)));
                 self.review(&p, r, &page.more.reviews[i]);
                 if at == Some(i) {
                     mark = Some((ends, 12.0));
@@ -809,7 +829,8 @@ impl App {
             y = titled(y, "More like this", "");
             let at = if let Some(Spot::Like(i)) = on { Some(i) } else { None };
             let strip = Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), TILE + 48.0));
-            for (i, r, ends) in self.strip(ui, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
+            for (i, r, ends) in self.strip(ui, pan, strip, count, TILE, at.filter(|_| page.follow), &mut page.x[2]) {
+                seen.extend(whole(r).then_some(Spot::Like(i)));
                 self.tile(&p, &page.like[i], r.min, TILE, true);
                 if at == Some(i) {
                     mark = Some((Rect::from_min_size(ends.min, Vec2::splat(TILE)), 8.0));
@@ -838,6 +859,7 @@ impl App {
             p.rect_filled(r, r.height() / 2.0, SURFACE_3);
             p.galley(r.center() - t.size() / 2.0, t, TEXT);
             let s = Spot::Tag(f, v);
+            seen.extend(whole(r).then(|| s.clone()));
             if on.as_ref() == Some(&s) {
                 mark = Some((r, r.height() / 2.0));
             }
@@ -865,25 +887,40 @@ impl App {
             self.point(&p, ("page", g.id as u64), r, round, page.follow);
         }
         (page.y, page.end) = (page.y.clamp(0.0, end), end);
+        if page.over == Over::No {
+            page.seen = rows.iter().enumerate().filter_map(|(n, r)| Some((n, r.iter().position(|s| seen.contains(s))?))).collect();
+            page.lost = !page.follow && !mark.is_some_and(|m| view.contains(m.0.center()));
+        }
         if let View::Game(p) = &mut self.view {
             (p.y, p.end, p.x, p.follow) = (page.y, page.end, page.x, page.follow);
+            (p.seen, p.lost) = (page.seen.clone(), page.lost);
         }
         if page.over != Over::No {
             hit = None;
             self.over(ui, full, &page);
         }
+        if touch::caught(ui.ctx()) {
+            hit = None;
+        }
         if let Some(s) = hit {
+            // The controller goes on from what was touched.
+            let at = rows.iter().enumerate().find_map(|(n, r)| Some((n, r.iter().position(|x| *x == s)?)));
+            page.at = at.unwrap_or(page.at);
             self.press(s, page);
         }
     }
 
     /// The places of a row's cards that are in sight, now and once it has stopped, keeping card `at` there.
-    fn strip(&self, ui: &Ui, r: Rect, count: usize, w: f32, at: Option<usize>, x: &mut f32) -> Vec<(usize, Rect, Rect)> {
+    #[allow(clippy::too_many_arguments)]
+    fn strip(&self, ui: &Ui, pan: touch::Pan, r: Rect, count: usize, w: f32, at: Option<usize>, x: &mut f32) -> Vec<(usize, Rect, Rect)> {
         const GAP: f32 = 16.0;
         let width = r.width() - GUTTER * 2.0;
         let end = (count as f32 * (w + GAP) - GAP - width).max(0.0);
         if ui.rect_contains_pointer(r) {
             *x -= ui.input(|i| i.smooth_scroll_delta.x);
+        }
+        if r.contains(pan.from) {
+            touch::push(ui.ctx(), x, pan.by.x, end);
         }
         *x = x.clamp(0.0, end);
         let mut stop = *x;
@@ -1004,13 +1041,32 @@ impl App {
         let p = ui.painter().clone();
         let (mut over, mut read) = (page.over.clone(), page.read);
         let tap = ui.interact(full, Id::new("over"), Sense::click_and_drag());
+        let pan = touch::pan(ui.ctx(), &tap);
         p.rect_filled(full, 0.0, if matches!(over, Over::Shot(_)) { Color32::from_black_alpha(245) } else { BG });
         match &mut over {
             Over::Shot(i) => {
-                let small = self.art.get(&page.more.shots[*i], Size::Shot);
-                if let Some(t) = self.art.get(&page.more.shots[*i], Size::Full).or(small) {
-                    let area = Rect::from_min_max(full.min + vec2(20.0, 20.0), full.max - vec2(20.0, FOOT + 14.0));
-                    image(&p, &t, fit(area, t.size_vec2()), 6.0);
+                // How far it's been swiped aside, with the next one coming in after it.
+                let (n, wide) = (page.more.shots.len(), full.width());
+                if pan.held && n > 1 {
+                    read = (read + pan.by.x).clamp(-wide, wide);
+                } else {
+                    if let Some(speed) = pan.thrown {
+                        touch::stop(ui.ctx());
+                        let far = if speed.abs() > 300.0 { speed } else if read.abs() > wide * 0.3 { read } else { 0.0 };
+                        if n > 1 && far * read > 0.0 {
+                            *i = if far < 0.0 { (*i + 1) % n } else { (*i + n - 1) % n };
+                            read -= wide * far.signum();
+                        }
+                    }
+                    home::glide(&mut read, 0.0, self.pace, ui.ctx());
+                }
+                let area = Rect::from_min_max(full.min + vec2(20.0, 20.0), full.max - vec2(20.0, FOOT + 14.0));
+                let beside = if read < 0.0 { Some(((*i + 1) % n, read + wide)) } else { Some(((*i + n - 1) % n, read - wide)) };
+                for (i, x) in [Some((*i, read)), beside.filter(|_| read != 0.0)].into_iter().flatten() {
+                    let small = self.art.get(&page.more.shots[i], Size::Shot);
+                    if let Some(t) = self.art.get(&page.more.shots[i], Size::Full).or(small) {
+                        image(&p, &t, fit(area, t.size_vec2()).translate(vec2(x, 0.0)), 6.0);
+                    }
                 }
             }
             Over::Read(which, y) => {
@@ -1029,19 +1085,25 @@ impl App {
                     }
                 };
                 let g = p.layout(text, plain(17.0), TEXT, size.x);
-                let by = ui.input(|i| i.smooth_scroll_delta.y) + if tap.dragged() { tap.drag_delta().y } else { 0.0 };
+                let by = ui.input(|i| i.smooth_scroll_delta.y) + pan.by.y;
                 let end = (g.size().y - size.y).max(0.0);
-                *y = (*y - by).clamp(0.0, end);
+                *y = y.clamp(0.0, end);
+                touch::push(ui.ctx(), y, by, end);
                 read = (read - by).clamp(0.0, end);
                 home::glide(&mut read, *y, self.pace, ui.ctx());
                 p.with_clip_rect(area).galley(area.min - vec2(0.0, home::whole(read, ui)), g, TEXT);
             }
             _ => {}
         }
-        if tap.clicked() {
+        if tap.clicked() && !touch::caught(ui.ctx()) {
             over = Over::No;
         }
         if let View::Game(p) = &mut self.view {
+            if let (Over::Shot(was), Over::Shot(i)) = (&p.over, &over) {
+                if was != i {
+                    p.at.1 = *i;
+                }
+            }
             (p.over, p.read) = (over, read);
         }
     }

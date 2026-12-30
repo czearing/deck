@@ -51,7 +51,7 @@ pub(super) fn menu(ui: &mut Ui, full: Rect, title: &str, rows: &[Row], at: usize
     const SIDE: f32 = 18.0;
     const NAME: f32 = 52.0;
     let p = ui.painter().clone();
-    let shade = ui.interact(full, Id::new("shade"), Sense::click());
+    let shade = ui.interact(full, Id::new("shade"), Sense::click_and_drag());
     p.rect_filled(full, 0.0, Color32::from_black_alpha(130));
     let size = |text: &str, font| p.layout_no_wrap(text.to_string(), font, TEXT).size().x;
     let end = |r: &Row| match &r.end {
@@ -60,7 +60,7 @@ pub(super) fn menu(ui: &mut Ui, full: Rect, title: &str, rows: &[Row], at: usize
         End::Switch(_) => 60.0,
         End::Opens => 34.0,
     };
-    // As wide as its longest row, and no taller than the screen: past that it moves with the selection.
+    // As wide as its longest row, and no taller than the screen: past that it moves with the selection or a finger.
     let widest = rows.iter().map(|r| NAME + size(&r.name, bold(15.0)) + end(r) + SIDE).fold(size(title, bold(17.0)) + SIDE * 2.0, f32::max);
     let wide = (widest.ceil() + 1.0).clamp(360.0, (full.width() - 120.0).clamp(360.0, 720.0));
     let head = if title.is_empty() { 0.0 } else { 46.0 };
@@ -72,9 +72,26 @@ pub(super) fn menu(ui: &mut Ui, full: Rect, title: &str, rows: &[Row], at: usize
     if !title.is_empty() {
         line(&p, panel.min + vec2(10.0 + SIDE, 20.0), title, bold(17.0), TEXT, wide - SIDE * 2.0 + 1.0);
     }
+    // Where a finger left it, until something else is selected or it's closed.
+    let (key, pass) = (Id::new(("list", title, rows.len())), ui.ctx().cumulative_pass_nr());
+    let left = ui.data(|d| d.get_temp::<(usize, f32, u64)>(key)).filter(|l| l.0 == at && l.2 + 1 >= pass);
+    let mut y = left.map_or(from as f32 * H, |l| l.1);
+    let list = Rect::from_min_size(panel.min + vec2(10.0, 10.0 + head), vec2(wide, fits as f32 * H));
+    let by = touch::pan(ui.ctx(), &shade).by.y + ui.input(|i| i.smooth_scroll_delta.y);
+    if by != 0.0 {
+        touch::push(ui.ctx(), &mut y, by, (rows.len().saturating_sub(fits)) as f32 * H);
+    }
+    if by != 0.0 || left.is_some() {
+        ui.data_mut(|d| d.insert_temp(key, (at, y, pass)));
+    }
+    let down = home::whole(y, ui);
+    let p = p.with_clip_rect(list);
     let mut hit = Picked::No;
-    for (i, row) in rows.iter().enumerate().skip(from).take(fits) {
-        let r = Rect::from_min_size(panel.min + vec2(10.0, 10.0 + head + (i - from) as f32 * H), vec2(wide, H));
+    for (i, row) in rows.iter().enumerate().skip((y / H) as usize).take(fits + 1) {
+        let r = Rect::from_min_size(list.min + vec2(0.0, i as f32 * H - if y > 0.0 { down } else { 0.0 }), vec2(wide, H));
+        if !r.intersects(list) {
+            continue;
+        }
         let on = i == at;
         let (color, dim) = if on { (BG, BG.gamma_multiply(0.75)) } else { (TEXT, TEXT_2) };
         if on {
@@ -103,7 +120,7 @@ pub(super) fn menu(ui: &mut Ui, full: Rect, title: &str, rows: &[Row], at: usize
             }
             End::Opens => icon(&p, pos2(right - 8.0, y), icon::NEXT, 18.0, dim),
         }
-        if ui.interact(r, Id::new(("item", i)), Sense::click()).clicked() {
+        if ui.interact(r.intersect(list), Id::new(("item", i)), Sense::click()).clicked() && !touch::caught(ui.ctx()) {
             hit = Picked::One(i);
         }
     }

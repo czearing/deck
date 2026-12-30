@@ -12,6 +12,8 @@ pub struct Home {
     pub at: usize,
     pub y: f32,
     follow: bool,
+    /// How much of the rows is in sight.
+    size: Vec2,
     heard: bool,
     /// The selected game's details, and when it was selected.
     pub more: Option<(u32, Detail, Instant)>,
@@ -25,6 +27,8 @@ struct Row {
     rail: Rail,
     at: usize,
     x: f32,
+    /// It was scrolled by hand, so what's selected in it may be out of sight.
+    loose: bool,
 }
 
 fn games(n: u32) -> String {
@@ -88,6 +92,24 @@ impl Home {
         (self.at, self.rows.get(self.at).map_or(0, |r| r.at))
     }
 
+    /// Selects something in sight after scrolling by hand. True if that wasn't so already.
+    pub(super) fn near(&mut self) -> bool {
+        let was = self.place();
+        if !self.follow {
+            self.at = touch::near(self.at, self.rows.len().saturating_sub(1), ROW, ROW - TILE - 36.0, self.y, self.size.y);
+        }
+        self.follow = true;
+        self.settle();
+        self.place() != was
+    }
+
+    /// Selects something in sight in the selected row.
+    fn settle(&mut self) {
+        let Some(r) = self.rows.get_mut(self.at).filter(|r| r.loose) else { return };
+        r.at = touch::near(r.at, r.last(), TILE + GAP, GAP, r.x, self.size.x);
+        r.loose = false;
+    }
+
     /// Takes new rows, leaving the selection where it was.
     pub fn hear(&mut self, rails: Vec<Rail>) {
         let was = std::mem::take(&mut self.rows);
@@ -96,7 +118,7 @@ impl Home {
             .into_iter()
             .map(|rail| {
                 let old = was.iter().find(|r| r.rail.title == rail.title);
-                let mut row = Row { at: old.map_or(0, |r| r.at), x: old.map_or(0.0, |r| r.x), rail };
+                let mut row = Row { at: old.map_or(0, |r| r.at), x: old.map_or(0.0, |r| r.x), loose: old.is_some_and(|r| r.loose), rail };
                 row.at = row.at.min(row.last());
                 row
             })
@@ -148,6 +170,7 @@ impl App {
             }
             _ => {}
         }
+        self.home.settle();
     }
 
     pub(super) fn home(&mut self, ui: &mut Ui, full: Rect) {
@@ -166,21 +189,23 @@ impl App {
         let touch = ui.interact(area, Id::new("home"), Sense::click_and_drag());
         let pointer = touch.hover_pos().or(touch.interact_pointer_pos());
         let mut by = if touch.hovered() { ui.input(|i| i.smooth_scroll_delta) } else { Vec2::ZERO };
-        if touch.dragged() {
-            by += touch.drag_delta();
-        }
+        let pan = touch::pan(ui.ctx(), &touch);
+        by += pan.by;
+        let max = (self.home.rows.len() as f32 * ROW - area.height()).max(0.0);
+        self.home.size = vec2(width, area.height());
         if by != Vec2::ZERO {
             self.home.follow = false;
             if by.y.abs() >= by.x.abs() {
-                self.home.y -= by.y;
-            } else if let Some(at) = pointer {
+                touch::push(ui.ctx(), &mut self.home.y, by.y, max);
+            } else if let Some(at) = if pan.by.x != 0.0 { Some(pan.from) } else { pointer } {
                 let i = ((at.y - area.top() + self.home.y) / ROW) as usize;
                 if let Some(r) = self.home.rows.get_mut(i) {
-                    r.x -= by.x;
+                    let end = ((r.last() + 1) as f32 * step - GAP - width).max(0.0);
+                    r.loose = true;
+                    touch::push(ui.ctx(), &mut r.x, by.x, end);
                 }
             }
         }
-        let max = (self.home.rows.len() as f32 * ROW - area.height()).max(0.0);
         let mut end_y = (self.home.at as f32 * ROW).min(max);
         if self.home.follow {
             glide(&mut self.home.y, end_y, self.pace, ui.ctx());
@@ -240,7 +265,7 @@ impl App {
                 p.rect(r, 8.0, SURFACE_2, Stroke::new(1.0, BORDER), StrokeKind::Inside);
                 centered(&p, r, "See all", bold(15.0), TEXT_2);
             }
-            if let (true, Some(c)) = (touch.clicked(), touch.interact_pointer_pos()) {
+            if let (true, Some(c)) = (touch.clicked() && !touch::caught(ui.ctx()), touch.interact_pointer_pos()) {
                 let n = ((c.x - area.left() - GUTTER + x) / step).floor();
                 if (y..y + ROW).contains(&c.y) && n >= 0.0 && n as usize <= all {
                     hit = Some((i, n as usize));
@@ -252,7 +277,7 @@ impl App {
         }
         if let Some((i, n)) = hit {
             self.home.at = i;
-            self.home.rows[i].at = n;
+            (self.home.rows[i].at, self.home.rows[i].loose) = (n, false);
             self.act_home(Act::Ok);
         }
     }
