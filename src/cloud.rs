@@ -66,7 +66,8 @@ fn secs(t: SystemTime) -> i64 {
 /// Asks the server about a save, and remembers whether it's there at all.
 fn ask(server: &Server, method: &str, id: &str, heads: &[(&str, &str)], body: Option<&[u8]>) -> Result<(ureq::Response, String), Fail> {
     let wait = match method {
-        "HEAD" => 5,
+        // Something else can be filling the connection.
+        "HEAD" => 10,
         // However big it is, as long as it keeps coming.
         "GET" => 0,
         _ => 25 + body.map_or(0, |b| b.len() as u64 >> 17),
@@ -649,6 +650,20 @@ pub fn catch_up(data: &Path, db: &Connection) -> Result<usize, Fail> {
     bad.map_or(Ok(both), |e| Err(Fail::Other(e)))
 }
 
+/// Does what the player is waiting for, and up to `more` times over while the server doesn't answer. That it didn't a
+/// moment ago, maybe to something else, doesn't count.
+pub fn again<T>(more: usize, mut what: impl FnMut() -> Result<T, Fail>) -> Result<T, Fail> {
+    let mut how = what();
+    for _ in 0..more {
+        if !matches!(how, Err(Fail::Away)) {
+            break;
+        }
+        retry();
+        how = what();
+    }
+    how
+}
+
 /// Forgets that the server was away and that all was sent, as the player asked to try now.
 pub fn retry() {
     *AWAY.lock().unwrap() = None;
@@ -662,5 +677,28 @@ pub fn ago(at: i64) -> String {
         m if m < 60 => many(m, "minute"),
         m if m < 1440 => many(m / 60, "hour"),
         m => many(m / 1440, "day"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_of_something_else_does_not_hold_up_the_player() {
+        // Refused at once for a minute after any failure, as `step` does.
+        let resting = || AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+        away();
+        let mut asked = 0;
+        let how = again(3, || {
+            if resting() {
+                return Err(Fail::Away);
+            }
+            asked += 1;
+            if asked < 2 { Err(away()) } else { Ok(()) }
+        });
+        assert!(how.is_ok() && asked == 2);
+        assert!(matches!(again(3, || Err::<(), _>(away())), Err(Fail::Away)));
+        retry();
     }
 }

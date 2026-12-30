@@ -67,7 +67,10 @@ impl App {
                     let program = g.system == pc::ID;
                     let mut how = if program { Ok(pc::ready(&g.path)?) } else { emu::ready(&data, &db, &g.system, &g.path)? };
                     let Ok(ready) = &how else { return Ok(Ok(how)) };
+                    // The player picked one, so it's that or nothing.
+                    let picked = matches!(pick, Pick::Mine | Pick::Theirs);
                     if server::get(&data).is_none() || !crate::net::online() {
+                        anyhow::ensure!(!picked, "You're offline, so that save couldn't be put in place. The game wasn't started.");
                         return Ok(Ok(how));
                     }
                     let sync = || {
@@ -79,11 +82,16 @@ impl App {
                             None => Ok(Done::Fine),
                         }
                     };
-                    match sync() {
+                    match cloud::again(if picked { 3 } else { 1 }, sync) {
+                        Err(e) if picked => {
+                            let why = if let Fail::Other(e) = &e { e.to_string() } else { server::lost(&e).to_string() };
+                            anyhow::bail!("That save couldn't be put in place, so the game wasn't started. {why}. Try again in a moment.");
+                        }
                         Ok(Done::Clash(mine, theirs)) => return Ok(Err((Some(mine), theirs))),
                         Ok(Done::Found(theirs)) => return Ok(Err((None, theirs))),
                         Err(Fail::Other(e)) => drop(tell.send(Told::Note(format!("This save couldn't be synced: {e}")))),
-                        _ => {}
+                        Err(e) => drop(tell.send(Told::Note(format!("{}. Playing with this device's save.", server::lost(&e).trim_end_matches('.'))))),
+                        Ok(Done::Fine) => {}
                     }
                     // What came may be from another core than what was here.
                     if matches!(g.system.as_str(), "GB" | "GBC") {
