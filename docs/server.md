@@ -200,6 +200,8 @@ A game can have more than one of these, each with an id that is `PART-` and 40 h
 `My Game/Original`, and a recompilation's is `My Game/Recomp/Its Name`. Deck shows them as versions of one game. `saves` can
 be there too, for where the game keeps its saves.
 
+When a part is added to a console game that's one folder, move what's there to `My Game/Original` first.
+
 ## Adding games
 
 `deck add` sends a folder to the server. What's in it runs on other people's devices, so take it only from an account that

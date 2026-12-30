@@ -471,15 +471,19 @@ fn load(server: &Server, there: &[Offer], game: &Game, part: &Part) -> Result<Lo
     };
     ensure!(whole::shelf(&shelf) && whole::slot(&folder), "A folder can't be called \"{folder}\" on every device");
     let is = |f: &str| there.iter().find(|g| g.whole.as_ref().is_some_and(|w| w.0 == shelf && w.1.eq_ignore_ascii_case(f)));
-    ensure!(matches!(part.kind, Kind::Pc) || is(title).is_none(), "Your server has {title} in the old way, as one folder. Delete {shelf}/{title} there first, then run this again.");
-    let old = is(&folder);
+    // One from before there were parts. The server moves it to `Original` once a part is added.
+    let flat = is(title).filter(|_| !matches!(part.kind, Kind::Pc));
+    ensure!(flat.is_none_or(|g| !pc::could(Path::new(&g.file))), "Your server has {title} as one folder that starts {}, so parts can't be added to it. Rename {shelf}/{title} there first, then run this again.", flat.map_or("", |g| &g.file));
+    let old = is(&folder).or(flat.filter(|_| matches!(part.kind, Kind::Original)));
     let (mut files, mut run) = (part.files.clone(), part.run.clone());
     if let Some(old) = old.filter(|_| part.on && matches!(part.kind, Kind::Original)) {
         // What's there stays, and this adds to it.
         let have = server.files(&old.id)?.0;
         let top = |p: &str| p.split_once('/').map(|p| p.0.to_lowercase());
+        // Older ones have a Switch game's files side by side.
+        let beside = |p: &str, f: &str| !p.contains('/') && SWITCH.contains(&ext(p).as_str()) && db::plain(p) == db::plain(tag::file_name(f));
         files.retain(|f| {
-            !have.iter().any(|(p, n)| *n == f.size && (db::plain(p) == db::plain(&f.path) || part.run.starts_with("Game/") && SWITCH.contains(&ext(p).as_str()) && top(p) == top(&f.path)))
+            !have.iter().any(|(p, n)| *n == f.size && (db::plain(p) == db::plain(&f.path) || beside(p, &f.path) || part.run.starts_with("Game/") && SWITCH.contains(&ext(p).as_str()) && top(p) == top(&f.path)))
         });
         let fresh = files.len();
         for (path, size) in have {
