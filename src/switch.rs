@@ -365,16 +365,32 @@ fn backwards(user: &[u8]) -> String {
 
 /// The Switch game a program is a recompilation of: that of the original beside it, or else the one its own notes name.
 pub fn made_from(program: &Path) -> Option<u64> {
-    let dir = whole::of(program)?;
+    let Some(dir) = whole::of(program) else {
+        // One the player set up, in a folder of any name. Keeping its saves as a Switch does is what tells it.
+        recomp_saves(program).filter(|d| d.is_dir())?;
+        return noted(program.parent()?, 1);
+    };
     let way = whole::way(&dir).filter(|w| w.system == "SWITCH")?;
     way.recomp?;
-    let base = |n: u64| n & !0x1FFF;
-    let files = |at: &Path, deep| walkdir::WalkDir::new(at).max_depth(deep).into_iter().flatten().filter(|e| e.file_type().is_file());
     let original = dir.parent()?.parent()?.join("Original");
     if let Some(n) = files(&original, 4).filter(|e| FILES.contains(&ext(e.path()).as_str())).find_map(|e| number(e.path())) {
         return Some(base(n));
     }
-    let notes = files(&dir, 2).filter(|e| ["json", "ini", "toml", "txt"].contains(&ext(e.path()).as_str()) && e.metadata().is_ok_and(|m| m.len() < 1 << 20));
+    noted(&dir, 2)
+}
+
+/// The number of the game itself, for one of its updates or DLC too.
+fn base(n: u64) -> u64 {
+    n & !0x1FFF
+}
+
+fn files(at: &Path, deep: usize) -> impl Iterator<Item = walkdir::DirEntry> {
+    walkdir::WalkDir::new(at).max_depth(deep).into_iter().flatten().filter(|e| e.file_type().is_file())
+}
+
+/// The game that the notes in a recompilation's folder name, if that's only one.
+fn noted(dir: &Path, deep: usize) -> Option<u64> {
+    let notes = files(dir, deep).filter(|e| ["json", "ini", "toml", "txt"].contains(&ext(e.path()).as_str()) && e.metadata().is_ok_and(|m| m.len() < 1 << 20));
     let mut named = std::collections::BTreeSet::new();
     for text in notes.filter_map(|e| std::fs::read_to_string(e.path()).ok()) {
         let all = text.split(['[', ']', '"']).filter(|s| is_hex(s, 16) && s.starts_with("01"));
@@ -392,4 +408,49 @@ pub fn recomp_saves(program: &Path) -> Option<PathBuf> {
     // One it couldn't put in place yet is what it goes on from.
     let waits = |d: PathBuf| Some((d.file_name()?.to_str()?.strip_prefix("ready-")?.parse::<u32>().ok()?, d));
     Some(dirs_in(&profile.join("save-tx")).into_iter().filter_map(waits).max().map_or(save, |w| w.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const FOLDER: &str = "0f0e0d0c0b0a09080706050403020100";
+    const NOTE: &str = r#"{"base":"A Game [0100F2C0115B6000][v0].nsp","update":"A Game [0100F2C0115B6800][v720896].nsp"}"#;
+
+    /// A recompilation in a folder of the player's own, with these notes beside it.
+    fn set_up(name: &str, notes: &[&str], saves: bool) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("deck-switch-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("profile")).unwrap();
+        for (i, n) in notes.iter().enumerate() {
+            std::fs::write(dir.join(format!("{i}.json")), n).unwrap();
+        }
+        if saves {
+            std::fs::write(dir.join("profile/account.uid"), USER).unwrap();
+            std::fs::create_dir_all(dir.join("profile/save").join(FOLDER)).unwrap();
+        }
+        dir.join("game.exe")
+    }
+
+    #[test]
+    fn a_recompilation_set_up_by_hand_is_known() {
+        let game = set_up("known", &[NOTE], true);
+        assert_eq!(made_from(&game), Some(0x0100_F2C0_115B_6000));
+        assert_eq!(recomp_saves(&game), Some(game.parent().unwrap().join("profile/save").join(FOLDER)));
+        std::fs::remove_dir_all(game.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn other_programs_are_not() {
+        let all = [
+            set_up("no-saves", &[NOTE], false),
+            set_up("no-notes", &[], true),
+            set_up("two-games", &[NOTE, r#"["0100ABCD12340000"]"#], true),
+        ];
+        for game in all {
+            assert_eq!(made_from(&game), None, "{}", game.display());
+            std::fs::remove_dir_all(game.parent().unwrap()).unwrap();
+        }
+    }
 }
