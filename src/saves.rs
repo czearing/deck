@@ -3,7 +3,7 @@
 //! or picked by the player.
 use crate::cloud::{keep, kept};
 use crate::guide::key;
-use crate::{emu, pc, whole};
+use crate::{emu, pc, switch, whole};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
@@ -192,7 +192,7 @@ fn wanted(name: &str) -> bool {
         "log", "tmp", "dmp", "mdmp", "part", PART, "lock", "exe", "dll", "bat", "cmd", "com", "ps1", "vbs", "js", "msi", "scr", "lnk",
         "url", "pif", "hta", "jar", "sh", "so", "dylib", "app", "appimage", "command", "desktop", "pdb",
     ];
-    const NAMES: &[&str] = &["desktop.ini", "thumbs.db", ".ds_store", "output_log.txt", "imgui.ini", NOTE];
+    const NAMES: &[&str] = &["desktop.ini", "thumbs.db", ".ds_store", "output_log.txt", "imgui.ini", ".yuzu_save_size", NOTE];
     const OWN: &[&str] = &["config", "settings", "graphics", "options", "controls", "keybinds", "input", "window", "video", "gamepad"];
     const TEXT: &[&str] = &["ini", "cfg", "json", "toml", "xml", "txt", "conf", "yaml", "yml"];
     let mut dirs: Vec<&str> = name.split('/').collect();
@@ -643,7 +643,13 @@ pub fn of(data: &Path, db: &Connection, games: &[(String, String)]) -> Vec<Optio
 
 /// Where a game's save is: where the player or Deck put it, or else where its emulator usually does.
 pub fn pick(data: &Path, db: &Connection, system: &str, path: &str, usual: Option<(At, String)>) -> Option<Save> {
-    if let Some(p) = place(db, path) {
+    let set = place(db, path);
+    if set.as_ref().is_none_or(|p| !p.off()) {
+        if let Some(save) = console(data, db, system, path, set.as_ref()) {
+            return Some(save);
+        }
+    }
+    if let Some(p) = set {
         if p.off() {
             return None;
         }
@@ -666,6 +672,36 @@ pub fn pick(data: &Path, db: &Connection, system: &str, path: &str, usual: Optio
         (None, Some((at, _))) => Some(Save { at, key: path.into(), id: None, shared: false }),
         _ => None,
     }
+}
+
+/// The save of a Switch game, which is the same in every emulator and in a recompilation of it, so they share one on the
+/// server. A folder the player picked that's none of theirs is left to them.
+fn console(data: &Path, db: &Connection, system: &str, path: &str, set: Option<&Place>) -> Option<Save> {
+    let rom = Path::new(path);
+    if !rom.is_absolute() {
+        return None;
+    }
+    let picked = set.and_then(|p| p.find(data, system, path)).map(|a| a.path().to_path_buf());
+    let (game, dir) = match system {
+        "SWITCH" => {
+            let its = picked.as_deref().and_then(switch::game_of);
+            if picked.is_some() && its.is_none() || place(db, "@SWITCH").is_some_and(|p| !p.off()) {
+                return None;
+            }
+            let game = switch::number(rom).map(|n| n & !0x1FFF).or(its)?;
+            (game, switch::saves(&emu::program(data, db, system)?, game)?)
+        }
+        pc::ID => {
+            let game = switch::made_from(rom)?;
+            if picked.is_some_and(|p| !p.starts_with(rom.parent().unwrap_or(rom).join("profile"))) {
+                return None;
+            }
+            (game, switch::recomp_saves(rom)?)
+        }
+        _ => return None,
+    };
+    let id = format!("SWITCH-{}", hex(format!("switch save {game:016x}").as_bytes()));
+    Some(Save { at: At::Folder(dir, None), key: path.into(), id: Some(id), shared: false })
 }
 
 /// What a PC game is called on the server, where one with saves still to be found here may have some.

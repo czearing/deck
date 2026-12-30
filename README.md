@@ -93,7 +93,9 @@ can't use `.nsz` or `.xcz` files.
 
 - **PC games, ports and other programs.** The first time you close one, Deck finds the folder it saved in and tells you.
 - **Emulators.** Cartridge saves, and the memory cards and save folders of DuckStation, PCSX2, PPSSPP, Dolphin, Cemu and RPCS3.
-  Switch and 3DS emulators have a folder for each game, which Deck finds after you've played it.
+  3DS emulators have a folder for each game, which Deck finds after you've played it.
+- **Switch games.** Ryujinx, Eden and a recompilation of the game share one save, so you can go on in any of them. Ryujinx
+  has to have opened the game once first. A recompilation has to keep its saves the way a Switch does, in `profile/save`.
 
 If Deck didn't find a game's saves, or found the wrong ones, choose **⋯ → Advanced → Save location** on its page and pick the folder.
 That's also where to turn syncing off for a game. Steam syncs its own games. Saves a game keeps in the Windows registry

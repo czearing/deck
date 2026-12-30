@@ -210,16 +210,21 @@ pub fn saves(data: &Path, db: &Connection, games: &[(String, String)]) -> Vec<Op
     games.iter().map(&mut one).collect()
 }
 
-/// Where the emulator in use for a system is.
-pub fn folder(data: &Path, db: &Connection, system: &str) -> Option<PathBuf> {
+/// The emulator in use for a system.
+pub fn program(data: &Path, db: &Connection, system: &str) -> Option<PathBuf> {
     let used = used(db, system);
-    if let Some(p) = used.as_deref().map(Path::new).filter(|p| p.is_absolute()) {
-        return p.parent().map(Into::into);
+    if let Some(p) = used.as_deref().map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return Some(p);
     }
     let all = catalog(data);
     let suits = suited(&all, system, used.as_deref());
     let here = programs(&suits);
-    suits.iter().filter(|e| e.name != OWN).find_map(|e| pick(e, &here))?.parent().map(Into::into)
+    suits.iter().filter(|e| e.name != OWN).find_map(|e| pick(e, &here))
+}
+
+/// Where the emulator in use for a system is.
+pub fn folder(data: &Path, db: &Connection, system: &str) -> Option<PathBuf> {
+    program(data, db, system)?.parent().map(Into::into)
 }
 
 /// Where an emulator keeps a game's save: the newest there is, or else the first place that could take one.

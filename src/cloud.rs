@@ -42,6 +42,8 @@ pub enum Done {
 
 /// What was the same here and on the server.
 struct Row {
+    /// What the server knew it by, unless that's from before this was kept.
+    id: String,
     rev: String,
     hash: String,
     at: At,
@@ -149,7 +151,16 @@ pub fn keep(db: &Connection, name: &str, value: &str) -> Result<()> {
 }
 
 fn row(db: &Connection, key: &str) -> Option<Row> {
-    let v: Value = serde_json::from_str(&kept(db, &format!("save:{key}"))?).ok()?;
+    noted(db, &format!("save:{key}"))
+}
+
+/// What's noted of one copy of a Switch game's save, as each emulator has its own.
+fn copy(at: &At) -> String {
+    format!("copy:{}", at.path().display())
+}
+
+fn noted(db: &Connection, name: &str) -> Option<Row> {
+    let v: Value = serde_json::from_str(&kept(db, name)?).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let path = PathBuf::from(s("path"));
     let at = match v["core"].as_str() {
@@ -158,7 +169,7 @@ fn row(db: &Connection, key: &str) -> Option<Row> {
         None => At::File(path),
     };
     let parts = v["parts"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").into())).collect();
-    Some(Row { rev: s("rev"), hash: s("hash"), at, stamp: s("stamp"), parts })
+    Some(Row { id: s("id"), rev: s("rev"), hash: s("hash"), at, stamp: s("stamp"), parts })
 }
 
 /// What a game is called on every device, whatever its file is called: its system and the hash of what's in it.
@@ -305,11 +316,20 @@ struct Game<'a> {
 }
 
 impl Game<'_> {
+    /// Whether there can be several of its save on this device.
+    fn copies(&self) -> bool {
+        self.id.starts_with("SWITCH-") && !self.shared
+    }
+
     fn note(&self, rev: &str, at: &At, stamp: &str, save: Option<&Files>) -> Result<()> {
         let mut v = at.text();
+        v["id"] = self.id.as_str().into();
         (v["rev"], v["hash"], v["stamp"]) = (rev.into(), save.map(sum).unwrap_or_default().into(), stamp.into());
         if let Some(save) = save.filter(|_| self.shared) {
             v["parts"] = serde_json::to_value(saves::parts(save))?;
+        }
+        if self.copies() {
+            keep(self.db, &copy(at), &v.to_string())?;
         }
         keep(self.db, &format!("save:{}", self.key), &v.to_string())
     }
@@ -427,6 +447,10 @@ impl Game<'_> {
 
     fn step(&self, at: &At, mut pick: Pick) -> Result<Done, Fail> {
         let mut row = row(self.db, self.key);
+        if self.copies() {
+            let this = |r: &Row| r.id == self.id && r.at == *at;
+            row = row.filter(this).or_else(|| noted(self.db, &copy(at)).filter(this));
+        }
         // Another emulator plays it now, and keeps its saves elsewhere.
         let moved = |r: &&Row| {
             let single = !matches!(r.at, At::Folder(..)) && !matches!(at, At::Folder(..));
