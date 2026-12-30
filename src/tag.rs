@@ -3,7 +3,7 @@
 use crate::db::sort_key;
 use crate::delta::{self, Old, Summed, Take};
 use crate::server::{self, Fail, Offer, Server};
-use crate::{cloud, guide, pc, versions, whole};
+use crate::{cloud, guide, pc, switch, versions, whole};
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha1::{Digest, Sha1};
@@ -524,6 +524,20 @@ fn forget(db: &Connection, root: &Path, local: bool, met: &Met) -> Result<usize>
     Ok(n)
 }
 
+/// Gives what belongs to a game as a whole to another version of it, before one that turned out not to be a game goes.
+fn hand_over(db: &Connection, path: &Path) -> Result<()> {
+    let sql = "SELECT id,played,fav FROM game WHERE path=? AND (played>0 OR fav>0)";
+    let row = db.prepare_cached(sql)?.query_row([path.to_str()], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))).optional()?;
+    let Some((id, played, fav)) = row else { return Ok(()) };
+    let kin: Vec<u32> = versions::family(db, id)?.into_iter().filter(|k| *k != id).collect();
+    db.execute(
+        "UPDATE game SET played=max(played,?1),fav=max(fav,?2) WHERE id=
+            (SELECT id FROM game WHERE id IN (SELECT value FROM json_each(?3)) ORDER BY system='SWITCH' DESC, local DESC, id LIMIT 1)",
+        params![played, fav, format!("{kin:?}")],
+    )?;
+    Ok(())
+}
+
 /// Lists new and changed files and forgets missing ones, first on this device and then in `sources`. A folder that
 /// isn't there (an unplugged drive) is left alone.
 pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Result<usize> {
@@ -586,6 +600,10 @@ pub fn scan(db: &mut Connection, roots: &[PathBuf], sources: &[PathBuf]) -> Resu
                 continue;
             }
             let Some(system) = system_of(path, by_ext) else { continue };
+            if system.id == "SWITCH" && switch::is_extra(path) {
+                hand_over(db, path)?;
+                continue;
+            }
             let (Ok(meta), Some(p)) = (entry.metadata(), path.to_str()) else { continue };
             let size = meta.len() as i64;
             // Already downloaded, or put on the device by hand.
@@ -637,6 +655,9 @@ pub fn scan_server(db: &mut Connection, server: &Server) -> Result<usize, Fail> 
         let same = wholes_here(db, &page.games)?;
         for g in page.games {
             let Some(system) = offered(&g) else { continue };
+            if system == "SWITCH" && g.whole.is_none() && switch::is_extra(Path::new(&g.file)) {
+                continue;
+            }
             if let Some((shelf, name)) = &g.whole {
                 let path = format!("{}/{}/{shelf}/{name}/{}", server.door.address, g.id, g.file);
                 if let Some(id) = same.get(&g.id) {

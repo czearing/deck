@@ -90,7 +90,8 @@ becomes the one its emulators use as well. If your server has a different save o
 **Updates** — when a game you downloaded changes on the server, its page gets an **Update** button, which fetches only what
 changed. Your saves, and settings and mods you changed or added, stay as they are. Ryujinx and Eden are told about a Switch
 game's updates and DLC when you play it, so there's nothing to install. Eden has to have been opened once before, and Ryujinx
-can't use `.nsz` or `.xcz` files.
+can't use `.nsz` or `.xcz` files. That goes for games you put on the device yourself too, with updates and DLC anywhere in
+the same game folder. They aren't listed as games or versions, and an update you picked in Ryujinx stays picked.
 
 **Saves** — With a server connected, these are synced:
 

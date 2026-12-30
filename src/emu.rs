@@ -164,7 +164,7 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
         }
     }
     if system == "SWITCH" {
-        crate::switch::ready(&e.name, &program, at);
+        crate::switch::ready(&e.name, &program, at, &crate::tag::roots(data));
     }
     let save = save.map(|s| (s, e.name.clone()));
     Ok(Ok(Ready { name: e.name.clone(), key: e.name.clone(), args: e.run.iter().map(fill).collect(), program, save }))

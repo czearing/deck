@@ -42,11 +42,19 @@ pub fn number(at: &Path) -> Option<u64> {
     named(at).or_else(ticket).or_else(|| named(at.parent()?))
 }
 
-/// Puts the updates and DLC in a game's folder on its emulator's lists. What the player put there stays.
-pub fn ready(emulator: &str, program: &Path, rom: &Path) {
+/// Whether a file is an update or DLC, which goes with a game and isn't one. One that doesn't say its number is told by
+/// its folder.
+pub fn is_extra(at: &Path) -> bool {
+    let folder = || at.parent().and_then(Path::file_name).and_then(|n| n.to_str()).map(str::to_lowercase);
+    number(at).map_or_else(|| folder().is_some_and(|n| ["update", "updates", "dlc", "dlcs"].contains(&n.as_str())), |n| n != base(n))
+}
+
+/// Puts a game's updates and DLC on its emulator's lists. What the player put there stays. `roots` are the folders games
+/// are played from.
+pub fn ready(emulator: &str, program: &Path, rom: &Path, roots: &[PathBuf]) {
     let how = match emulator {
-        "Ryujinx" => ryujinx(program, rom),
-        "Eden" => eden(program, rom),
+        "Ryujinx" => ryujinx(program, rom, roots),
+        "Eden" => eden(program, rom, roots),
         _ => return,
     };
     if let Err(e) = how {
@@ -54,11 +62,23 @@ pub fn ready(emulator: &str, program: &Path, rom: &Path) {
     }
 }
 
-/// The game's number, and the updates and DLC for it.
-fn extras(rom: &Path) -> Option<(u64, PathBuf, Vec<Extra>)> {
-    let dir = whole::of(rom)?;
-    let base = number(rom)? & !0x1FFF;
-    let files = walkdir::WalkDir::new(&dir).max_depth(4).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.into_path());
+struct Extras {
+    /// The game's number.
+    base: u64,
+    /// Where they were looked for.
+    dir: PathBuf,
+    /// Whether Deck put that folder together, rather than the player.
+    ours: bool,
+    all: Vec<Extra>,
+}
+
+/// The updates and DLC for a game: in its own folder, or anywhere in the player's folder that it's in.
+fn extras(rom: &Path, roots: &[PathBuf]) -> Option<Extras> {
+    let own = whole::of(rom);
+    let ours = own.is_some();
+    let dir = own.or_else(|| roots.iter().find(|r| rom.starts_with(r)).cloned())?;
+    let base = base(number(rom)?);
+    let files = files(&dir, if ours { 4 } else { 6 }).map(|e| e.into_path());
     let one = |at: PathBuf| {
         let number = number(&at).filter(|n| n & !0x1FFF == base && *n != base)?;
         let name = tag::file_name(at.to_str()?);
@@ -66,7 +86,7 @@ fn extras(rom: &Path) -> Option<(u64, PathBuf, Vec<Extra>)> {
         Some(Extra { at, number, version })
     };
     let all = files.filter(|p| p != rom && FILES.contains(&ext(p).as_str())).filter_map(one).collect();
-    Some((base, dir, all))
+    Some(Extras { base, dir, ours, all })
 }
 
 fn write(at: &Path, text: impl AsRef<[u8]>) -> Result<()> {
@@ -90,8 +110,8 @@ fn ryujinx_home(program: &Path) -> Option<PathBuf> {
     own.or_else(|| Some(dirs::config_dir()?.join("Ryujinx")))
 }
 
-fn ryujinx(program: &Path, rom: &Path) -> Result<()> {
-    let Some((base, dir, all)) = extras(rom) else { return Ok(()) };
+fn ryujinx(program: &Path, rom: &Path, roots: &[PathBuf]) -> Result<()> {
+    let Some(Extras { base, dir, ours, all }) = extras(rom, roots) else { return Ok(()) };
     let home = ryujinx_home(program).context("It has no folder")?;
     let games = home.join("games").join(format!("{base:016x}"));
     let (mut updates, dlc): (Vec<Extra>, Vec<Extra>) = all.into_iter().filter(|e| ["nsp", "xci"].contains(&ext(&e.at).as_str())).partition(|e| e.number & 0xFFF == 0x800);
@@ -104,14 +124,15 @@ fn ryujinx(program: &Path, rom: &Path) -> Result<()> {
         let mut paths: Vec<String> = now["paths"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(Into::into)).collect();
         // Ones of ours that an update took away.
         paths.retain(|p| !Path::new(p).starts_with(&dir) || Path::new(p).is_file());
+        let known = paths.iter().any(|p| Path::new(p) == best.at);
         for u in &updates {
             let path = u.at.to_string_lossy().into_owned();
-            if !paths.contains(&path) {
+            if !paths.iter().any(|p| Path::new(p) == u.at) {
                 paths.push(path);
             }
         }
-        // One the player picked from elsewhere is left alone.
-        let picked = now["selected"].as_str().map(Path::new).is_some_and(|p| p.is_file() && !p.starts_with(&dir));
+        // One the player picked is left alone: from elsewhere, or over the newest of their own.
+        let picked = now["selected"].as_str().map(Path::new).is_some_and(|p| p.is_file() && (!p.starts_with(&dir) || !ours && known));
         if !picked {
             now["selected"] = json!(best.at.to_string_lossy());
         }
@@ -148,8 +169,8 @@ fn ryujinx(program: &Path, rom: &Path) -> Result<()> {
     Ok(())
 }
 
-fn eden(program: &Path, rom: &Path) -> Result<()> {
-    let Some((_, _, all)) = extras(rom) else { return Ok(()) };
+fn eden(program: &Path, rom: &Path, roots: &[PathBuf]) -> Result<()> {
+    let Some(Extras { all, .. }) = extras(rom, roots) else { return Ok(()) };
     let own = program.parent().map(|p| p.join("user")).filter(|p| p.is_dir()).map(|p| p.join("config"));
     let usual = || if cfg!(windows) { Some(dirs::config_dir()?.join("eden").join("config")) } else { Some(dirs::home_dir()?.join(".config").join("eden")) };
     let at = own.or_else(usual).context("It has no folder")?.join("qt-config.ini");
@@ -439,6 +460,52 @@ mod tests {
         assert_eq!(made_from(&game), Some(0x0100_F2C0_115B_6000));
         assert_eq!(recomp_saves(&game), Some(game.parent().unwrap().join("profile/save").join(FOLDER)));
         std::fs::remove_dir_all(game.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn updates_and_dlc_are_not_games() {
+        let extra = |p: &str| is_extra(Path::new(p));
+        assert!(!extra("Switch/A Game [0100F2C0115B6000][USA][v0].nsp"));
+        assert!(extra("Switch/DLCs/A Game [0100F2C0115B6800][v720896].nsp"));
+        assert!(extra("Switch/A Game DLC [0100F2C0115B7001][v0].nsp"));
+        assert!(extra("Switch/DLCs/Some_DLC1.nsp"));
+        assert!(!extra("Switch/Some Game.nsp"));
+        // A game that was put with them is still one.
+        assert!(!extra("Switch/DLCs/A Game [0100F2C0115B6000][v0].nsp"));
+    }
+
+    #[test]
+    fn ryujinx_gets_the_updates_beside_a_players_own_files() {
+        let dir = std::env::temp_dir().join(format!("deck-switch-{}-updates", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (games, home) = (dir.join("Originals"), dir.join("Ryujinx/portable"));
+        std::fs::create_dir_all(games.join("DLCs")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let file = |name: &str| {
+            let at = games.join(name);
+            std::fs::write(&at, "").unwrap();
+            at
+        };
+        let rom = file("A Game [0100F2C0115B6000][v0].nsp");
+        let first = file("DLCs/A Game [0100F2C0115B6800][v65536].nsp");
+        file("DLCs/Another [0100ABCD12340800][v999999].nsp");
+        let list = home.join("games/0100f2c0115b6000/updates.json");
+        let selected = || {
+            ryujinx(&dir.join("Ryujinx/Ryujinx.exe"), &rom, std::slice::from_ref(&games)).unwrap();
+            let v = read(&list).unwrap().unwrap();
+            (PathBuf::from(v["selected"].as_str().unwrap()), v["paths"].as_array().unwrap().len())
+        };
+        assert_eq!(selected(), (first.clone(), 1));
+        // A newer one takes over.
+        let second = file("DLCs/A Game [0100F2C0115B6800][v131072].nsp");
+        assert_eq!(selected(), (second.clone(), 2));
+        // Until the player goes back to the one before.
+        std::fs::write(&list, json!({ "selected": first, "paths": [first, second] }).to_string()).unwrap();
+        assert_eq!(selected(), (first.clone(), 2));
+        // One that's gone gives way.
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(selected(), (second, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
