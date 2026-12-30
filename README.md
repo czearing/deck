@@ -49,8 +49,8 @@ even under another title.
 **Sounds** — soft ticks as you move around. **Settings → Sounds** silences them.
 
 **Retro** — Put games in `%USERPROFILE%\Games` on Windows or `~/Games` on Mac.
-Deck plays most systems up to the PlayStation by itself, with nothing to install: it downloads the small libretro core a system needs the first time.
-**View + Menu** (or Esc) pauses, with save states, fast forward and picture settings. **View + RT** fast forwards. Your place is
+Deck plays most systems up to the PlayStation and Nintendo DS by itself, with nothing to install: it downloads the small libretro core a system needs the first time.
+**View + Menu** (or Esc) pauses, with save states, fast forward and picture settings. **View + RT** fast forwards. On the DS, touch the lower screen, or point with the right stick and press it. Your place is
 kept every minute and when you leave. PlayStation, Sega CD and other disc systems may need a BIOS from your own console: put it in the `bios` folder of Deck's data folder.
 Newer systems play in any emulators you install. Deck finds them, starts each game full screen, and pauses, resumes, and quits it like any other game.
 **⋯ → Advanced → Emulator** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
@@ -116,7 +116,7 @@ Deck's own player syncs every system it plays. RetroArch's saves are synced for 
 Master System, Game Gear, Genesis, 32X, PlayStation, TurboGrafx-16 and WonderSwan, and cartridge saves for mGBA, melonDS, SameBoy, bsnes, Snes9x, Mesen and FCEUX.
 
 In Deck's own player, the exact place you left a game goes with its save, so you go on right there. The save
-states you make yourself are synced too.
+states you make yourself are synced too. A game always opens at the newest of them all.
 
 <details>
 <summary>Supported systems and library settings</summary>

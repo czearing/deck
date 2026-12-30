@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::thread::JoinHandle;
+use std::time::SystemTime;
 
 /// Buttons in libretro's order, by where they are on the controller.
 const BUTTONS: [Button; 16] = [
@@ -24,7 +25,7 @@ const START: u16 = 1 << 3;
 const R2: u16 = 1 << 13;
 const THUMBS: u16 = 3 << 14;
 /// Their A and B are the other way round from an Xbox controller's, and go by name rather than by place.
-const NAMED: [&str; 6] = ["GB", "GBC", "GBA", "NES", "FDS", "SNES"];
+const NAMED: [&str; 7] = ["GB", "GBC", "GBA", "NES", "FDS", "SNES", "NDS"];
 /// And only have two to press, which X and Z are for.
 const PAIR: [&str; 5] = ["GB", "GBC", "GBA", "NES", "FDS"];
 
@@ -72,6 +73,12 @@ struct Playing {
     writer: Option<JoinHandle<()>>,
 }
 
+/// The newest of the slots, if it's newer than the game's save and the place it was left.
+fn latest(main: Option<SystemTime>, slots: &[Option<SystemTime>]) -> Option<usize> {
+    let newest = slots.iter().enumerate().filter_map(|(i, t)| Some(((*t)?, i))).max()?;
+    (Some(newest.0) > main).then_some(newest.1)
+}
+
 fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let part = path.with_extension("part");
     std::fs::write(&part, bytes)?;
@@ -92,9 +99,18 @@ impl Playing {
             g.was[i] = memory.to_vec();
         }
         // Some cores can only take a state once they've run.
-        g.core.run(true, false);
-        let mut back = false;
-        if let Ok((sum, disc, state)) = g.read("auto") {
+        // melonDS crashes on one in its first moments, and loses the ground's picture a little later.
+        for _ in 0..if g.core.file.is_some() { 60 } else { 1 } {
+            g.core.run(true, false);
+        }
+        // One saved by hand after all else, here or on another device, is where the player was last.
+        let time = |ext: &str| std::fs::metadata(g.file(ext)).ok()?.modified().ok();
+        let slots: Vec<_> = (1..=SLOTS).map(|i| time(&i.to_string())).collect();
+        let mut back = match latest(time(KEPT[0].1).max(time("auto")), &slots).map(|i| g.read(&(i + 1).to_string())) {
+            Some(Ok((_, disc, state))) => g.take(disc, &state),
+            _ => false,
+        };
+        if let (false, Ok((sum, disc, state))) = (back, g.read("auto")) {
             // A save from elsewhere is newer than where this device left off.
             if sum == g.sum() {
                 back = g.take(disc, &state);
@@ -124,6 +140,14 @@ impl Playing {
 
     /// Writes the game's own save if it has changed.
     fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(f) = &self.core.file {
+            let now = std::fs::read(f).unwrap_or_default();
+            if !now.is_empty() && now != self.was[0] {
+                store(&self.file(KEPT[0].1), &now)?;
+                self.was[0] = now;
+            }
+            return Ok(());
+        }
         for (i, (kind, ext)) in KEPT.iter().enumerate() {
             let to = self.file(ext);
             let memory = self.core.kept(*kind);
@@ -156,8 +180,12 @@ impl Playing {
 
     /// Keeps where the game is now, with a picture of it for all but the automatic one.
     fn keep(&mut self, name: &str) -> Result<()> {
-        self.flush().context("The game's save couldn't be written")?;
         let state = self.core.state().context("This game can't be saved this way")?;
+        self.write_state(name, state)
+    }
+
+    fn write_state(&mut self, name: &str, state: Vec<u8>) -> Result<()> {
+        self.flush().context("The game's save couldn't be written")?;
         let mut out = MARK.to_vec();
         out.extend(self.sum());
         out.extend(self.core.disc().map_or(0, |d| d.0).to_le_bytes());
@@ -179,10 +207,17 @@ impl Playing {
     }
 
     fn close(&mut self) {
-        let _ = self.keep("auto");
+        if self.core.file.is_some() {
+            // It writes the last of its save as it closes, and the state has to go with that.
+            let state = self.core.state();
+            self.core.close();
+            let _ = state.map(|s| self.write_state("auto", s));
+        } else {
+            let _ = self.keep("auto");
+            self.core.close();
+        }
         self.write = None;
         self.writer.take().map(JoinHandle::join);
-        self.core.close();
         let _ = std::fs::remove_dir_all(self.own.join(libretro::OPEN));
     }
 }
@@ -381,6 +416,11 @@ struct Player {
     mute: [u16; PLAYERS],
     kept: Instant,
     note: Option<(String, Instant)>,
+    /// Where the picture is, for touching what's in it.
+    at: Rect,
+    /// Where the right stick points in it, from 0 to 1, and when that or the mouse last moved.
+    spot: Vec2,
+    pointed: [Option<Instant>; 2],
     focused: bool,
     /// Paused because something else came to the front.
     away: bool,
@@ -450,6 +490,9 @@ impl Player {
             mute: [u16::MAX; PLAYERS],
             kept: Instant::now(),
             note: None,
+            at: Rect::NOTHING,
+            spot: vec2(0.85, 0.75),
+            pointed: [None; 2],
             focused: false,
             away: false,
             #[cfg(feature = "script")]
@@ -664,9 +707,34 @@ impl Player {
             self.pause(ctx, false);
             return false;
         }
+        self.touch(ctx, &mut pads[0]);
         libretro::with(|h| h.pads.copy_from_slice(&pads));
         self.speed(tab);
         true
+    }
+
+    /// Touches a game's own screen: with a finger or the mouse, or with the right stick, pressed for a tap.
+    fn touch(&mut self, ctx: &Context, pad: &mut Pad) {
+        const R3: u16 = 1 << 15;
+        if !libretro::with(|h| h.touch) || !self.at.is_positive() {
+            return;
+        }
+        let (at, down, moved, dt) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.delta() != Vec2::ZERO, i.stable_dt.min(0.05)));
+        let stick = vec2(pad.sticks[2] as f32, pad.sticks[3] as f32) / 32767.0;
+        let tap = pad.held & R3 != 0;
+        pad.held &= !R3;
+        if stick.length() > 0.2 || tap {
+            let shape = vec2(self.at.height() / self.at.width(), 1.0);
+            self.spot = (self.spot + stick * stick.length() * shape * dt * 1.2).clamp(Vec2::ZERO, Vec2::splat(1.0));
+            self.pointed[0] = Some(Instant::now());
+        }
+        if moved || down {
+            self.pointed[1] = Some(Instant::now());
+        }
+        let finger = at.filter(|p| down && self.at.contains(*p)).map(|p| (p - self.at.min) / self.at.size());
+        let spot = finger.unwrap_or(self.spot);
+        let to = |v: f32| ((v * 2.0 - 1.0) * 32767.0) as i16;
+        libretro::with(|h| (h.point, h.press) = ([to(spot.x), to(spot.y)], finger.is_some() || tap));
     }
 
     /// Runs the game past the frames that aren't shown.
@@ -761,6 +829,7 @@ impl Player {
             // On whole pixels, or every line would blur or double.
             r = r.translate(((r.min / dot).round() * dot) - r.min);
         }
+        self.at = r;
         let mut mesh = Mesh::with_texture(t.id());
         let uv = [pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0), pos2(0.0, 1.0)];
         for (i, at) in [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()].into_iter().enumerate() {
@@ -768,6 +837,10 @@ impl Player {
         }
         mesh.indices = vec![0, 1, 2, 0, 2, 3];
         p.add(mesh);
+        if self.pointed[0].is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            let at = r.min + self.spot * r.size();
+            p.circle(at, 7.0, Color32::from_white_alpha(170), Stroke::new(2.0, Color32::from_black_alpha(200)));
+        }
     }
 
     fn paused(&mut self, ui: &mut Ui, full: Rect) -> Option<Act> {
@@ -954,7 +1027,8 @@ impl eframe::App for Player {
                 }
                 return;
             }
-            ctx.set_cursor_icon(CursorIcon::None);
+            let mouse = self.pointed[1].is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+            ctx.set_cursor_icon(if mouse { CursorIcon::Default } else { CursorIcon::None });
             self.draw(ctx, &p, full);
             let chip = |text: &str, at: Pos2, side: Align2| {
                 let g = p.layout_no_wrap(text.into(), bold(14.0), TEXT);
@@ -976,5 +1050,19 @@ impl eframe::App for Player {
         if let Ok(g) = &mut self.game {
             g.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_latest_of_all_saves_is_the_one_to_go_on_from() {
+        let at = |s: u64| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        assert_eq!(latest(at(5), &[None, None]), None);
+        assert_eq!(latest(at(5), &[at(4), at(5)]), None);
+        assert_eq!(latest(at(5), &[at(9), at(7), None]), Some(0));
+        assert_eq!(latest(None, &[None, at(1)]), Some(1));
     }
 }

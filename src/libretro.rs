@@ -134,6 +134,11 @@ pub struct Host {
     pub pads: [Pad; PLAYERS],
     /// The core reads the left stick, so it isn't a second D-pad.
     pub sticks: bool,
+    /// Where the screen is touched, from -32767 to 32767 across the whole picture, and whether it is.
+    pub point: [i16; 2],
+    pub press: bool,
+    /// The core has a screen to touch.
+    pub touch: bool,
     /// Whether the next frame's picture and sound are wanted.
     pub wants: [bool; 2],
     /// Quarter turns to the left.
@@ -198,8 +203,14 @@ unsafe extern "C" fn environment(what: c_uint, data: *mut c_void) -> bool {
                 // "What it's called; usual|other|other"
                 let (key, all) = (text((*at).key), text((*at).value).to_string_lossy().into_owned());
                 let usual = all.split_once("; ").map_or("", |v| v.1).split('|').next().unwrap_or("");
-                // A frame around the game only makes it smaller.
-                let usual = if key.as_bytes() == b"mgba_sgb_borders" { "OFF" } else { usual };
+                let usual = match key.as_bytes() {
+                    // A frame around the game only makes it smaller.
+                    b"mgba_sgb_borders" => "OFF",
+                    // A wide screen fits one of the DS's large and the one that's touched beside it.
+                    b"melonds_screen_layout" => "Hybrid Top",
+                    b"melonds_touch_mode" => "Touch",
+                    _ => usual,
+                };
                 host(|h| _ = h.options.entry(key).or_insert_with(|| CString::new(usual).unwrap_or_default()));
                 at = at.add(1);
             }
@@ -267,6 +278,10 @@ unsafe extern "C" fn state(port: c_uint, device: c_uint, index: c_uint, id: c_ui
                 pad.sticks[(index * 2 + id) as usize]
             }
             (5, 2, 0..16) => (pad.held >> id & 1) as i16 * i16::MAX,
+            (6, 0, 0..4) if port == 0 => {
+                h.touch = true;
+                [h.point[0], h.point[1], h.press as i16, h.press as i16][id as usize]
+            }
             _ => 0,
         }
     })
@@ -290,6 +305,8 @@ pub struct Core {
     pub rate: f64,
     /// Only takes states of its own size.
     exact: bool,
+    /// Where it keeps the game's own save, for one that doesn't hand that over.
+    pub file: Option<PathBuf>,
     /// Cores may go on reading the game from where they were given it.
     _game: (CString, Vec<u8>),
 }
@@ -336,6 +353,16 @@ impl Core {
             } else if !info.by_path {
                 data = std::fs::read(game).context("The game's file couldn't be read")?;
             }
+            let file = core.to_string_lossy().contains("melonds_").then(|| own.join(at.file_stem().unwrap_or_default()));
+            let file = file.map(|f| PathBuf::from(f.into_os_string().into_string().unwrap_or_default() + ".sav"));
+            if let Some(f) = &file {
+                let srm = own.join(format!("{}.{}", game.file_stem().unwrap_or_default().to_string_lossy(), KEPT[0].1));
+                if srm.exists() {
+                    std::fs::copy(srm, f).context("The game's save couldn't be read")?;
+                } else if f.exists() {
+                    std::fs::remove_file(f)?;
+                }
+            }
             let name = path(&at)?;
             let content = Content {
                 path: name.as_ptr(),
@@ -366,6 +393,7 @@ impl Core {
                 fps: if av.fps > 1.0 { av.fps } else { 60.0 },
                 rate: if av.rate > 1.0 { av.rate } else { 44100.0 },
                 exact: core.to_string_lossy().contains("fbneo"),
+                file,
                 _game: (name, data),
             })
         }

@@ -533,7 +533,10 @@ impl Game<'_> {
             _ => {}
         }
         let There { rev, save: there, state, at: when } = fetch(&self.server, &self.id, Some(at))?;
-        let (there, note) = if there.is_empty() { Default::default() } else { at.open(there, state)? };
+        let (mut there, note) = if there.is_empty() { Default::default() } else { at.open(there, state)? };
+        if matches!(at, At::Own(..)) {
+            there.values_mut().for_each(|f| f.1 = when * 1000);
+        }
         let places = places(&note);
         if blank(&there) {
             // Nothing this device can use. What was played here goes up beside it.

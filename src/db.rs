@@ -12,7 +12,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// The last step of `upgrade`, which goes up with each one added.
-const VERSION: i64 = 17;
+const VERSION: i64 = 18;
 
 pub fn open(dir: &Path) -> Result<Connection> {
     std::fs::create_dir_all(dir)?;
@@ -295,6 +295,11 @@ fn upgrade(db: &Connection, dir: &Path) -> Result<()> {
         // Nintendo DS saves were looked for beside the game even when melonDS keeps them elsewhere. The player's own there
         // were never met, so they get to pick.
         db.execute_batch("DELETE FROM kept WHERE name GLOB 'save:*.nds'; PRAGMA user_version=17")?;
+    }
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 18 {
+        // Deck plays these by itself now, and goes on where a game was left on any device, which melonDS can't. It was only
+        // in use for want of that.
+        db.execute_batch("DELETE FROM kept WHERE name='emu:NDS' AND value='melonDS'; PRAGMA user_version=18")?;
     }
     Ok(())
 }

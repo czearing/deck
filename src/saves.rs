@@ -430,10 +430,14 @@ impl At {
 fn own(srm: &Path, save: Option<&(Vec<u8>, i64)>, state: Option<&(Vec<u8>, i64)>) -> Result<()> {
     let auto = srm.with_extension("auto");
     std::fs::create_dir_all(srm.parent().context("no folder")?)?;
-    let put = |to: &Path, data: &[u8]| -> Result<()> {
+    let put = |to: &Path, data: &[u8], time: i64| -> Result<()> {
         let part = to.with_extension(PART);
         let mut f = std::fs::File::create(&part)?;
         f.write_all(data)?;
+        // When it was saved, wherever that was, tells it from a newer slot.
+        if time > 0 {
+            let _ = f.set_modified(UNIX_EPOCH + Duration::from_millis(time as u64));
+        }
         f.sync_all()?;
         Ok(std::fs::rename(part, to)?)
     };
@@ -442,16 +446,16 @@ fn own(srm: &Path, save: Option<&(Vec<u8>, i64)>, state: Option<&(Vec<u8>, i64)>
         _ => Ok(()),
     };
     match save {
-        Some((data, _)) => put(srm, data)?,
+        Some((data, time)) => put(srm, data, *time)?,
         None => gone(srm)?,
     }
-    let Some((state, _)) = state else { return Ok(gone(&auto)?) };
+    let Some((state, time)) = state else { return Ok(gone(&auto)?) };
     let mut out = MARK.to_vec();
     out.extend(save.map_or([0; 20], |s| -> [u8; 20] { Sha1::digest(&s.0).into() }));
     out.extend([0; 4]);
     let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
     z.write_all(state)?;
-    put(&auto, &z.finish()?)
+    put(&auto, &z.finish()?, *time)
 }
 
 fn unpack(bytes: &[u8]) -> Result<(Files, Value)> {
