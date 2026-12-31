@@ -148,6 +148,8 @@ enum Set {
     Unfit,
     Sounds,
     #[cfg_attr(not(windows), allow(dead_code))]
+    Saver,
+    #[cfg_attr(not(windows), allow(dead_code))]
     Boot,
 }
 
@@ -160,7 +162,7 @@ pub struct Settings {
 }
 
 const SETS: &[Set] = if device::CAN_BOOT {
-    &[Set::Server, Set::Folders, Set::Unfit, Set::Sounds, Set::Boot]
+    &[Set::Server, Set::Folders, Set::Unfit, Set::Sounds, Set::Saver, Set::Boot]
 } else if cfg!(target_os = "linux") {
     &[Set::Server, Set::Folders, Set::Sounds]
 } else {
@@ -282,6 +284,7 @@ impl App {
                 );
             }
             Set::Sounds => self.sounds.turn().map_err(Into::into),
+            Set::Saver => self.saver.turn().map_err(Into::into),
             Set::Boot => {
                 let done = device::boot(if s.boots { "off" } else { "on" });
                 s.boots = device::boots();
@@ -300,6 +303,7 @@ impl App {
             Set::Folders => Row::new(icon::FOLDER, "Game folders").opens(),
             Set::Unfit => Row::new(icon::SHOW, "Show unsupported games").switch(s.unfit),
             Set::Sounds => Row::new(icon::SOUND, "Sounds").switch(self.sounds.on),
+            Set::Saver => Row::new(icon::TUNE, "Save battery in menus").switch(self.saver.on),
             Set::Boot => Row::new(icon::START, "Open when device starts").switch(s.boots),
         };
         match menu(ui, full, "Settings", &SETS.iter().map(row).collect::<Vec<_>>(), s.at) {

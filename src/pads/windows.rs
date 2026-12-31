@@ -141,9 +141,12 @@ impl Watch {
         }
         let rang = if still || none {
             self.bell.wait(GLANCE)
-        } else {
+        } else if held || recent || self.used.elapsed().as_secs() < 5 {
             std::thread::sleep(Duration::from_millis(if self.used.elapsed().as_secs() < 5 { 8 } else { 15 }));
             self.bell.wait(Duration::ZERO)
+        } else {
+            // Word from Windows ends this early. Without it, this is still short enough to catch a quick tap.
+            self.bell.wait(Duration::from_millis(20))
         };
         if rang {
             self.rang = Instant::now();

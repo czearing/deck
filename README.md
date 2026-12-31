@@ -55,6 +55,7 @@ kept every minute and when you leave. PlayStation, Sega CD and other disc system
 Newer systems play in any emulators you install. Deck finds them, starts each game full screen, and pauses, resumes, and quits it like any other game.
 **⋯ → Advanced → Emulator** switches emulator, and Deck remembers it for that system. With none installed, Deck shows where to get one.
 On battery, Windows handhelds with a faster screen drop to 60 Hz while Deck plays a 60 Hz game, and go back when you leave it.
+**Settings → Save battery in menus** draws Deck's own menus at about 60 Hz on battery too. It's off to begin with, as scrolling is less smooth.
 
 **PC games and ports** — Recompilations, fan ports, itch.io games, anything with its own program. Put each game's folder in
 `Games`, or a shortcut to it if it lives elsewhere. Deck picks the right program, starts it directly and

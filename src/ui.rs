@@ -178,6 +178,7 @@ pub struct App {
     icon: TextureHandle,
     input: Input,
     sounds: Sounds,
+    saver: crate::saver::Saver,
     query: Query,
     asked: u64,
     ids: Vec<u32>,
@@ -438,6 +439,7 @@ impl App {
             icon,
             db,
             sounds: Sounds::new(&data),
+            saver: crate::saver::Saver::new(cc, &data),
             data,
             ask,
             check,
@@ -1517,6 +1519,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         #[cfg(feature = "script")]
         self.script.work.extend(frame.info().cpu_usage);
+        self.saver.keep();
         self.hear();
         self.art.tick();
         self.rest(ctx);

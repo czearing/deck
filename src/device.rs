@@ -146,6 +146,24 @@ pub fn slow_screen(fps: f64) {
     let _ = fps;
 }
 
+/// How many of the screen's refreshes to show each picture for: one, unless it's on battery and faster than 60 needs.
+pub fn refreshes() -> i32 {
+    #[cfg(windows)]
+    if !mains() {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        // SAFETY: Windows fills in the mode, whose size it's told.
+        unsafe {
+            let mut mode: DEVMODEW = std::mem::zeroed();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) != 0 {
+                // Some screens say 119 for 120.
+                return ((mode.dmDisplayFrequency + 2) / 60).clamp(1, 4) as i32;
+            }
+        }
+    }
+    1
+}
+
 /// Whether it's on the charger, which a battery that's kept from filling up doesn't tell.
 #[cfg(windows)]
 fn mains() -> bool {

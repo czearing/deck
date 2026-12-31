@@ -19,6 +19,7 @@ mod net;
 mod pads;
 mod pc;
 mod running;
+mod saver;
 mod saves;
 #[cfg(feature = "script")]
 mod script;
