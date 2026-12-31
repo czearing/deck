@@ -60,17 +60,28 @@ pub fn renew(data: &Path, server: &Server) -> Result<(), Fail> {
     Ok(store(&all(data), json!({ "tag": tag, "systems": new["systems"] }).to_string().as_bytes())?)
 }
 
+/// A core's name. It becomes part of an address and a path.
+fn named(v: &Value) -> Option<String> {
+    let plain = |c: &&str| !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    v.as_str().filter(plain).map(Into::into)
+}
+
 /// The core for each system the server plays on one.
 pub fn cores(data: &Path) -> Vec<(String, String)> {
     let all = load(&all(data));
-    // It becomes part of an address and a path.
-    let plain = |c: &&str| !c.is_empty() && c.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
     let list = all["systems"].as_object().into_iter().flatten();
-    list.filter_map(|(s, v)| Some((s.clone(), v["core"].as_str().filter(plain)?.to_string()))).collect()
+    list.filter_map(|(s, v)| Some((s.clone(), named(&v["core"])?))).collect()
+}
+
+/// The core the server plays this game on, if it says to use that over the usual one.
+pub fn core(data: &Path, system: &str, rom: &Path) -> Option<String> {
+    let usual = named(&load(&all(data))["systems"][system]["newer"])?;
+    let game = one(&data.join("play").join(system), &rom.file_stem()?.to_string_lossy());
+    named(&load(&game)["core"]).or(Some(usual))
 }
 
 /// Gets what this one game needs, unless it's here already.
-pub fn fetch(data: &Path, server: &Server, system: &str, id: &str, rom: &str) -> Result<(), Fail> {
+pub fn fetch(data: &Path, server: &Server, system: &str, id: impl FnOnce() -> Result<String>, rom: &str) -> Result<(), Fail> {
     let all = load(&all(data));
     let Some(now) = all["systems"][system]["setup"].as_str() else { return Ok(()) };
     let stem = Path::new(rom).file_stem().unwrap_or_default().to_string_lossy();
@@ -78,7 +89,7 @@ pub fn fetch(data: &Path, server: &Server, system: &str, id: &str, rom: &str) ->
     if load(&at)["for"] == now {
         return Ok(());
     }
-    let mut new: Value = match server.call("GET", &format!("/games/{id}/setup"), &[], None, 4) {
+    let mut new: Value = match server.call("GET", &format!("/games/{}/setup", id()?), &[], None, 4) {
         // It isn't one of the server's games.
         Err(Fail::Never) => json!({}),
         how => serde_json::from_slice(&crate::server::read(how?)?).context("The server's answer made no sense")?,
@@ -92,11 +103,11 @@ impl Setup {
         let all = load(&all(data));
         let v = &all["systems"][system];
         let name = core.file_stem().unwrap_or_default().to_string_lossy();
+        let game = load(&one(&data.join("play").join(system), stem));
         // What's meant for one core means nothing to another.
-        if v["core"].as_str() != Some(name.trim_end_matches("_libretro")) {
+        if ![&v["core"], &v["newer"], &game["core"]].iter().any(|c| c.as_str() == Some(name.trim_end_matches("_libretro"))) {
             return Self::default();
         }
-        let game = load(&one(&data.join("play").join(system), stem));
         let options = [v, &game].into_iter().filter_map(|v| v["options"].as_object()).flatten();
         let bit = |v: &Value| v.as_u64().filter(|b| *b < 24).map(|b| b as u32);
         let bytes = |v: &Value| BASE64_STANDARD.decode(v.as_str()?).ok();

@@ -1,5 +1,5 @@
 //! Lets a libretro core draw with the graphics chip. It draws out of sight in the window's own OpenGL, and the picture is
-//! read back, so everything else treats it like one drawn in memory.
+//! read back, so everything else treats it like one drawn in memory. One that needs the old OpenGL gets its own.
 use eframe::glow::{self, HasContext as _, PixelPackData};
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, c_void};
@@ -31,6 +31,106 @@ pub struct Gpu {
     read: Vec<u8>,
     /// How the core left things.
     left: Option<Left>,
+    old: Option<Old>,
+}
+
+/// The old OpenGL, which the window doesn't have.
+struct Old {
+    own: *mut c_void,
+    window: *mut c_void,
+}
+
+// SAFETY: only used by the thread that draws.
+unsafe impl Send for Old {}
+
+impl Old {
+    /// Made with the window's still the one in use.
+    fn new() -> Option<(Self, glow::Context)> {
+        // SAFETY: plain calls, each checked.
+        unsafe {
+            let old = Old { own: sys::make()?, window: sys::current() };
+            old.on();
+            let gl = glow::Context::from_loader_function_cstr(|n| real(n.as_ptr()));
+            old.off();
+            Some((old, gl))
+        }
+    }
+
+    fn on(&self) {
+        // SAFETY: neither is ever let go of.
+        unsafe { sys::using(self.own) };
+    }
+
+    fn off(&self) {
+        // SAFETY: as above.
+        unsafe { sys::using(self.window) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod sys {
+    use super::{c_int, c_void};
+    use std::ptr::null_mut;
+
+    #[link(name = "OpenGL", kind = "framework")]
+    extern "C" {
+        fn CGLChoosePixelFormat(wants: *const c_int, format: *mut *mut c_void, found: *mut c_int) -> c_int;
+        fn CGLDestroyPixelFormat(format: *mut c_void) -> c_int;
+        fn CGLCreateContext(format: *mut c_void, share: *mut c_void, made: *mut *mut c_void) -> c_int;
+        #[link_name = "CGLGetCurrentContext"]
+        pub fn current() -> *mut c_void;
+        #[link_name = "CGLSetCurrentContext"]
+        pub fn using(context: *mut c_void) -> c_int;
+    }
+
+    pub unsafe fn make() -> Option<*mut c_void> {
+        // Drawn by the graphics chip, by the one that saves power if there are two.
+        let wants = [73, 96, 0];
+        let (mut format, mut found, mut own) = (null_mut(), 0, null_mut());
+        if CGLChoosePixelFormat(wants.as_ptr(), &mut format, &mut found) != 0 || format.is_null() {
+            return None;
+        }
+        let made = CGLCreateContext(format, null_mut(), &mut own);
+        CGLDestroyPixelFormat(format);
+        (made == 0).then_some(own)
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use super::{c_int, c_void};
+
+    #[link(name = "opengl32")]
+    extern "system" {
+        fn wglCreateContext(on: *mut c_void) -> *mut c_void;
+        fn wglGetCurrentDC() -> *mut c_void;
+        fn wglMakeCurrent(on: *mut c_void, context: *mut c_void) -> c_int;
+        #[link_name = "wglGetCurrentContext"]
+        pub fn current() -> *mut c_void;
+    }
+
+    pub unsafe fn make() -> Option<*mut c_void> {
+        Some(wglCreateContext(wglGetCurrentDC())).filter(|c| !c.is_null())
+    }
+
+    pub unsafe fn using(context: *mut c_void) -> c_int {
+        wglMakeCurrent(wglGetCurrentDC(), context)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod sys {
+    use super::c_void;
+
+    pub unsafe fn make() -> Option<*mut c_void> {
+        None
+    }
+
+    pub unsafe fn current() -> *mut c_void {
+        std::ptr::null_mut()
+    }
+
+    pub unsafe fn using(_: *mut c_void) {}
 }
 
 /// What the window's own drawing changes, which a core takes to be as it left it.
@@ -89,7 +189,7 @@ unsafe extern "system" fn enable(list: c_uint) {
     on(list);
 }
 
-unsafe fn real(name: *const c_char) -> *const c_void {
+unsafe extern "C" fn real(name: *const c_char) -> *const c_void {
     type Find = unsafe extern "system" fn(*const c_char) -> *const c_void;
     static LIB: OnceLock<Option<Library>> = OnceLock::new();
     let (lib, ask) = match std::env::consts::OS {
@@ -111,29 +211,38 @@ unsafe fn real(name: *const c_char) -> *const c_void {
 
 impl Gpu {
     pub fn new(gl: Arc<glow::Context>) -> Self {
-        Gpu { gl, ask: None, target: None, most: [0; 2], read: Vec::new(), left: None }
+        Gpu { gl, ask: None, target: None, most: [0; 2], read: Vec::new(), left: None, old: None }
     }
 
     /// Whether the core can have what it asks for. Any OpenGL will do, but not Vulkan or Direct3D.
     pub fn take(&mut self, ask: &mut Ask) -> bool {
         let v = self.gl.version();
         let fits = match ask.kind {
-            // The oldest kind isn't there on a Mac, where the window has only the newer.
-            1 => !cfg!(target_os = "macos"),
+            1 => self.older(),
             3 => [v.major, v.minor] >= ask.version,
             _ => false,
         };
         if fits {
             ask.target = Some(target);
-            ask.find = Some(find);
+            // What the newer kind needs would undo how the older one's cores draw.
+            ask.find = Some(if ask.kind == 1 { real } else { find });
             self.ask = Some(*ask);
         }
         fits
     }
 
+    fn older(&mut self) -> bool {
+        if self.old.is_none() {
+            let Some((old, gl)) = Old::new() else { return false };
+            (self.old, self.gl) = (Some(old), Arc::new(gl));
+        }
+        true
+    }
+
     /// Makes the place to draw. The core is then to be told with what this gives back.
     pub fn make(&mut self, most: [usize; 2]) -> Option<unsafe extern "C" fn()> {
         let (gl, ask) = (&self.gl, self.ask?);
+        self.old.iter().for_each(|o| o.on());
         let [w, h] = most.map(|v| v.clamp(1, 4096) as i32);
         // SAFETY: the window's context is current on this thread.
         unsafe {
@@ -152,6 +261,7 @@ impl Gpu {
             let _ = TARGET.set(fb.0.get() as usize);
             (self.target, self.most) = (Some(fb), [w as usize, h as usize]);
         }
+        self.old.iter().for_each(|o| o.off());
         ask.reset
     }
 
@@ -182,6 +292,11 @@ impl Gpu {
             return;
         }
         let gl = &self.gl;
+        if let Some(o) = &self.old {
+            o.on();
+            // SAFETY: as above.
+            return unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, self.target) };
+        }
         // SAFETY: as above.
         unsafe {
             let Some(l) = self.left.take() else { return gl.bind_framebuffer(glow::FRAMEBUFFER, self.target) };
@@ -213,6 +328,9 @@ impl Gpu {
     pub fn end(&mut self) {
         if self.target.is_none() {
             return;
+        }
+        if let Some(o) = &self.old {
+            return o.off();
         }
         let gl = &self.gl;
         // SAFETY: as above.

@@ -119,10 +119,16 @@ impl Slot {
     }
 }
 
-/// The core a state is from. Deck used to play Game Boy games on another, and those go on there.
+/// The core a state is from. Deck used to play Game Boy and Nintendo 64 games on another, and those go on there.
 fn made_on<'a>(srm: &Path, core: &'a str, state: &[u8]) -> &'a str {
     let gb = srm.parent().and_then(Path::file_name).is_some_and(|d| d == "GB" || d == "GBC");
-    if core == "mgba" && gb && !matches!(state, [_, 0, 0x40, 0, ..]) { "gambatte" } else { core }
+    match (core, state) {
+        ("mgba", [_, 0, 0x40, 0, ..]) => core,
+        ("mgba", _) if gb => "gambatte",
+        // Both start the same, up to the version.
+        ("parallel_n64", [b'M', b'6', b'4', b'+', _, _, _, _, _, _, 1..=255, ..]) => "mupen64plus_next",
+        _ => core,
+    }
 }
 
 /// The core to play a game on so it goes on where it was left.

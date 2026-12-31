@@ -434,7 +434,7 @@ impl Core {
                 h.gpu.as_mut().and_then(|g| g.make(av.geometry.most.map(|v| v as usize)))
             });
             if let Some(ready) = ready {
-                ready();
+                drawing(|| ready());
             }
             Ok(Core {
                 run: get!("run"),

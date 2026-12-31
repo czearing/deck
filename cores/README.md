@@ -15,3 +15,5 @@ The ones below are built by `build.sh` with Deck's own changes. Every other core
   the same in 32-bit builds, which Novel's is. It's under the core's own non-commercial license.
 - `vecx.patch` stops [Vectrex](https://github.com/libretro/libretro-vecx) places being written past their end, and makes them the
   same size everywhere. It's under the GNU GPL v3, as the core is.
+- `parallel_n64` is the build of [ParaLLEl N64](https://github.com/EmulatorJS/parallel-n64) browsers play on, unchanged, so places
+  go both ways. It's under the GNU GPL v2.

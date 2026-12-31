@@ -32,3 +32,9 @@ jobs:
       - run: cores/pin.sh ${{ matrix.for }}
       - run: mkdir build && cd build && ../cores/build.sh ${{ matrix.for }}
       - run: cores/pin.sh ${{ matrix.for }} build/out
+      # Deck asks for these by name alone. One that's there stays, as another build may not take its places.
+      - run: |
+          have=$(gh release view cores --json assets --jq '.assets[].name')
+          for zip in build/out/{bluemsx,gw,parallel_n64}_libretro.*.zip; do
+            grep -qx "$(basename "$zip")" <<<"$have" || gh release upload cores "$zip"
+          done

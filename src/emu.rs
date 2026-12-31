@@ -193,10 +193,8 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
     let save = save(e, &all, data, &program, system, at);
     let mut core_at = String::new();
     if e.run.iter().any(|a| a == "{core}") {
-        let mut known = core_for(e, &all, system).with_context(|| format!("{} has no core for this system", e.name))?;
-        if let Some(At::Own(p, _)) = &save {
-            known = crate::saves::core(p, known);
-        }
+        let usual = core_for(e, &all, data, system, at).with_context(|| format!("{} has no core for this system", e.name))?;
+        let known = if let Some(At::Own(p, _)) = &save { crate::saves::core(p, &usual) } else { &usual };
         core_at = core(&cores(e, &program, data)?, known, e.name == OWN)?.to_string_lossy().into_owned();
     }
     let fill = |a: &String| match a.as_str() {
@@ -248,9 +246,10 @@ fn bios<'h>(data: &Path, db: &Connection, suits: &[&Emulator], here: &dyn Fn() -
     theirs.filter(|p| p.is_dir()).unwrap_or(own)
 }
 
-fn core_for<'a>(e: &'a Emulator, all: &'a [Emulator], system: &str) -> Option<&'a str> {
+fn core_for(e: &Emulator, all: &[Emulator], data: &Path, system: &str, rom: &Path) -> Option<String> {
+    let theirs = if e.name == OWN { crate::setup::core(data, system, rom) } else { None };
     let mut known = e.cores.iter().chain(all.iter().flat_map(|a| &a.cores));
-    Some(&known.find(|c| c.0 == system)?.1)
+    theirs.or_else(|| Some(known.find(|c| c.0 == system)?.1.clone()))
 }
 
 /// Where the emulators in use keep the saves of these games, each a system and a path.
@@ -294,7 +293,7 @@ fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &st
     for (_, at) in e.saves.iter().filter(|s| s.0.is_empty() || s.0.iter().any(|s| s == system)) {
         let mut at = at.clone();
         if at.contains("{cores}") {
-            let Some(dir) = core_saves(program, core_for(e, all, system)?, rom) else { continue };
+            let Some(dir) = core_saves(program, &core_for(e, all, data, system, rom)?, rom) else { continue };
             at = at.replace("{cores}", &text(Some(dir)));
         }
         if at.contains("{data}") {
@@ -321,8 +320,8 @@ fn save(e: &Emulator, all: &[Emulator], data: &Path, program: &Path, system: &st
     let newest = any.iter().filter(|p| time(p).is_some()).max_by_key(|p| time(p)).cloned();
     let made = |p: &PathBuf| e.saves.iter().any(|s| s.1.contains("{cores}")) || p.parent().is_some_and(Path::is_dir);
     let at = newest.or_else(|| any.into_iter().find(made))?;
-    Some(match core_for(e, all, system).filter(|_| e.name == OWN) {
-        Some(core) => At::Own(at, core.into()),
+    Some(match core_for(e, all, data, system, rom).filter(|_| e.name == OWN) {
+        Some(core) => At::Own(at, core),
         None => At::File(at),
     })
 }
@@ -624,7 +623,7 @@ fn cores(e: &Emulator, program: &Path, data: &Path) -> Result<PathBuf> {
 }
 
 /// The ones Deck builds itself, from its `cores` folder.
-const CHANGED: [&str; 2] = ["bluemsx", "gw"];
+const CHANGED: [&str; 3] = ["bluemsx", "gw", "parallel_n64"];
 
 /// A core, downloaded if it isn't there yet. One that is stays as it is, as another version may not take its saves.
 fn core(dir: &Path, name: &str, own: bool) -> Result<PathBuf> {
