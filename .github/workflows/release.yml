@@ -2,7 +2,7 @@ name: release
 on:
   push:
     branches: [main]
-    paths: ["src/**", "assets/**", "Cargo.*", "build.rs", "tools/macos.sh", ".github/**"]
+    paths: ["src/**", "assets/**", "Cargo.*", "build.rs", "tools/macos.sh", ".github/package.sh", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 concurrency:

@@ -17,7 +17,7 @@
 
 # Deck itself, for systems with a core that draws in memory or with OpenGL.
 [Deck]
-cores = A26:stella2014 A52:a5200 A78:prosystem LYNX:mednafen_lynx GB:mgba GBC:mgba GBA:mgba NES:fceumm FDS:fceumm SNES:snes9x N64:mupen64plus_next GEN:genesis_plus_gx SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx SCD:genesis_plus_gx 32X:picodrive PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx VB:mednafen_vb PKMN:pokemini NDS:melonds WS:mednafen_wswan WSC:mednafen_wswan NGP:mednafen_ngp NGPC:mednafen_ngp PS1:pcsx_rearmed ARC:fbneo NEOGEO:fbneo NGCD:neocd COL:gearcoleco INTV:freeintv VEC:vecx SV:potator
+cores = A26:stella2014 A52:a5200 A78:prosystem LYNX:mednafen_lynx GB:mgba GBC:mgba GBA:mgba NES:fceumm FDS:fceumm SNES:snes9x N64:mupen64plus_next GEN:genesis_plus_gx SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx SCD:genesis_plus_gx 32X:picodrive PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx VB:mednafen_vb PKMN:pokemini NDS:melonds WS:mednafen_wswan WSC:mednafen_wswan NGP:mednafen_ngp NGPC:mednafen_ngp PS1:pcsx_rearmed ARC:fbneo NEOGEO:fbneo NGCD:neocd COL:gearcoleco INTV:freeintv VEC:vecx SV:potator MSX:bluemsx GW:gw
 run = play {system} {core} {bios} {rom}
 saves = {data}/play/{system}/{name}.srm
 
@@ -324,7 +324,7 @@ run = --fullscreen {rom}
 site = https://tasvideos.org/BizHawk
 
 [RetroArch]
-cores = A26:stella2014 A52:a5200 A78:prosystem A800:atari800 JAG:virtualjaguar LYNX:mednafen_lynx ST:hatari GB:gambatte GBA:mgba GBC:gambatte GEN:genesis_plus_gx NES:fceumm FDS:fceumm PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx PCFX:mednafen_pcfx SNES:snes9x SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx 32X:picodrive SCD:genesis_plus_gx N64:mupen64plus_next VB:mednafen_vb PKMN:pokemini NDS:melondsds 3DS:azahar GC:dolphin WII:dolphin PS1:pcsx_rearmed PS2:pcsx2 PSP:ppsspp DC:flycast SAT:mednafen_saturn ARC:fbneo NEOGEO:fbneo NGCD:neocd NGP:mednafen_ngp NGPC:mednafen_ngp WS:mednafen_wswan WSC:mednafen_wswan 3DO:opera CDI:same_cdi COL:gearcoleco INTV:freeintv VEC:vecx SV:potator C64:vice_x64 AMI:puae ZX:fuse CPC:cap32 MSX:bluemsx X68:px68k PC98:np2kai PC88:quasi88 DOS:dosbox_pure
+cores = A26:stella2014 A52:a5200 A78:prosystem A800:atari800 JAG:virtualjaguar LYNX:mednafen_lynx ST:hatari GB:gambatte GBA:mgba GBC:gambatte GEN:genesis_plus_gx NES:fceumm FDS:fceumm PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx PCFX:mednafen_pcfx SNES:snes9x SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx 32X:picodrive SCD:genesis_plus_gx N64:mupen64plus_next VB:mednafen_vb PKMN:pokemini NDS:melondsds 3DS:azahar GC:dolphin WII:dolphin PS1:pcsx_rearmed PS2:pcsx2 PSP:ppsspp DC:flycast SAT:mednafen_saturn ARC:fbneo NEOGEO:fbneo NGCD:neocd NGP:mednafen_ngp NGPC:mednafen_ngp WS:mednafen_wswan WSC:mednafen_wswan 3DO:opera CDI:same_cdi COL:gearcoleco INTV:freeintv VEC:vecx SV:potator C64:vice_x64 AMI:puae ZX:fuse CPC:cap32 MSX:bluemsx X68:px68k PC98:np2kai PC88:quasi88 DOS:dosbox_pure GW:gw O2:o2em
 programs = retroarch.exe RetroArch.app retroarch
 run = -f -L {core} {rom}
 saves = NES SNES N64 GB GBC GBA NDS VB SMS GG GEN 32X PS1 PCE SGX WS WSC: {cores}/{name}.srm

@@ -74,7 +74,9 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
     let own = data.join("play").join(system);
     let _ = std::fs::remove_dir_all(own.join(libretro::OPEN));
     std::fs::create_dir_all(&own)?;
-    let (core, bios, rom) = (core.to_path_buf(), bios.to_path_buf(), rom.to_path_buf());
+    // One that came with the console's own software uses that.
+    let beside = Some(core.with_extension("")).filter(|d| d.is_dir());
+    let (core, bios, rom) = (core.to_path_buf(), beside.unwrap_or_else(|| bios.into()), rom.to_path_buf());
     let (root, settings, system) = (data.to_path_buf(), data.join("play.txt"), system.to_string());
     let make = move |cc: &eframe::CreationContext| {
         theme(&cc.egui_ctx);

@@ -197,7 +197,7 @@ pub fn ready(data: &Path, db: &Connection, system: &str, rom: &str) -> Result<Re
         if let Some(At::Own(p, _)) = &save {
             known = crate::saves::core(p, known);
         }
-        core_at = core(&cores(e, &program, data)?, known)?.to_string_lossy().into_owned();
+        core_at = core(&cores(e, &program, data)?, known, e.name == OWN)?.to_string_lossy().into_owned();
     }
     let fill = |a: &String| match a.as_str() {
         "{core}" => core_at.clone(),
@@ -623,8 +623,11 @@ fn cores(e: &Emulator, program: &Path, data: &Path) -> Result<PathBuf> {
     Ok(set.map_or_else(|| home.join("cores"), |s| placed(&home, s)))
 }
 
+/// The ones Deck builds itself, from its `cores` folder.
+const CHANGED: [&str; 2] = ["bluemsx", "gw"];
+
 /// A core, downloaded if it isn't there yet. One that is stays as it is, as another version may not take its saves.
-fn core(dir: &Path, name: &str) -> Result<PathBuf> {
+fn core(dir: &Path, name: &str, own: bool) -> Result<PathBuf> {
     let (os, ext) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", _) => ("windows/x86_64", "dll"),
         ("macos", "aarch64") => ("apple/osx/arm64", "dylib"),
@@ -634,12 +637,25 @@ fn core(dir: &Path, name: &str) -> Result<PathBuf> {
     let file = format!("{name}_libretro.{ext}");
     let path = dir.join(&file);
     if !path.exists() {
-        let zip = fetch(&format!("https://buildbot.libretro.com/nightly/{os}/latest/{file}.zip"))
+        let from = if own && CHANGED.contains(&name) {
+            "https://github.com/czearing/deck/releases/download/cores".into()
+        } else {
+            format!("https://buildbot.libretro.com/nightly/{os}/latest")
+        };
+        let zip = fetch(&format!("{from}/{file}.zip"))
             .context("Couldn't download what plays this system. Check your connection.")?;
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
         let mut core = Vec::new();
         zip.by_name(&file)?.read_to_end(&mut core)?;
         std::fs::create_dir_all(dir)?;
+        // The console's own software can come with it, in a folder with its name.
+        let beside: Vec<String> = zip.file_names().filter(|n| *n != file && !n.ends_with('/')).map(Into::into).collect();
+        for name in beside {
+            let mut f = zip.by_name(&name)?;
+            let to = dir.join(f.enclosed_name().context("A download came with a file that can't be saved")?);
+            std::fs::create_dir_all(to.parent().unwrap_or(dir))?;
+            std::io::copy(&mut f, &mut std::fs::File::create(to)?)?;
+        }
         let part = path.with_extension("part");
         std::fs::write(&part, &core)
             .and_then(|_| std::fs::rename(&part, &path))

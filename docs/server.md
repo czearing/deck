@@ -230,7 +230,7 @@ A server that plays games itself, such as in a browser, can say how, so they're 
 
 Give it an `ETag`, and answer 304 when `If-None-Match` still matches. Only `core` is needed, as libretro's
 [buildbot](https://buildbot.libretro.com/nightly/) names it. Deck uses it for systems it has no core for, and always downloads it
-from there. The rest only counts when Deck plays the system on that same core:
+from there, or for `bluemsx` and `gw` from its own [builds](../cores). The rest only counts when Deck plays the system on that same core:
 
 - `options`: the core's options that aren't at their default.
 - `device`: libretro's number for the controller to plug in.

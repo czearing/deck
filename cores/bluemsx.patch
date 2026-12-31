@@ -1,0 +1,138 @@
+diff --git a/Src/Board/Board.c b/Src/Board/Board.c
+index af77bee..c66b9d9 100644
+--- a/Src/Board/Board.c
++++ b/Src/Board/Board.c
+@@ -1070,7 +1070,7 @@ void boardSaveState(const char* stateFile, int screenshot)
+     machineSaveState(boardMachine);
+ 
+     // Call board dependent save state
+-    boardInfo.saveState(stateFile);
++    boardInfo.saveState();
+ 
+     if (screenshot) {
+         bitmap = archScreenCapture(SC_SMALL, &size, 1);
+diff --git a/Src/Board/Board.h b/Src/Board/Board.h
+index 54e69d3..9cd7aa5 100644
+--- a/Src/Board/Board.h
++++ b/Src/Board/Board.h
+@@ -64,11 +64,11 @@ typedef struct {
+ 
+     void* cpuRef;
+ 
+-    void   (*destroy)();
+-    void   (*softReset)();
+-    void   (*loadState)();
+-    void   (*saveState)();
+-    int    (*getRefreshRate)();
++    void   (*destroy)(void);
++    void   (*softReset)(void);
++    void   (*loadState)(void);
++    void   (*saveState)(void);
++    int    (*getRefreshRate)(void);
+     UInt8* (*getRamPage)(int);
+     void   (*setDataBus)(void*, UInt8, UInt8, int);
+ 
+diff --git a/Src/Memory/sramLoader.c b/Src/Memory/sramLoader.c
+index 46271d9..7dc74bb 100644
+--- a/Src/Memory/sramLoader.c
++++ b/Src/Memory/sramLoader.c
+@@ -76,9 +76,18 @@ const char* sramCreateFilename(const char* romFilename) {
+     return sramCreateFilenameWithSuffix(romFilename, "", NULL);
+ }
+ 
++/* The cartridge's battery memory, for the frontend to keep. The machine's own is smaller. */
++UInt8* cartSram;
++int cartSramSize;
++
+ void sramLoad(const char* filename, UInt8* sram, int length, void* header, int headerLength) {
+     FILE* file;
+ 
++    if (length >= 0x800) {
++        cartSram     = sram;
++        cartSramSize = length;
++    }
++
+     file = fopen(filename, "rb");
+     if (file != NULL) {
+         if (headerLength > 0) {
+diff --git a/libretro-common/include/formats/rxml.h b/libretro-common/include/formats/rxml.h
+index f68e17b..ee090fc 100644
+--- a/libretro-common/include/formats/rxml.h
++++ b/libretro-common/include/formats/rxml.h
+@@ -22,6 +22,20 @@
+ #ifndef __LIBRETRO_SDK_FORMAT_RXML_H__
+ #define __LIBRETRO_SDK_FORMAT_RXML_H__
+ 
++/* RetroArch's own copy is linked beside this one. */
++#define rxml_free_document msx_rxml_free_document
++#define rxml_load_document_owned msx_rxml_load_document_owned
++#define rxml_load_document_owned_opts msx_rxml_load_document_owned_opts
++#define rxml_load_document_string msx_rxml_load_document_string
++#define rxml_load_document_string_opts msx_rxml_load_document_string_opts
++#define rxml_node_attrib msx_rxml_node_attrib
++#define rxml_parse_abort msx_rxml_parse_abort
++#define rxml_parse_begin_owned msx_rxml_parse_begin_owned
++#define rxml_parse_end msx_rxml_parse_end
++#define rxml_parse_step msx_rxml_parse_step
++#define rxml_root_node msx_rxml_root_node
++#define rxml_load_document msx_rxml_load_document
++
+ #include <stddef.h>
+ 
+ #include <retro_common_api.h>
+diff --git a/libretro.c b/libretro.c
+index 2a4f40c..2a9bd0c 100644
+--- a/libretro.c
++++ b/libretro.c
+@@ -1688,6 +1688,30 @@ void retro_run(void)
+       if (!vkbd_active) {
+          for (j = 0; j < EC_KEYBOARD_KEYCOUNT; j++)
+             eventMap[j] = input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, btn_map[j]) ? 1 : 0;
++
++         /* Many games read only the keyboard, so the pad types too. */
++         if (input_devices[0] == RETRO_DEVICE_JOYPAD && !is_spectra)
++         {
++            static const unsigned typed[][2] = {
++               { RETRO_DEVICE_ID_JOYPAD_UP,    EC_UP },
++               { RETRO_DEVICE_ID_JOYPAD_DOWN,  EC_DOWN },
++               { RETRO_DEVICE_ID_JOYPAD_LEFT,  EC_LEFT },
++               { RETRO_DEVICE_ID_JOYPAD_RIGHT, EC_RIGHT },
++               { RETRO_DEVICE_ID_JOYPAD_A,     EC_SPACE },
++               { RETRO_DEVICE_ID_JOYPAD_START, EC_RETURN },
++               { RETRO_DEVICE_ID_JOYPAD_X,     EC_F1 },
++               { RETRO_DEVICE_ID_JOYPAD_Y,     EC_F5 },
++               { RETRO_DEVICE_ID_JOYPAD_L,     EC_1 },
++               { RETRO_DEVICE_ID_JOYPAD_R,     EC_2 },
++               { RETRO_DEVICE_ID_JOYPAD_L2,    EC_3 },
++               { RETRO_DEVICE_ID_JOYPAD_R2,    EC_4 },
++               { RETRO_DEVICE_ID_JOYPAD_L3,    EC_5 },
++               { RETRO_DEVICE_ID_JOYPAD_R3,    EC_ESC },
++            };
++            for (j = 0; j < (int)(sizeof(typed) / sizeof(typed[0])); j++)
++               if (joypad_bits[0] & (1 << typed[j][0]))
++                  eventMap[typed[j][1]] = 1;
++         }
+       }
+ 
+       if (input_devices[0] == RETRO_DEVICE_MAPPER && !is_spectra){
+@@ -1950,14 +1974,20 @@ unsigned retro_get_region(void)
+          return RETRO_REGION_NTSC;
+    }
+ }
++extern UInt8* cartSram;
++extern int cartSramSize;
+ void *retro_get_memory_data(unsigned id)
+ {
++   if ( id == RETRO_MEMORY_SAVE_RAM )
++      return cartSram;
+    if ( id == RETRO_MEMORY_SYSTEM_RAM )
+       return g_mainRam;
+    return NULL;
+ }
+ size_t retro_get_memory_size(unsigned id)
+ {
++   if ( id == RETRO_MEMORY_SAVE_RAM )
++      return cartSramSize;
+    if ( id == RETRO_MEMORY_SYSTEM_RAM )
+       return g_mainRamSize;
+    return 0;

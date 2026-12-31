@@ -1,0 +1,33 @@
+# Builds the cores Deck changes into the release named "cores", where it downloads them from.
+name: cores
+on:
+  push:
+    branches: [main]
+    paths: ["cores/build.sh", "cores/*.patch", ".github/workflows/cores.yml"]
+  workflow_dispatch:
+
+concurrency: cores
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { on: ubuntu-latest, for: windows }
+          - { on: macos-latest, for: macos }
+    runs-on: ${{ matrix.on }}
+    steps:
+      - uses: actions/checkout@v5
+      - if: matrix.for == 'windows'
+        run: sudo apt-get update -qq && sudo apt-get install -yqq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - run: mkdir build && cd build && ../cores/build.sh ${{ matrix.for }}
+      - run: |
+          gh release create cores --latest=false --title "Cores" --notes "The cores Deck changes. It downloads them itself." || true
+          gh release upload cores build/out/*.zip --clobber

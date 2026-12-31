@@ -122,14 +122,14 @@ states you make yourself are synced too. A game always opens at the newest of th
 <details>
 <summary>Supported systems and library settings</summary>
 
-- **Nintendo** — NES, Famicom Disk System, SNES, Nintendo 64, GameCube, Wii, Wii U, Switch, Switch 2, Game Boy, Game Boy Color, Game Boy Advance, DS, 3DS, Virtual Boy, Pokémon Mini
+- **Nintendo** — NES, Famicom Disk System, SNES, Nintendo 64, GameCube, Wii, Wii U, Switch, Switch 2, Game & Watch, Game Boy, Game Boy Color, Game Boy Advance, DS, 3DS, Virtual Boy, Pokémon Mini
 - **Sony** — PlayStation, PlayStation 2, PlayStation 3, PSP
 - **Microsoft** — Xbox, Xbox 360
 - **Sega** — SG-1000, Master System, Game Gear, Genesis, Sega CD, 32X, Saturn, Dreamcast
 - **Atari** — 2600, 5200, 7800, 8-bit, ST, Jaguar, Lynx
 - **NEC** — TurboGrafx-16 and CD, SuperGrafx, PC-FX, PC-88, PC-98
 - **Computers** — PC, Commodore 64, Amiga, ZX Spectrum, Amstrad CPC, MSX, X68000, DOS
-- **Others** — Arcade, Neo Geo, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Vectrex, Supervision
+- **Others** — Arcade, Neo Geo, Neo Geo CD, Neo Geo Pocket, WonderSwan, 3DO, CD-i, ColecoVision, Intellivision, Odyssey 2, Vectrex, Supervision
 
 Deck knows how to start [these emulators](assets/emulators.txt). Any other one works too: put it in an `Emulators` folder
 in your home folder and pick it with **Play with…**, or add it to `emulators.txt` to have it start full screen.
