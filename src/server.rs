@@ -118,7 +118,7 @@ fn web() -> ureq::AgentBuilder {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(5)).timeout_read(Duration::from_secs(30)).user_agent("deck")
 }
 
-fn read(res: ureq::Response) -> Result<Vec<u8>> {
+pub fn read(res: ureq::Response) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     res.into_reader().take(MOST).read_to_end(&mut out)?;
     Ok(out)

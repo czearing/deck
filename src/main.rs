@@ -24,6 +24,7 @@ mod saves;
 #[cfg(feature = "script")]
 mod script;
 mod server;
+mod setup;
 mod sound;
 mod speaker;
 mod steam;

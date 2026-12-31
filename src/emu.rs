@@ -100,6 +100,15 @@ fn catalog(data: &Path) -> Vec<Emulator> {
             None => all.push(e),
         }
     }
+    // Deck also plays what the player's server has a core for.
+    if let Some(own) = all.iter_mut().find(|e| e.name == OWN) {
+        for (system, core) in crate::setup::cores(data) {
+            if !own.systems.contains(&system) {
+                own.systems.push(system.clone());
+                own.cores.push((system, core));
+            }
+        }
+    }
     all
 }
 

@@ -4,6 +4,7 @@ use super::*;
 use crate::input::Act;
 use crate::pads::{self, Pads};
 use crate::saves::SLOTS;
+use crate::setup::Setup;
 use crate::libretro::{self, Core, Pad, Pixels, KEPT, PLAYERS};
 use crate::speaker::Speaker;
 use anyhow::{Context as _, Result};
@@ -23,6 +24,12 @@ const NAMED: [&str; 7] = ["GB", "GBC", "GBA", "NES", "FDS", "SNES", "NDS"];
 /// And only have two to press, which X and Z are for.
 const PAIR: [&str; 5] = ["GB", "GBC", "GBA", "NES", "FDS"];
 
+const DS: &str = "NDS";
+const LAYOUT: &str = "melonds_screen_layout";
+const STACKED: &str = "Top/Bottom";
+/// One of the screens large, and the one that's touched beside it.
+const WIDE: &str = "Hybrid Top";
+
 const MARK: &[u8] = b"DECK1";
 const EVERY: Duration = Duration::from_secs(60);
 
@@ -40,13 +47,20 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
     let _ = std::fs::remove_dir_all(own.join(libretro::OPEN));
     std::fs::create_dir_all(&own)?;
     let (core, bios, rom) = (core.to_path_buf(), bios.to_path_buf(), rom.to_path_buf());
-    let (settings, system) = (data.join("play.txt"), system.to_string());
+    let (root, settings, system) = (data.to_path_buf(), data.join("play.txt"), system.to_string());
     let make = move |cc: &eframe::CreationContext| {
         theme(&cc.egui_ctx);
         if !window {
             crate::full::begin(cc);
         }
-        let game = Playing::open(&core, &rom, &bios, own, stem);
+        let mut setup = Setup::read(&root, &system, &core, &stem);
+        if system == DS {
+            let usual = setup.options.entry(LAYOUT.into()).or_insert(STACKED.into());
+            if Settings::read(&settings).wide {
+                *usual = WIDE.into();
+            }
+        }
+        let game = setup.bios(&bios, &own).and_then(|bios| Playing::open(&core, &rom, &bios, own, stem, setup));
         if let (Ok(g), false) = (&game, window) {
             crate::device::slow_screen(g.core.fps);
         }
@@ -58,6 +72,7 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
 /// The game, and what's kept of it.
 struct Playing {
     core: Core,
+    setup: Setup,
     own: PathBuf,
     stem: String,
     /// What each kind of the cartridge's memory held when it was last written.
@@ -80,11 +95,11 @@ fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Playing {
-    fn open(core: &Path, rom: &Path, bios: &Path, own: PathBuf, stem: String) -> Result<Self> {
-        let core = Core::open(core, rom, bios, &own)?;
+    fn open(core: &Path, rom: &Path, bios: &Path, own: PathBuf, stem: String, mut setup: Setup) -> Result<Self> {
+        let core = Core::open(core, rom, bios, &own, &mut setup)?;
         let (write, jobs) = channel::<Box<dyn FnOnce() + Send>>();
         let writer = std::thread::spawn(move || jobs.into_iter().for_each(|j| j()));
-        let mut g = Playing { core, own, stem, was: Default::default(), write: Some(write), writer: Some(writer) };
+        let mut g = Playing { core, setup, own, stem, was: Default::default(), write: Some(write), writer: Some(writer) };
         for (i, (kind, ext)) in KEPT.iter().enumerate() {
             let have = std::fs::read(g.file(ext)).unwrap_or_default();
             let memory = g.core.kept(*kind);
@@ -223,6 +238,8 @@ struct Settings {
     smooth: bool,
     volume: usize,
     swap: bool,
+    /// The DS's screens side by side.
+    wide: bool,
 }
 
 impl Settings {
@@ -238,24 +255,29 @@ impl Settings {
             smooth: get("smooth", 0) == 1,
             volume: get("volume", 80).min(100),
             swap: get("swap", 0) == 1,
+            wide: get("wide", 0) == 1,
         }
     }
 
     fn write(&self, at: &Path) -> std::io::Result<()> {
-        let Settings { speed, exact, smooth, volume, swap } = *self;
-        let (exact, smooth, swap) = (exact as u8, smooth as u8, swap as u8);
-        store(at, format!("speed={speed}\nexact={exact}\nsmooth={smooth}\nvolume={volume}\nswap={swap}\n").as_bytes())
+        let Settings { speed, exact, smooth, volume, swap, wide } = *self;
+        let (exact, smooth, swap, wide) = (exact as u8, smooth as u8, swap as u8, wide as u8);
+        store(at, format!("speed={speed}\nexact={exact}\nsmooth={smooth}\nvolume={volume}\nswap={swap}\nwide={wide}\n").as_bytes())
     }
 
-    fn rows(&self) -> [(&'static str, String); 5] {
+    fn rows(&self, system: &str) -> Vec<(&'static str, String)> {
         let pick = |on: bool, a: &str, b: &str| if on { a } else { b }.to_string();
-        [
+        let mut rows = vec![
             ("Fast forward", format!("{}×", self.speed)),
             ("Screen size", pick(self.exact, "Pixel perfect", "Fit")),
             ("Picture", pick(self.smooth, "Smooth", "Pixelated")),
             ("Volume", format!("{}%", self.volume)),
             ("Swap A and B", pick(self.swap, "On", "Off")),
-        ]
+        ];
+        if system == DS {
+            rows.push(("Screens", pick(self.wide, "Side by side", "Stacked")));
+        }
+        rows
     }
 
     fn turn(&mut self, row: usize, up: bool) {
@@ -264,7 +286,11 @@ impl Settings {
             1 => self.exact = !self.exact,
             2 => self.smooth = !self.smooth,
             3 => self.volume = if up { (self.volume + 5).min(100) } else { self.volume.saturating_sub(5) },
-            _ => self.swap = !self.swap,
+            4 => self.swap = !self.swap,
+            _ => {
+                self.wide = !self.wide;
+                libretro::with(|h| h.choose(LAYOUT, if self.wide { WIDE } else { STACKED }));
+            }
         }
     }
 }
@@ -582,7 +608,7 @@ impl Player {
             }
             (Screen::Settings(_), Act::Back) => self.screen = Screen::Menu(items.len() - 2),
             (Screen::Settings(at), Act::Up) => *at = at.saturating_sub(1),
-            (Screen::Settings(at), Act::Down) => *at = (*at + 1).min(4),
+            (Screen::Settings(at), Act::Down) => *at = (*at + 1).min(self.settings.rows(&self.system).len() - 1),
             (Screen::Settings(at), Act::Left | Act::Right | Act::Ok) => {
                 self.settings.turn(*at, a != Act::Left);
                 self.picture = None;
@@ -647,6 +673,9 @@ impl Player {
         if pause {
             self.pause(ctx, false);
             return false;
+        }
+        if let (Ok(g), false) = (&self.game, NAMED.contains(&&*self.system)) {
+            pads.iter_mut().for_each(|p| g.setup.press(p));
         }
         self.touch(ctx, &mut pads[0]);
         libretro::with(|h| h.pads.copy_from_slice(&pads));
@@ -830,8 +859,9 @@ impl Player {
                 }
             }
             Screen::Settings(at) => {
-                for (i, (name, value)) in self.settings.rows().iter().enumerate() {
-                    let r = row(5, i, 460.0);
+                let rows = self.settings.rows(&self.system);
+                for (i, (name, value)) in rows.iter().enumerate() {
+                    let r = row(rows.len(), i, 460.0);
                     let on = i == *at;
                     p.rect_filled(r, 10.0, if on { ACCENT } else { SURFACE_3 });
                     let color = if on { BG } else { TEXT };

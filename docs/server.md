@@ -19,6 +19,8 @@ Only the first request is at a fixed address. The rest are under the `api` it na
 | `GET {api}/games/{id}`   | Downloads a game. Optional                      |
 | `GET {api}/games/{id}/files` | Lists what's in a game that's a folder. Optional |
 | `GET {api}/games/{id}/sums` | Tells what changed in one. Optional      |
+| `GET {api}/systems`      | Says how each system is played. Optional        |
+| `GET {api}/games/{id}/setup` | Says what one game needs for that. Optional |
 | `POST {api}/uploads`     | Starts adding a game. Optional, admins only     |
 | `PUT {api}/uploads/{id}/{n}` | Sends a piece of it                         |
 | `POST {api}/uploads/{id}` | Finishes it                                    |
@@ -216,6 +218,37 @@ hex and one after another. The last block is shorter:
 `saves` is there too if the game has it. Answer 202 with `{ "done": 0.4 }` while it's still being worked out, and Deck asks again.
 
 When a part is added to a console game that's one folder, move what's there to `My Game/Original` first.
+
+## Playing them the same way
+
+A server that plays games itself, such as in a browser, can say how, so they're the same in Deck's own player.
+`GET {api}/systems` lists the systems it plays on a libretro core:
+
+```json
+{ "systems": { "A52": { "core": "a5200", "options": { "a5200_bios": "internal" }, "device": 257, "buttons": [[0, 8], [8, 0]] } } }
+```
+
+Give it an `ETag`, and answer 304 when `If-None-Match` still matches. Only `core` is needed, as libretro's
+[buildbot](https://buildbot.libretro.com/nightly/) names it. Deck uses it for systems it has no core for, and always downloads it
+from there. The rest only counts when Deck plays the system on that same core:
+
+- `options`: the core's options that aren't at their default.
+- `device`: libretro's number for the controller to plug in.
+- `buttons`: the ones that do something else, each as its place on a RetroPad and what it does, or `null` for nothing. 0 to 15
+  are libretro's buttons, and 16 to 23 push a stick: the left one right, left, down and up, then the right one. Deck keeps its own
+  for Nintendo's consoles.
+- `stick`: what the right stick presses, as up, down, left and right.
+- `save`: the ending of the file the core keeps saves in, if it doesn't hand them over.
+- `setup`: set when games need something of their own. Change it whenever that could have changed.
+
+`GET {api}/games/{id}/setup` answers with that for one game. All of it is optional, and files are in base64:
+
+```json
+{ "options": { "wswan_rotate_display": "portrait" }, "rom": "…", "files": [{ "file": "colecovision.rom", "data": "…" }] }
+```
+
+`rom` is given to the core in place of the game's file, which stays as it is. `files` are the console's own software. Deck asks
+when it downloads a game or first plays it, and keeps the answer until `setup` changes.
 
 ## Adding games
 

@@ -63,8 +63,13 @@ impl App {
                     let program = g.system == pc::ID;
                     let mut how = if program { Ok(pc::ready(&g.path)?) } else { emu::ready(&data, &db, &g.system, &g.path)? };
                     let Ok(ready) = &how else { return Ok(how) };
-                    if server::get(&data).is_none() || !crate::net::online() {
-                        return Ok(how);
+                    let Some(server) = server::get(&data).filter(|_| crate::net::online()) else { return Ok(how) };
+                    if ready.key == emu::OWN {
+                        // It plays without, only not as well.
+                        let id = cloud::id(&db, &g.system, &g.path)?;
+                        if let Err(e) = crate::setup::fetch(&data, &server, &g.system, &id, &g.path) {
+                            eprintln!("setup: {e:?}");
+                        }
                     }
                     let sync = || {
                         if program && saves::unknown(&db, &g.path) {

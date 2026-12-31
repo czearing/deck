@@ -88,6 +88,9 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
             }
             if let Some(s) = server::get(&data) {
                 let was = tag::late(&db)?;
+                if let Err(e) = crate::setup::renew(&data, &s) {
+                    eprintln!("systems: {e:?}");
+                }
                 match tag::scan_server(&mut db, &s) {
                     Ok(n) => {
                         found += n;

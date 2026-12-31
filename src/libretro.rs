@@ -1,5 +1,6 @@
 //! Runs a libretro core: an emulator without a window, menus or settings of its own. Only cores that draw in memory
 //! are taken, as those cost least and work alike, so no system needs code here. One core runs per process.
+use crate::setup::Setup;
 use anyhow::{bail, ensure, Context, Result};
 use libloading::Library;
 use std::collections::HashMap;
@@ -149,9 +150,22 @@ pub struct Host {
     retimed: bool,
     pixels: Pixels,
     options: HashMap<CString, CString>,
+    /// What to choose instead of the core's defaults, where it has that choice.
+    set: HashMap<String, String>,
+    changed: bool,
     discs: Option<Discs>,
     gpu: bool,
     folders: [CString; 2],
+}
+
+impl Host {
+    /// Changes one of the core's options while it runs.
+    pub fn choose(&mut self, key: &str, value: &str) {
+        let (Ok(key), Ok(value)) = (CString::new(key), CString::new(value)) else { return };
+        // The core may still hold on to the old one.
+        std::mem::forget(self.options.insert(key, value));
+        self.changed = true;
+    }
 }
 
 static HOST: Mutex<Option<Host>> = Mutex::new(None);
@@ -202,20 +216,16 @@ unsafe extern "C" fn environment(what: c_uint, data: *mut c_void) -> bool {
             while !at.is_null() && !(*at).key.is_null() {
                 // "What it's called; usual|other|other"
                 let (key, all) = (text((*at).key), text((*at).value).to_string_lossy().into_owned());
-                let usual = all.split_once("; ").map_or("", |v| v.1).split('|').next().unwrap_or("");
-                let usual = match key.as_bytes() {
-                    // A frame around the game only makes it smaller.
-                    b"mgba_sgb_borders" => "OFF",
-                    // A wide screen fits one of the DS's large and the one that's touched beside it.
-                    b"melonds_screen_layout" => "Hybrid Top",
-                    b"melonds_touch_mode" => "Touch",
-                    _ => usual,
-                };
-                host(|h| _ = h.options.entry(key).or_insert_with(|| CString::new(usual).unwrap_or_default()));
+                let all: Vec<&str> = all.split_once("; ").map_or("", |v| v.1).split('|').collect();
+                host(|h| {
+                    let set = h.set.get(&*key.to_string_lossy()).map(String::as_str).filter(|v| all.contains(v));
+                    let value = CString::new(set.unwrap_or(all[0])).unwrap_or_default();
+                    h.options.entry(key).or_insert(value);
+                });
                 at = at.add(1);
             }
         }
-        17 => return put(data, false),
+        17 => return put(data, host(|h| std::mem::take(&mut h.changed))),
         32 => host(|h| (h.av, h.retimed) = (*data.cast::<Av>(), true)),
         37 => host(|h| h.av.geometry = *data.cast::<Geometry>()),
         39 => return put(data, 0 as c_uint),
@@ -313,9 +323,13 @@ pub struct Core {
 
 impl Core {
     /// Opens a game. `system` is where BIOS files are, and `own` where a core puts files of its own.
-    pub fn open(core: &Path, game: &Path, system: &Path, own: &Path) -> Result<Core> {
+    pub fn open(core: &Path, game: &Path, system: &Path, own: &Path, setup: &mut Setup) -> Result<Core> {
         let path = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).context("That name can't be used");
-        host(|h| Ok::<_, anyhow::Error>((h.wants, h.folders) = ([true; 2], [path(system)?, path(own)?])))?;
+        let (folders, mut set) = ([path(system)?, path(own)?], std::mem::take(&mut setup.options));
+        // A frame around the game only makes it smaller.
+        set.insert("mgba_sgb_borders".into(), "OFF".into());
+        set.entry("melonds_touch_mode".into()).or_insert("Touch".into());
+        host(|h| (h.wants, h.folders, h.set) = ([true; 2], folders, set));
         // SAFETY: these are libretro's functions with their documented types, in the order it asks for.
         unsafe {
             // Never unloaded: it ends with the process.
@@ -353,13 +367,17 @@ impl Core {
             } else if !info.by_path {
                 data = std::fs::read(game).context("The game's file couldn't be read")?;
             }
-            let file = core.to_string_lossy().contains("melonds_").then(|| own.join(at.file_stem().unwrap_or_default()));
-            let file = file.map(|f| PathBuf::from(f.into_os_string().into_string().unwrap_or_default() + ".sav"));
+            if let Some(rom) = setup.rom.take().filter(|_| !info.by_path) {
+                data = rom;
+            }
+            let ds = core.to_string_lossy().contains("melonds_");
+            let ending = setup.save.as_deref().or(ds.then_some("sav"));
+            let file = ending.map(|e| own.join(format!("{}.{e}", at.file_stem().unwrap_or_default().to_string_lossy())));
             if let Some(f) = &file {
                 let srm = own.join(format!("{}.{}", game.file_stem().unwrap_or_default().to_string_lossy(), KEPT[0].1));
                 if srm.exists() {
                     std::fs::copy(srm, f).context("The game's save couldn't be read")?;
-                } else if f.exists() {
+                } else if ds && f.exists() {
                     std::fs::remove_file(f)?;
                 }
             }
@@ -376,6 +394,10 @@ impl Core {
             if !opened {
                 ensure!(!gpu, "This one needs an emulator of its own");
                 bail!(if said.is_empty() { "The game couldn't be opened. It may need a BIOS file, or be damaged.".into() } else { said });
+            }
+            if let Some(device) = setup.device {
+                let plug: unsafe extern "C" fn(c_uint, c_uint) = get!("set_controller_port_device");
+                plug(0, device);
             }
             let timing: unsafe extern "C" fn(*mut Av) = get!("get_system_av_info");
             let mut av = Av::default();

@@ -1275,6 +1275,9 @@ fn fetch(db: &mut Connection, id: u32, from: &str, name: &str, dir: &Path, mut s
         done += n;
     }
     landed(db, id, from, &to, size as u64)?;
+    // So it's also right without a connection. Asked for again when it's played, if this fails.
+    let system: String = db.query_row("SELECT system FROM game WHERE id=?", [id], |r| r.get(0))?;
+    let _ = crate::setup::fetch(&folder(db), &server, &system, name, &to.to_string_lossy());
     Ok(true)
 }
 
