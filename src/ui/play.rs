@@ -86,7 +86,7 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
             let on = Settings::read(&settings).own[i];
             setup.options.insert(OWN[i].option.into(), OWN[i].picks[on as usize].1.into());
         }
-        let game = setup.bios(&bios, &own).and_then(|bios| Playing::open(&core, &rom, &bios, own, stem, setup));
+        let game = setup.bios(&bios, &own).and_then(|bios| Playing::open(&core, &rom, &bios, own, stem, setup, cc.gl.clone()));
         if let (Ok(g), false) = (&game, window) {
             crate::device::slow_screen(g.core.fps);
         }
@@ -121,8 +121,8 @@ fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Playing {
-    fn open(core: &Path, rom: &Path, bios: &Path, own: PathBuf, stem: String, mut setup: Setup) -> Result<Self> {
-        let core = Core::open(core, rom, bios, &own, &mut setup)?;
+    fn open(core: &Path, rom: &Path, bios: &Path, own: PathBuf, stem: String, mut setup: Setup, gl: Option<Arc<eframe::glow::Context>>) -> Result<Self> {
+        let core = Core::open(core, rom, bios, &own, &mut setup, gl)?;
         let (write, jobs) = channel::<Box<dyn FnOnce() + Send>>();
         let writer = std::thread::spawn(move || jobs.into_iter().for_each(|j| j()));
         let mut g = Playing { core, setup, own, stem, was: Default::default(), write: Some(write), writer: Some(writer) };

@@ -8,6 +8,7 @@ mod delta;
 mod device;
 mod emu;
 mod full;
+mod gpu;
 mod guide;
 mod history;
 mod icons;

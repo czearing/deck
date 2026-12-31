@@ -1,5 +1,6 @@
-//! Runs a libretro core: an emulator without a window, menus or settings of its own. Only cores that draw in memory
-//! are taken, as those cost least and work alike, so no system needs code here. One core runs per process.
+//! Runs a libretro core: an emulator without a window, menus or settings of its own. No system needs code
+//! here. One core runs per process.
+use crate::gpu::{Ask, Gpu};
 use crate::setup::Setup;
 use anyhow::{bail, ensure, Context, Result};
 use libloading::Library;
@@ -7,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_uint, c_void, CStr, CString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -154,7 +155,9 @@ pub struct Host {
     set: HashMap<String, String>,
     changed: bool,
     discs: Option<Discs>,
-    gpu: bool,
+    gpu: Option<Gpu>,
+    /// It asked for a way to draw that isn't here.
+    refused: bool,
     folders: [CString; 2],
 }
 
@@ -201,8 +204,11 @@ unsafe extern "C" fn environment(what: c_uint, data: *mut c_void) -> bool {
         }
         13 => host(|h| h.discs = (!data.is_null()).then(|| *data.cast::<Discs>())),
         14 => {
-            host(|h| h.gpu = true);
-            return false;
+            return host(|h| {
+                let fits = h.gpu.as_mut().is_some_and(|g| g.take(&mut *data.cast::<Ask>()));
+                h.refused |= !fits;
+                fits
+            })
         }
         15 => {
             let v = &mut *data.cast::<Variable>();
@@ -226,6 +232,7 @@ unsafe extern "C" fn environment(what: c_uint, data: *mut c_void) -> bool {
             }
         }
         17 => return put(data, host(|h| std::mem::take(&mut h.changed))),
+        27 => return put(data, log as unsafe extern "C" fn(c_uint, *const c_char)),
         32 => host(|h| (h.av, h.retimed) = (*data.cast::<Av>(), true)),
         37 => host(|h| h.av.geometry = *data.cast::<Geometry>()),
         39 => return put(data, 0 as c_uint),
@@ -239,7 +246,7 @@ unsafe extern "C" fn environment(what: c_uint, data: *mut c_void) -> bool {
 
 unsafe extern "C" fn video(data: *const c_void, w: c_uint, h: c_uint, pitch: usize) {
     // Nothing given means the same picture again.
-    if data.is_null() || data as isize == -1 || w == 0 || h == 0 {
+    if data.is_null() || w == 0 || h == 0 {
         return;
     }
     let (w, h) = (w as usize, h as usize);
@@ -247,15 +254,23 @@ unsafe extern "C" fn video(data: *const c_void, w: c_uint, h: c_uint, pitch: usi
         if !host.wants[0] {
             return;
         }
-        let row = w * host.pixels.bytes();
+        // This is how it says that it drew with the graphics chip.
+        let (data, pitch, pixels, upward) = if data as isize == -1 {
+            let Some((read, upward)) = host.gpu.as_mut().and_then(|g| g.picture([w, h])) else { return };
+            (read.as_ptr(), w * 4, Pixels::Xrgb8888, upward)
+        } else {
+            (data.cast::<u8>(), pitch, host.pixels, false)
+        };
+        let row = w * pixels.bytes();
         let f = &mut host.frame;
-        if f.size != [w, h] || f.pixels != host.pixels {
-            (f.size, f.pixels) = ([w, h], host.pixels);
+        if f.size != [w, h] || f.pixels != pixels {
+            (f.size, f.pixels) = ([w, h], pixels);
             f.data = vec![0; row * h];
             host.fresh = true;
         }
         for (y, to) in f.data.chunks_exact_mut(row).enumerate() {
-            let from = std::slice::from_raw_parts(data.cast::<u8>().add(y * pitch), row);
+            let y = if upward { h - 1 - y } else { y };
+            let from = std::slice::from_raw_parts(data.add(y * pitch), row);
             if from != to {
                 to.copy_from_slice(from);
                 host.fresh = true;
@@ -276,6 +291,9 @@ unsafe extern "C" fn samples(data: *const i16, frames: usize) -> usize {
 }
 
 unsafe extern "C" fn poll() {}
+
+/// Some cores can't do without. What they print has more to it, which is left alone.
+unsafe extern "C" fn log(_: c_uint, _: *const c_char) {}
 
 unsafe extern "C" fn state(port: c_uint, device: c_uint, index: c_uint, id: c_uint) -> i16 {
     host(|h| {
@@ -298,6 +316,15 @@ unsafe extern "C" fn state(port: c_uint, device: c_uint, index: c_uint, id: c_ui
 }
 
 type Call = unsafe extern "C" fn();
+
+/// Lets the core draw with the graphics chip for as long as `f` takes. Some do when a state is kept or put back too.
+fn drawing<T>(f: impl FnOnce() -> T) -> T {
+    let swap = |to: fn(&mut Gpu)| host(|h| h.gpu.as_mut().map(to));
+    swap(Gpu::begin);
+    let t = f();
+    swap(Gpu::end);
+    t
+}
 
 /// The kinds of memory a cartridge keeps, and the file each goes in.
 pub const KEPT: [(c_uint, &str); 2] = [(0, "srm"), (1, "rtc")];
@@ -323,13 +350,13 @@ pub struct Core {
 
 impl Core {
     /// Opens a game. `system` is where BIOS files are, and `own` where a core puts files of its own.
-    pub fn open(core: &Path, game: &Path, system: &Path, own: &Path, setup: &mut Setup) -> Result<Core> {
+    pub fn open(core: &Path, game: &Path, system: &Path, own: &Path, setup: &mut Setup, gl: Option<Arc<eframe::glow::Context>>) -> Result<Core> {
         let path = |p: &Path| CString::new(p.to_string_lossy().as_bytes()).context("That name can't be used");
         let (folders, mut set) = ([path(system)?, path(own)?], std::mem::take(&mut setup.options));
         // A frame around the game only makes it smaller.
         set.insert("mgba_sgb_borders".into(), "OFF".into());
         set.entry("melonds_touch_mode".into()).or_insert("Touch".into());
-        host(|h| (h.wants, h.folders, h.set) = ([true; 2], folders, set));
+        host(|h| (h.wants, h.folders, h.set, h.gpu) = ([true; 2], folders, set, gl.map(Gpu::new)));
         // SAFETY: these are libretro's functions with their documented types, in the order it asks for.
         unsafe {
             // Never unloaded: it ends with the process.
@@ -390,9 +417,9 @@ impl Core {
             };
             let load: unsafe extern "C" fn(*const Content) -> bool = get!("load_game");
             let opened = load(&content);
-            let (gpu, said) = host(|h| (h.gpu, std::mem::take(&mut h.said)));
+            let (refused, said) = host(|h| (h.refused, std::mem::take(&mut h.said)));
             if !opened {
-                ensure!(!gpu, "This one needs an emulator of its own");
+                ensure!(!refused, "This one needs an emulator of its own");
                 bail!(if said.is_empty() { "The game couldn't be opened. It may need a BIOS file, or be damaged.".into() } else { said });
             }
             if let Some(device) = setup.device {
@@ -402,7 +429,13 @@ impl Core {
             let timing: unsafe extern "C" fn(*mut Av) = get!("get_system_av_info");
             let mut av = Av::default();
             timing(&mut av);
-            host(|h| h.av = av);
+            let ready = host(|h| {
+                h.av = av;
+                h.gpu.as_mut().and_then(|g| g.make(av.geometry.most.map(|v| v as usize)))
+            });
+            if let Some(ready) = ready {
+                ready();
+            }
             Ok(Core {
                 run: get!("run"),
                 unload: get!("unload_game"),
@@ -425,7 +458,7 @@ impl Core {
     pub fn run(&mut self, picture: bool, sound: bool) {
         host(|h| h.wants = [picture, sound]);
         // SAFETY: a game is loaded, and this is the thread that loaded it.
-        unsafe { (self.run)() };
+        drawing(|| unsafe { (self.run)() });
         host(|h| {
             if !sound {
                 h.sound.clear();
@@ -440,7 +473,7 @@ impl Core {
         // SAFETY: the buffer is as big as the core asked for.
         unsafe {
             let mut b = vec![0u8; (self.size)()];
-            (!b.is_empty() && (self.save)(b.as_mut_ptr().cast(), b.len())).then_some(b)
+            (!b.is_empty() && drawing(|| (self.save)(b.as_mut_ptr().cast(), b.len()))).then_some(b)
         }
     }
 
@@ -451,7 +484,7 @@ impl Core {
             return false;
         }
         // SAFETY: the core checks what it's given, and is told how long it is.
-        unsafe { (self.load)(state.as_ptr().cast(), state.len()) }
+        drawing(|| unsafe { (self.load)(state.as_ptr().cast(), state.len()) })
     }
 
     /// What the cartridge or memory card holds now.
