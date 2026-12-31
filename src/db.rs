@@ -1045,7 +1045,11 @@ fn count(db: &Connection, f: Facet) -> Result<Vec<(String, u32)>> {
         return Ok(out);
     }
     let sql = match f {
-        Facet::Decade => format!("SELECT (year/10*10)||'s', count(*) FROM game WHERE {here} AND year>0 GROUP BY 1 ORDER BY 1 DESC"),
+        // By year first, which its index has in order already.
+        Facet::Decade => format!(
+            "SELECT (year/10*10)||'s', sum(n) FROM (SELECT year, count(*) n FROM game WHERE {here} AND year>0 GROUP BY year)
+            GROUP BY 1 ORDER BY 1 DESC"
+        ),
         _ => {
             let by = if f == Facet::System { "1" } else { "2 DESC, 1" };
             format!("SELECT {c}, count(*) FROM game WHERE {here} AND {c} IS NOT NULL GROUP BY {c} ORDER BY {by} LIMIT 500")

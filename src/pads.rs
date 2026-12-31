@@ -1,6 +1,6 @@
 //! Every controller, read the same way on every system. `Pads` is how they stand now, for a game that looks each frame.
 //! `Watch` sleeps until one moves, for menus.
-use gilrs::{Axis, Button, Gamepad, Gilrs};
+use gilrs::{Axis, Button, Gamepad, Gilrs, GilrsBuilder};
 
 #[cfg(windows)]
 mod windows;
@@ -36,6 +36,11 @@ impl Pad {
     pub fn is(&self, b: Button) -> bool {
         BUTTONS.iter().position(|k| *k == b).is_some_and(|n| self.held & 1 << n != 0)
     }
+}
+
+/// The general service, without rumble: that alone would wake the processor 20 times a second for as long as it's open.
+fn service() -> Option<Gilrs> {
+    GilrsBuilder::new().with_force_feedback(false).build().ok()
 }
 
 /// Those the general service knows of.

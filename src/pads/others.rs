@@ -1,12 +1,12 @@
 //! Systems whose general service is quick to start and wakes who waits for it.
-use super::{known, Pad};
+use super::{known, service, Pad};
 use gilrs::Gilrs;
 
 pub struct Pads(Option<Gilrs>);
 
 impl Pads {
     pub fn new() -> Self {
-        Pads(Gilrs::new().ok())
+        Pads(service())
     }
 
     pub fn read(&mut self) -> Vec<Pad> {

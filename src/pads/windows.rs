@@ -1,7 +1,7 @@
 //! Xbox-style controllers read straight from Windows, which costs far less than its general controller service. That
 //! service is still what reads other makes, so it's used whenever one is connected, and never otherwise: once the device
 //! has slept, it can keep a program that loaded it from ever closing.
-use super::{known, Pad};
+use super::{known, service, Pad};
 use gilrs::{Button, Gilrs};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND};
@@ -90,7 +90,7 @@ impl Pads {
             self.again = changed;
         }
         if changed {
-            self.other = other().then(Gilrs::new).and_then(Result::ok).map(|g| (g, Instant::now()));
+            self.other = other().then(service).flatten().map(|g| (g, Instant::now()));
         }
         // By now it has found every controller, and goes unless only it can read one.
         let slots = self.slots.len();
