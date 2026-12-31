@@ -13,7 +13,7 @@ fi
 get() { # name, repository, commit
   rm -rf "$1" && mkdir "$1" && cd "$1"
   git init -q && git fetch -q --depth 1 "https://github.com/libretro/$2" "$3" && git checkout -q FETCH_HEAD
-  git apply "$here/$1.patch"
+  git apply --ignore-whitespace "$here/$1.patch" # some of their sources end lines the Windows way
 }
 
 build() { # compiler flags

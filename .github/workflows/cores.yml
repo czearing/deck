@@ -18,6 +18,7 @@ env:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { on: ubuntu-latest, for: windows }
@@ -27,6 +28,7 @@ jobs:
       - uses: actions/checkout@v5
       - if: matrix.for == 'windows'
         run: sudo apt-get update -qq && sudo apt-get install -yqq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
-      - run: mkdir build && cd build && ../cores/build.sh ${{ matrix.for }}
       - run: gh release create cores --latest=false --title "Cores" --notes "The cores Deck plays games on. It downloads them itself." || true
+      - run: cores/pin.sh ${{ matrix.for }}
+      - run: mkdir build && cd build && ../cores/build.sh ${{ matrix.for }}
       - run: cores/pin.sh ${{ matrix.for }} build/out
