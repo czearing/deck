@@ -24,11 +24,39 @@ const NAMED: [&str; 7] = ["GB", "GBC", "GBA", "NES", "FDS", "SNES", "NDS"];
 /// And only have two to press, which X and Z are for.
 const PAIR: [&str; 5] = ["GB", "GBC", "GBA", "NES", "FDS"];
 
-const DS: &str = "NDS";
-const LAYOUT: &str = "melonds_screen_layout";
-const STACKED: &str = "Top/Bottom";
-/// One of the screens large, and the one that's touched beside it.
-const WIDE: &str = "Hybrid Top";
+/// A setting only some systems have, which is one of their core's options.
+struct Own {
+    systems: &'static [&'static str],
+    name: &'static str,
+    /// What it's kept as.
+    key: &'static str,
+    option: &'static str,
+    /// What to call each choice, and what the core does. The first is the usual one.
+    picks: [(&'static str, &'static str); 2],
+}
+
+const OWN: [Own; 2] = [
+    Own {
+        systems: &["NDS"],
+        name: "Screens",
+        key: "wide",
+        option: "melonds_screen_layout",
+        // Side by side, one is large and the one that's touched is next to it.
+        picks: [("Stacked", "Top/Bottom"), ("Side by side", "Hybrid Top")],
+    },
+    // Smooths the flicker some games use for transparency.
+    Own {
+        systems: &["GB", "GBC", "GBA"],
+        name: "Frame blending",
+        key: "blend",
+        option: "mgba_interframe_blending",
+        picks: [("Off", "OFF"), ("On", "mix")],
+    },
+];
+
+fn own_of(system: &str) -> Option<usize> {
+    OWN.iter().position(|o| o.systems.contains(&system))
+}
 
 const MARK: &[u8] = b"DECK1";
 const EVERY: Duration = Duration::from_secs(60);
@@ -54,11 +82,9 @@ pub fn open(data: &Path, system: &str, core: &Path, bios: &Path, rom: &Path, win
             crate::full::begin(cc);
         }
         let mut setup = Setup::read(&root, &system, &core, &stem);
-        if system == DS {
-            let usual = setup.options.entry(LAYOUT.into()).or_insert(STACKED.into());
-            if Settings::read(&settings).wide {
-                *usual = WIDE.into();
-            }
+        if let Some(i) = own_of(&system) {
+            let on = Settings::read(&settings).own[i];
+            setup.options.insert(OWN[i].option.into(), OWN[i].picks[on as usize].1.into());
         }
         let game = setup.bios(&bios, &own).and_then(|bios| Playing::open(&core, &rom, &bios, own, stem, setup));
         if let (Ok(g), false) = (&game, window) {
@@ -238,8 +264,8 @@ struct Settings {
     smooth: bool,
     volume: usize,
     swap: bool,
-    /// The DS's screens side by side.
-    wide: bool,
+    /// Whether each of `OWN` is on its second choice.
+    own: [bool; OWN.len()],
 }
 
 impl Settings {
@@ -255,14 +281,15 @@ impl Settings {
             smooth: get("smooth", 0) == 1,
             volume: get("volume", 80).min(100),
             swap: get("swap", 0) == 1,
-            wide: get("wide", 0) == 1,
+            own: OWN.map(|o| get(o.key, 0) == 1),
         }
     }
 
     fn write(&self, at: &Path) -> std::io::Result<()> {
-        let Settings { speed, exact, smooth, volume, swap, wide } = *self;
-        let (exact, smooth, swap, wide) = (exact as u8, smooth as u8, swap as u8, wide as u8);
-        store(at, format!("speed={speed}\nexact={exact}\nsmooth={smooth}\nvolume={volume}\nswap={swap}\nwide={wide}\n").as_bytes())
+        let Settings { speed, exact, smooth, volume, swap, own } = *self;
+        let (exact, smooth, swap) = (exact as u8, smooth as u8, swap as u8);
+        let own: String = OWN.iter().zip(own).map(|(o, on)| format!("{}={}\n", o.key, on as u8)).collect();
+        store(at, format!("speed={speed}\nexact={exact}\nsmooth={smooth}\nvolume={volume}\nswap={swap}\n{own}").as_bytes())
     }
 
     fn rows(&self, system: &str) -> Vec<(&'static str, String)> {
@@ -272,15 +299,15 @@ impl Settings {
             ("Screen size", pick(self.exact, "Pixel perfect", "Fit")),
             ("Picture", pick(self.smooth, "Smooth", "Pixelated")),
             ("Volume", format!("{}%", self.volume)),
-            ("Swap A and B", pick(self.swap, "On", "Off")),
+            (if NAMED.contains(&system) { "Xbox button layout" } else { "Swap A and B" }, pick(self.swap, "On", "Off")),
         ];
-        if system == DS {
-            rows.push(("Screens", pick(self.wide, "Side by side", "Stacked")));
+        if let Some(i) = own_of(system) {
+            rows.push((OWN[i].name, OWN[i].picks[self.own[i] as usize].0.into()));
         }
         rows
     }
 
-    fn turn(&mut self, row: usize, up: bool) {
+    fn turn(&mut self, system: &str, row: usize, up: bool) {
         match row {
             0 => self.speed = if up { (self.speed + 1).min(4) } else { (self.speed - 1).max(2) },
             1 => self.exact = !self.exact,
@@ -288,8 +315,9 @@ impl Settings {
             3 => self.volume = if up { (self.volume + 5).min(100) } else { self.volume.saturating_sub(5) },
             4 => self.swap = !self.swap,
             _ => {
-                self.wide = !self.wide;
-                libretro::with(|h| h.choose(LAYOUT, if self.wide { WIDE } else { STACKED }));
+                let Some(i) = own_of(system) else { return };
+                self.own[i] = !self.own[i];
+                libretro::with(|h| h.choose(OWN[i].option, OWN[i].picks[self.own[i] as usize].1));
             }
         }
     }
@@ -546,12 +574,12 @@ impl Player {
         }
     }
 
-    fn items(&self) -> Vec<&'static str> {
-        let mut v = vec!["Resume", "Save", "Save states"];
+    fn items(&self) -> Vec<(char, &'static str)> {
+        let mut v = vec![(icon::PLAY, "Resume"), (icon::SAVE, "Save"), (icon::HISTORY, "Save states")];
         if self.game.as_ref().is_ok_and(|g| g.core.disc().is_some()) {
-            v.push("Change disc");
+            v.push((icon::DISC, "Change disc"));
         }
-        v.extend(["Settings", "Save & exit"]);
+        v.extend([(icon::TUNE, "Settings"), (icon::EXIT, "Save & exit")]);
         v
     }
 
@@ -568,7 +596,7 @@ impl Player {
             (Screen::Menu(_), Act::Back | Act::Power) => self.resume(),
             (Screen::Menu(at), Act::Up) => *at = at.saturating_sub(1),
             (Screen::Menu(at), Act::Down) => *at = (*at + 1).min(items.len() - 1),
-            (Screen::Menu(at), Act::Ok) => match items[*at] {
+            (Screen::Menu(at), Act::Ok) => match items[*at].1 {
                 "Resume" => self.resume(),
                 "Save" => self.save(0, ctx),
                 "Save states" => self.screen = Screen::States(0, self.slots[0].is_none(), false),
@@ -610,7 +638,7 @@ impl Player {
             (Screen::Settings(at), Act::Up) => *at = at.saturating_sub(1),
             (Screen::Settings(at), Act::Down) => *at = (*at + 1).min(self.settings.rows(&self.system).len() - 1),
             (Screen::Settings(at), Act::Left | Act::Right | Act::Ok) => {
-                self.settings.turn(*at, a != Act::Left);
+                self.settings.turn(&self.system, *at, a != Act::Left);
                 self.picture = None;
                 if let Err(e) = self.settings.write(&self.file) {
                     self.say(e.to_string());
@@ -841,18 +869,27 @@ impl Player {
         match &mut self.screen {
             Screen::Game => {}
             Screen::Menu(_) | Screen::Discs(_) => {
-                let names: Vec<String> = match self.screen {
-                    Screen::Menu(_) => self.items().into_iter().map(String::from).collect(),
+                let menu = matches!(self.screen, Screen::Menu(_));
+                let names: Vec<(char, String)> = match self.screen {
+                    Screen::Menu(_) => self.items().into_iter().map(|(i, n)| (i, n.into())).collect(),
                     _ => {
                         let n = self.game.as_ref().ok().and_then(|g| g.core.disc()).map_or(0, |d| d.1);
-                        (1..=n).map(|i| format!("Disc {i}")).collect()
+                        (1..=n).map(|i| (icon::DISC, format!("Disc {i}"))).collect()
                     }
                 };
                 let (Screen::Menu(at) | Screen::Discs(at)) = &mut self.screen else { return None };
-                for (i, name) in names.iter().enumerate() {
+                for (i, (pic, name)) in names.iter().enumerate() {
                     let r = row(names.len(), i, 320.0);
-                    p.rect_filled(r, 10.0, if i == *at { ACCENT } else { SURFACE_3 });
-                    centered(&p, r, name, bold(16.0), if i == *at { BG } else { TEXT });
+                    // Leaving is set apart from the rest.
+                    let (on, last) = (i == *at, menu && i + 1 == names.len());
+                    let color = if on { BG } else if last { TEXT_2 } else { TEXT };
+                    if on || !last {
+                        p.rect_filled(r, 10.0, if on { ACCENT } else { SURFACE_3 });
+                    }
+                    let g = p.layout_no_wrap(name.clone(), bold(16.0), color);
+                    let left = r.center().x - (g.size().x + 26.0) / 2.0;
+                    menu::icon(&p, pos2(left + 9.0, r.center().y), *pic, 18.0, color);
+                    p.galley(pos2(left + 26.0, r.center().y - g.size().y / 2.0), g, color);
                     if click(ui, r, ("menu", i)) {
                         (*at, hit) = (i, Some(Act::Ok));
                     }

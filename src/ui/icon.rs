@@ -30,3 +30,5 @@ pub const STAR: char = '\u{e176}';
 pub const MORE: char = '\u{e0b6}';
 pub const NEXT: char = '\u{e06f}';
 pub const WAIT: char = '\u{e109}';
+pub const HISTORY: char = '\u{e1f5}';
+pub const DISC: char = '\u{e0af}';
