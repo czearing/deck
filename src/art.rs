@@ -1,4 +1,5 @@
-//! Box art, loaded for what's on screen by a few threads, newest request first. Textures and downloaded files are both
+//! Box art, loaded for what's on screen by a few threads, newest request first. Pictures on this device never wait behind
+//! ones still downloading. Textures and downloaded files are both
 //! capped, so neither memory nor disk grows with the library.
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +32,7 @@ type Key = (String, Size);
 type Queue = Arc<(Mutex<Vec<Key>>, Condvar)>;
 
 pub struct Art {
-    queue: Queue,
+    queues: [Queue; 2],
     done: mpsc::Receiver<(Key, Option<TextureHandle>)>,
     held: HashMap<Key, (Option<TextureHandle>, u64)>,
     asked: HashSet<Key>,
@@ -40,14 +41,17 @@ pub struct Art {
 
 impl Art {
     pub fn new(ctx: &Context, data: &Path) -> Self {
-        let queue: Queue = Default::default();
+        let queues: [Queue; 2] = Default::default();
         let (tx, done) = mpsc::channel();
         let cache = data.join("cache");
         let _ = std::fs::create_dir_all(&cache);
         let trim_dir = cache.clone();
         std::thread::spawn(move || trim(&trim_dir));
-        for _ in 0..8 {
-            let (queue, tx, ctx, data) = (queue.clone(), tx.clone(), ctx.clone(), data.to_path_buf());
+        for i in 0..14 {
+            // Six look for pictures here, passing on what has to be downloaded.
+            let near = i < 6;
+            let (queue, far) = (queues[!near as usize].clone(), queues[1].clone());
+            let (tx, ctx, data) = (tx.clone(), ctx.clone(), data.to_path_buf());
             std::thread::spawn(move || loop {
                 let key = {
                     let mut q = queue.0.lock().unwrap();
@@ -58,15 +62,20 @@ impl Art {
                         }
                     }
                 };
-                let tex = load(&data, &key.0, key.1, key.1.pixels(&ctx))
-                    .map(|img| ctx.load_texture(&key.0, img, TextureOptions::LINEAR));
+                let max = key.1.pixels(&ctx);
+                if near && !ready(&data, &key.0, key.1, max) {
+                    far.0.lock().unwrap().push(key);
+                    far.1.notify_one();
+                    continue;
+                }
+                let tex = load(&data, &key.0, key.1, max).map(|img| ctx.load_texture(&key.0, img, TextureOptions::LINEAR));
                 if tx.send((key, tex)).is_err() {
                     return;
                 }
                 ctx.request_repaint();
             });
         }
-        Art { queue, done, held: HashMap::new(), asked: HashSet::new(), frame: 0 }
+        Art { queues, done, held: HashMap::new(), asked: HashSet::new(), frame: 0 }
     }
 
     /// Takes in what has loaded and drops art long off screen. Called once a frame.
@@ -92,11 +101,13 @@ impl Art {
             self.held.retain(|_, v| v.1 > old);
         }
         // Requests scrolled past before they were started are dropped.
-        let mut q = self.queue.0.lock().unwrap();
-        if q.len() > 90 {
-            let extra = q.len() - 60;
-            for k in q.drain(..extra) {
-                self.asked.remove(&k);
+        for queue in &self.queues {
+            let mut q = queue.0.lock().unwrap();
+            if q.len() > 90 {
+                let extra = q.len() - 60;
+                for k in q.drain(..extra) {
+                    self.asked.remove(&k);
+                }
             }
         }
     }
@@ -105,8 +116,10 @@ impl Art {
     pub fn rest(&mut self) {
         let last = self.frame.saturating_sub(1);
         self.held.retain(|_, v| v.0.is_none() || v.1 >= last);
-        for k in self.queue.0.lock().unwrap().drain(..) {
-            self.asked.remove(&k);
+        for queue in &self.queues {
+            for k in queue.0.lock().unwrap().drain(..) {
+                self.asked.remove(&k);
+            }
         }
     }
 
@@ -123,22 +136,48 @@ impl Art {
             return v.0.clone();
         }
         if self.asked.insert(key.clone()) {
-            self.queue.0.lock().unwrap().push(key);
-            self.queue.1.notify_one();
+            self.queues[0].0.lock().unwrap().push(key);
+            self.queues[0].1.notify_one();
         }
         None
     }
 }
 
+/// Whether a picture can be shown without downloading it.
+fn ready(data: &Path, art: &str, size: Size, max: u32) -> bool {
+    let (own, art) = split(art);
+    let cache = data.join("cache");
+    let has = |name: String| cache.join(name).metadata().is_ok_and(|m| m.len() > 0);
+    if let Some(id) = own {
+        // One with no cover of its own is looked for again now and then.
+        return has(format!("cover_{}.webp", plain(id))) || size != Size::Full && has(small(&format!("cover:{id}"), max));
+    }
+    art.starts_with("system:") || here(data, art).is_some_and(|p| p.exists()) || has(small(art, max)) || has(plain(art) + ".png")
+}
+
+/// The game a server cover is for, and the art to use without one.
+fn split(art: &str) -> (Option<&str>, &str) {
+    match art.strip_prefix("cover:").and_then(|c| c.split_once('|')) {
+        Some((id, art)) => (Some(id), art),
+        None => (None, art),
+    }
+}
+
+fn small(art: &str, max: u32) -> String {
+    format!("{}.{max}.jpg", plain(art))
+}
+
 /// A picture at the size it's shown. Shrunk ones are kept, so the original is only worked through once.
 fn load(data: &Path, art: &str, size: Size, max: u32) -> Option<ColorImage> {
-    if let Some((id, art)) = art.strip_prefix("cover:").and_then(|c| c.split_once('|')) {
-        let img = cover(data, id).and_then(|b| image::load_from_memory(&b).ok());
-        let Some(img) = img else { return load(data, Some(art).filter(|a| !a.is_empty())?, size, max) };
-        let img = if img.width().max(img.height()) > max { img.thumbnail(max, max) } else { img }.to_rgba8();
-        return Some(ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], &img));
+    if let (Some(id), art) = split(art) {
+        let own = shrunk(data, &format!("cover:{id}"), size, max, || cover(data, id));
+        return own.or_else(|| load(data, Some(art).filter(|a| !a.is_empty())?, size, max));
     }
-    let small = data.join("cache").join(format!("{}.{max}.jpg", plain(art)));
+    shrunk(data, art, size, max, || read(data, art))
+}
+
+fn shrunk(data: &Path, art: &str, size: Size, max: u32, read: impl FnOnce() -> Option<Vec<u8>>) -> Option<ColorImage> {
+    let small = data.join("cache").join(small(art, max));
     let made = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
     if let Some(at) = made(&small).filter(|_| size != Size::Full) {
         let stale = here(data, art).and_then(|p| made(&p)).is_some_and(|from| from > at);
@@ -147,7 +186,7 @@ fn load(data: &Path, art: &str, size: Size, max: u32) -> Option<ColorImage> {
             return Some(ColorImage::from_rgb([img.width() as usize, img.height() as usize], &img));
         }
     }
-    let img = image::load_from_memory(&read(data, art)?).ok()?;
+    let img = image::load_from_memory(&read()?).ok()?;
     let shrink = img.width().max(img.height()) > max;
     let img = if shrink { img.thumbnail(max, max) } else { img }.to_rgba8();
     if shrink && size != Size::Full && img.pixels().all(|p| p.0[3] == 255) {

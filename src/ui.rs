@@ -383,8 +383,22 @@ fn theme(ctx: &Context) {
     ctx.set_visuals(Visuals { panel_fill: BG, ..Visuals::dark() });
 }
 
+/// Finds the home screen's games while the window is still opening.
+pub fn early(data: &std::path::Path) -> anyhow::Result<Early> {
+    crate::net::begin();
+    let db = db::open(data)?;
+    Ok(std::thread::spawn(move || db::home(&db, today()).unwrap_or_default()))
+}
+
+type Early = std::thread::JoinHandle<Vec<db::Rail>>;
+
+fn today() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs() / 86400)
+}
+
 impl App {
-    pub fn new(cc: &eframe::CreationContext, data: PathBuf, icon: &IconData) -> anyhow::Result<Self> {
+    pub fn new(cc: &eframe::CreationContext, data: PathBuf, icon: &IconData, home: Early) -> anyhow::Result<Self> {
         theme(&cc.egui_ctx);
         let size = [icon.width as usize, icon.height as usize];
         let mark = ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
@@ -401,7 +415,7 @@ impl App {
         let stop = Stop::default();
         let (write, writes) = channel();
         let writer = work::writes(data.clone(), writes, tell.clone(), cc.egui_ctx.clone());
-        work::lists(data.clone(), asks, tell.clone(), cc.egui_ctx.clone());
+        work::lists(data.clone(), home, asks, tell.clone(), cc.egui_ctx.clone());
         work::watch(data.clone(), checks, tell.clone(), cc.egui_ctx.clone());
         work::downloads(data.clone(), gets, stop.clone(), tell.clone(), cc.egui_ctx.clone());
         work::finder(data.clone(), finds, tell.clone(), cc.egui_ctx.clone());
@@ -625,8 +639,7 @@ impl App {
     fn relist(&mut self) {
         self.asked += 1;
         if self.at_home() {
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-            let _ = self.ask.send(Ask::Home(now.map_or(0, |d| d.as_secs() / 86400)));
+            let _ = self.ask.send(Ask::Home(today()));
             return;
         }
         let _ = self.ask.send(Ask::List(self.asked, self.query.clone()));

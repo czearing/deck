@@ -29,9 +29,13 @@ fn look() {
     }
 }
 
-/// Knows from here on, and calls `changed` whenever the answer does.
-pub fn watch(changed: impl Fn() + Send + Sync + 'static) {
+/// Finds out for the first time.
+pub fn begin() {
     ON.store(route(), Relaxed);
+}
+
+/// Calls `changed` whenever the answer does from here on.
+pub fn watch(changed: impl Fn() + Send + Sync + 'static) {
     if CHANGED.set(Box::new(changed)).is_ok() {
         listen();
     }

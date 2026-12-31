@@ -651,9 +651,9 @@ fn fit_all(db: &mut Connection) -> Result<()> {
 }
 
 /// What the guide says about a game, out of its `more`.
-pub fn about(more: Option<Vec<u8>>) -> String {
+pub fn about(more: Option<&[u8]>) -> String {
     let mut text = String::new();
-    let read = flate2::read::DeflateDecoder::new(&more.unwrap_or_default()[..]).read_to_string(&mut text);
+    let read = flate2::read::DeflateDecoder::new(more.unwrap_or_default()).read_to_string(&mut text);
     read.ok().and_then(|_| text.split_once("\n\n")).map_or(String::new(), |t| t.1.to_string())
 }
 

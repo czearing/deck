@@ -3,6 +3,7 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
@@ -854,7 +855,8 @@ pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
         fits: f64,
         series: bool,
         genre: bool,
-        text: String,
+        summary: String,
+        more: Option<Vec<u8>>,
     }
     let steam = system == "STEAM";
     let mut q = db.prepare_cached(&sql.replace("hidden=0", here()))?;
@@ -866,14 +868,13 @@ pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
         let good = r.get::<_, Option<i64>>(2)?.unwrap_or(0) as f64 / 1000.0;
         let part = |on: bool, much: f64| if on { much } else { 0.0 };
         let fits = part(series, 1.2) + part(maker, 0.15) + part(genre, 0.2) + part(system, 0.1) + good * 0.3 - years * 0.02;
-        let text = format!("{} {}", r.get::<_, String>(8)?, crate::guide::about(r.get(9)?));
-        Ok(Near { id: r.get(0)?, sort: r.get(1)?, fits, series, genre, text })
+        Ok(Near { id: r.get(0)?, sort: r.get(1)?, fits, series, genre, summary: r.get(8)?, more: r.get(9)? })
     })?;
     let mut near: Vec<Near> = near.collect::<Result<_, _>>()?;
     let versions = crate::versions::family(db, id)?;
     near.retain(|n| !versions.contains(&n.id));
-    let own = format!("{sort} {summary} {}", crate::guide::about(more));
-    let said = by_words(&own, near.iter().map(|n| format!("{} {}", n.sort, n.text)));
+    let own = format!("{sort} {summary} {}", crate::guide::about(more.as_deref()));
+    let said = by_words(&own, &near, |n| format!("{} {} {}", n.sort, n.summary, crate::guide::about(n.more.as_deref())));
     let mut all: HashMap<u32, (f64, String)> = HashMap::new();
     for (n, said) in near.into_iter().zip(said) {
         // Players' tags say more than a genre does, so with those a genre alone isn't enough.
@@ -893,21 +894,29 @@ pub fn alike(db: &Connection, id: u32, most: usize) -> Result<Vec<u32>> {
 }
 
 /// How alike each text is to this one, from 0 to 1. Words few of them use count the most.
-fn by_words(own: &str, all: impl Iterator<Item = String>) -> Vec<f64> {
+fn by_words<T: Sync>(own: &str, all: &[T], text: impl Fn(&T) -> String + Sync) -> Vec<f64> {
     // Boxer, boxers and boxing are one word.
     let stem = |w: &str| {
         let w = w.strip_suffix('s').unwrap_or(w);
-        ["ing", "er", "ed", "e"].iter().find_map(|e| w.strip_suffix(e).filter(|w| w.len() > 2)).unwrap_or(w).to_string()
+        let w = ["ing", "er", "ed", "e"].iter().find_map(|e| w.strip_suffix(e).filter(|w| w.len() > 2)).unwrap_or(w);
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(w)
     };
-    let split = |text: &str| -> HashSet<String> { words(&text.to_lowercase()).filter(|w| w.len() > 3).map(stem).collect() };
+    let split = |text: &str| -> HashSet<u64> { words(&text.to_lowercase()).filter(|w| w.len() > 3).map(stem).collect() };
     let own = split(own);
-    let all: Vec<HashSet<String>> = all.map(|t| split(&t)).collect();
-    let mut count: HashMap<&str, f64> = HashMap::new();
-    all.iter().flatten().for_each(|w| *count.entry(w).or_default() += 1.0);
+    // Reading the texts is nearly all of the work, so a few cores share it.
+    let all: Vec<HashSet<u64>> = std::thread::scope(|s| {
+        let (split, text) = (&split, &text);
+        let read = |part: &'_ [T]| part.iter().map(|t| split(&text(t))).collect::<Vec<_>>();
+        let parts = all.chunks(all.len().div_ceil(4).max(1)).map(|part| s.spawn(move || read(part)));
+        let parts: Vec<_> = parts.collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    let mut count: HashMap<u64, f64> = HashMap::new();
+    all.iter().flatten().for_each(|w| *count.entry(*w).or_default() += 1.0);
     let n = all.len() as f64 + 1.0;
-    let weight = |w: &String| (n / (count.get(w.as_str()).unwrap_or(&0.0) + 1.0)).ln().max(0.0).powi(2);
+    let weight = |w: &u64| (n / (count.get(w).unwrap_or(&0.0) + 1.0)).ln().max(0.0).powi(2);
     // A few words in common say little, so short texts count as longer ones.
-    let long = |t: &HashSet<String>| (t.iter().map(weight).sum::<f64>() + 200.0).sqrt();
+    let long = |t: &HashSet<u64>| (t.iter().map(weight).sum::<f64>() + 200.0).sqrt();
     let len = long(&own);
     all.iter().map(|t| t.intersection(&own).map(weight).sum::<f64>() / (len * long(t))).collect()
 }

@@ -68,6 +68,7 @@ fn main() -> Result<()> {
             if update::begin(&data).unwrap_or(false) {
                 return Ok(());
             }
+            let home = ui::early(&data)?;
             let icon = Arc::new(eframe::icon_data::from_png_bytes(include_bytes!("../assets/deck.png"))?);
             let view = eframe::egui::ViewportBuilder::default()
                 .with_title("Deck")
@@ -80,7 +81,7 @@ fn main() -> Result<()> {
                 if full {
                     full::begin(cc);
                 }
-                Ok(Box::new(ui::App::new(cc, data, &icon)?))
+                Ok(Box::new(ui::App::new(cc, data, &icon, home)?))
             }))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }

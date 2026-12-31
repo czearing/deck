@@ -4,11 +4,12 @@ use anyhow::Context as _;
 use crate::{guide, look, server, steam, tag, update};
 
 /// Answers lists and tag counts.
-pub fn lists(data: PathBuf, asks: Receiver<Ask>, tell: Sender<Told>, ctx: Context) {
+pub fn lists(data: PathBuf, home: Early, asks: Receiver<Ask>, tell: Sender<Told>, ctx: Context) {
     std::thread::spawn(move || {
         let Ok(db) = db::open(&data) else { return };
         let mut cat = Catalog::default();
         let mut version = -1i64;
+        let mut home = Some(home);
         while let Ok(first) = asks.recv() {
             // Only the newest list matters when typing outruns it.
             let mut todo = vec![first];
@@ -25,7 +26,10 @@ pub fn lists(data: PathBuf, asks: Receiver<Ask>, tell: Sender<Told>, ctx: Contex
                         }
                         Told::List(n, cat.list(&db, &q).unwrap_or_default())
                     }
-                    Ask::Home(day) => Told::Home(db::home(&db, day).unwrap_or_default()),
+                    Ask::Home(day) => Told::Home(match home.take() {
+                        Some(early) => early.join().unwrap_or_default(),
+                        None => db::home(&db, day).unwrap_or_default(),
+                    }),
                     Ask::Like(id) => Told::Like(id, db::alike(&db, id, 24).unwrap_or_default()),
                     Ask::Facet(f) => Told::Facet(f, db::facet(&db, f).unwrap_or_default()),
                 };
