@@ -483,7 +483,9 @@ impl Game<'_> {
                 let here = at.read()?;
                 if !old.is_empty() && (here.as_ref().is_none_or(|h| sum(h) == sum(&old)) || was.time() > at.time()) {
                     self.put(at, &old)?;
-                    self.note(&r.rev, at, &at.stamp(), Some(&old).filter(|_| same))?;
+                    // The other emulator couldn't tell whether the server also has the place the game was left at.
+                    let rev = if matches!(at, At::Own(..)) && placeless(&old) { "" } else { &r.rev };
+                    self.note(rev, at, &at.stamp(), Some(&old).filter(|_| same))?;
                     row = self::row(self.db, self.key);
                 } else {
                     // Played there more recently, but not from this save.
@@ -525,7 +527,8 @@ impl Game<'_> {
                 self.note(&rev, at, &stamp, here.as_ref())?;
                 return Ok(Done::Fine);
             }
-            Some(save) if same || rev == "new" => {
+            // One without a place would take the server's away, so that's looked at first.
+            Some(save) if rev == "new" || same && !(matches!(at, At::Own(..)) && placeless(save)) => {
                 let rev = send(&rev, save, &places(&Value::Null))?;
                 self.note(&rev, at, &stamp, Some(save))?;
                 return Ok(Done::Fine);
@@ -560,6 +563,14 @@ impl Game<'_> {
             return Ok(Done::Fine);
         };
         let theirs = sum(&there);
+        if matches!(at, At::Own(..)) && further(&there, &save) {
+            // Such as one brought over from another emulator. While it's being played there's nothing to put in place.
+            if pick != Pick::Send {
+                self.put(at, &there)?;
+                self.note(&rev, at, &at.stamp(), Some(&there))?;
+            }
+            return Ok(Done::Fine);
+        }
         if saves::same(&there, &save) {
             self.note(&rev, at, &stamp, Some(&save))?;
             return Ok(Done::Fine);
@@ -574,7 +585,7 @@ impl Game<'_> {
             true => saves::merge(&row.map(|r| r.parts).unwrap_or_default(), &save, &there, mine),
             false if !changed => Some(there.clone()),
             // Only something this device can't use changed there.
-            false if had.as_ref() == Some(&theirs) => Some(save.clone()),
+            false if same || had.as_ref() == Some(&theirs) => Some(save.clone()),
             false => mine.map(|m| if m { save.clone() } else { there.clone() }),
         };
         let Some(new) = new else {
@@ -599,6 +610,17 @@ impl Game<'_> {
         }
         Ok(Done::Fine)
     }
+}
+
+/// A game's save without the place it was left at.
+fn placeless(save: &Files) -> bool {
+    save.contains_key("") && !save.contains_key(saves::STATE)
+}
+
+/// Whether the server's is the very save that's here, and also has the place the game was left at.
+fn further(there: &Files, here: &Files) -> bool {
+    let bytes = |f: &Files| f.get("").map(|s| hex(&s.0));
+    placeless(here) && there.contains_key(saves::STATE) && bytes(there) == bytes(here)
 }
 
 /// Whether a save has changed since it was last on the server, and the game has stopped writing it.
@@ -686,6 +708,19 @@ pub fn ago(at: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_from_another_emulator_does_not_cost_the_place_on_the_server() {
+        let save = |bytes: &[u8], state: Option<&[u8]>| -> Files {
+            let place = state.map(|s| (saves::STATE.to_string(), (s.to_vec(), 2)));
+            [(String::new(), (bytes.to_vec(), 1))].into_iter().chain(place).collect()
+        };
+        let there = save(b"world 2", Some(b"the map"));
+        assert!(further(&there, &save(b"world 2", None)));
+        assert!(!further(&there, &save(b"world 3", None)));
+        assert!(!further(&there, &save(b"world 2", Some(b"a level"))));
+        assert!(!further(&save(b"world 2", None), &save(b"world 2", None)));
+    }
 
     #[test]
     fn a_failure_of_something_else_does_not_hold_up_the_player() {
