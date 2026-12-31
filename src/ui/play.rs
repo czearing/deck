@@ -2,11 +2,11 @@
 //! from Deck, so it's followed, frozen and closed like any other emulator.
 use super::*;
 use crate::input::Act;
+use crate::pads::{self, Pads};
 use crate::saves::SLOTS;
 use crate::libretro::{self, Core, Pad, Pixels, KEPT, PLAYERS};
 use crate::speaker::Speaker;
 use anyhow::{Context as _, Result};
-use gilrs::{Axis, Button, Gilrs};
 use sha1::{Digest, Sha1};
 use std::io::{Read, Write};
 use std::path::Path;
@@ -14,12 +14,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
-/// Buttons in libretro's order, by where they are on the controller.
-const BUTTONS: [Button; 16] = [
-    Button::South, Button::West, Button::Select, Button::Start, Button::DPadUp, Button::DPadDown, Button::DPadLeft,
-    Button::DPadRight, Button::East, Button::North, Button::LeftTrigger, Button::RightTrigger, Button::LeftTrigger2,
-    Button::RightTrigger2, Button::LeftThumb, Button::RightThumb,
-];
 const SELECT: u16 = 1 << 2;
 const START: u16 = 1 << 3;
 const R2: u16 = 1 << 13;
@@ -275,68 +269,10 @@ impl Settings {
     }
 }
 
-/// The controllers, read once a frame while the game plays.
-#[derive(Default)]
-struct Controls {
-    any: Option<Gilrs>,
-    #[cfg(windows)]
-    xbox: Option<crate::xbox::Pads>,
-    #[cfg(windows)]
-    looked: Option<Instant>,
-}
-
-impl Controls {
-    fn read(&mut self) -> Vec<Pad> {
-        fn one(is: impl Fn(Button) -> bool, sticks: [(f32, f32); 2]) -> Pad {
-            let held = BUTTONS.iter().enumerate().filter(|b| is(*b.1)).fold(0, |n, b| n | 1 << b.0);
-            let to = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
-            Pad { held, sticks: [to(sticks[0].0), to(-sticks[0].1), to(sticks[1].0), to(-sticks[1].1)] }
-        }
-        #[cfg(windows)]
-        {
-            use crate::xbox::Pads;
-            const FINDS: Duration = Duration::from_secs(2);
-            let since = *self.looked.get_or_insert_with(Instant::now);
-            if self.xbox.is_none() && self.any.is_none() {
-                (self.xbox, self.any) = (Some(Pads::open()), crate::xbox::other().then(Gilrs::new).and_then(Result::ok));
-            }
-            if since.elapsed() > FINDS {
-                self.looked = Some(Instant::now());
-                if self.xbox.as_mut().is_some_and(Pads::changed) {
-                    *self = Self::default();
-                    return self.read();
-                }
-                // By now every controller has been found. The general service goes unless only it can read one.
-                if let Some(g) = &self.any {
-                    self.xbox = Some(Pads::open()).filter(|p| p.count() >= g.gamepads().count().max(1));
-                    if self.xbox.is_some() {
-                        self.any = None;
-                    }
-                } else if let Some(x) = self.xbox.as_mut().filter(|x| x.count() == 0) {
-                    x.find();
-                }
-            }
-            if let Some(x) = self.xbox.as_ref().filter(|x| x.count() > 0) {
-                match x.read() {
-                    Some(all) => return all.iter().map(|p| one(|b| p.is(b), [p.stick(), p.right_stick()])).collect(),
-                    None => *self = Self::default(),
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        if self.any.is_none() {
-            self.any = Gilrs::new().ok();
-        }
-        let Some(g) = &mut self.any else { return vec![] };
-        while g.next_event().is_some() {}
-        let stick = |p: &gilrs::Gamepad, x, y| (p.value(x), p.value(y));
-        g.gamepads()
-            .map(|(_, p)| {
-                let sticks = [stick(&p, Axis::LeftStickX, Axis::LeftStickY), stick(&p, Axis::RightStickX, Axis::RightStickY)];
-                one(|b| p.is_pressed(b), sticks)
-            })
-            .collect()
-    }
+/// A controller as the game sees it.
+fn pad(p: &pads::Pad) -> Pad {
+    let to = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0) as i16;
+    Pad { held: p.held, sticks: [to(p.left.0), to(-p.left.1), to(p.right.0), to(-p.right.1)] }
 }
 
 /// Keeps the processor slow for a game that needs little of it, and lets it go as soon as that isn't enough.
@@ -398,7 +334,8 @@ struct Player {
     settings: Settings,
     game: Result<Playing, String>,
     input: Input,
-    controls: Controls,
+    /// Let go of while paused, when the menu reads them instead.
+    controls: Option<Pads>,
     screen: Screen,
     slots: Vec<Option<Slot>>,
     picture: Option<TextureHandle>,
@@ -475,7 +412,7 @@ impl Player {
             file,
             game: game.map_err(|e| format!("{e:#}")),
             input,
-            controls: Default::default(),
+            controls: None,
             screen: Screen::Game,
             slots: vec![],
             picture: None,
@@ -509,7 +446,7 @@ impl Player {
                 Some(Slot { at, shot })
             };
             p.slots = (1..=SLOTS).map(slot).collect();
-            let pad = !p.controls.read().is_empty();
+            let pad = !p.controls.get_or_insert_with(Pads::new).read().is_empty();
             p.say(if pad { "View + Menu pauses" } else { "Esc pauses" });
             stay_on(true);
             #[cfg(unix)]
@@ -530,7 +467,7 @@ impl Player {
             self.note = None;
         }
         (self.screen, self.away, self.fast, self.speaker) = (Screen::Menu(0), away, false, None);
-        self.controls = Default::default();
+        self.controls = None;
         let (size, px) = libretro::with(|h| (h.frame.size, h.frame.rgba()));
         if size[0] > 0 {
             let small = image::RgbaImage::from_raw(size[0] as u32, size[1] as u32, px).map(|i| image::imageops::thumbnail(&i, 24, 14));
@@ -659,7 +596,9 @@ impl Player {
 
     /// The buttons held now, or none if the game was paused.
     fn hold(&mut self, ctx: &Context) -> bool {
-        let mut pads = self.controls.read();
+        let controls = self.controls.get_or_insert_with(Pads::new);
+        let mut pads: Vec<Pad> = controls.read().iter().map(pad).collect();
+        controls.check();
         pads.truncate(PLAYERS);
         pads.resize(PLAYERS, Pad::default());
         let held = pads.iter().fold(0, |n, p| n | p.held);

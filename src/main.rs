@@ -16,6 +16,7 @@ mod libretro;
 mod longshot;
 mod look;
 mod net;
+mod pads;
 mod pc;
 mod running;
 mod saves;
@@ -32,8 +33,6 @@ mod update;
 mod versions;
 mod web;
 mod whole;
-#[cfg(windows)]
-mod xbox;
 
 use anyhow::Result;
 use std::path::Path;

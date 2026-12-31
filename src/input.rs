@@ -1,6 +1,7 @@
 //! One set of actions from the controller and the keyboard, with hold-to-repeat.
 use eframe::egui::{self, Key};
-use gilrs::{Axis, Button, Gilrs};
+use crate::pads::{Pad, Watch};
+use gilrs::Button;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,9 +53,9 @@ const KEYS: [(Key, Act); 12] = [
     (Key::PageUp, PrevLetter),
     (Key::PageDown, NextLetter),
 ];
-/// The controllers as they stand, kept by a thread that sleeps until one moves.
+/// What the controllers are asking for, kept by a thread that sleeps until one moves.
 #[derive(Default)]
-struct Pads {
+struct Presses {
     connected: bool,
     held: Vec<Act>,
     /// Held the last time they were looked at.
@@ -81,7 +82,7 @@ const ECHO: Duration = Duration::from_millis(150);
 const WAKE: Duration = Duration::from_millis(1500);
 
 pub struct Input {
-    pads: Arc<Mutex<Pads>>,
+    pads: Arc<Mutex<Presses>>,
     focused: Arc<AtomicBool>,
     thread: std::thread::Thread,
     /// What is held and when it next repeats, on the clock frames go by.
@@ -107,30 +108,25 @@ fn repeats(a: Act) -> bool {
     matches!(a, Up | Down | Left | Right | PrevLetter | NextLetter)
 }
 
-fn look(p: &mut Pads, g: &Gilrs) {
-    for (_, g) in g.gamepads() {
-        p.add(|b| g.is_pressed(b), (g.value(Axis::LeftStickX), g.value(Axis::LeftStickY)));
-    }
-}
-
-impl Pads {
+impl Presses {
     /// Empty, to be filled in with how the controllers stand now.
-    fn after(share: &Mutex<Pads>) -> Self {
-        Pads { was: share.lock().unwrap().held.clone(), ..Default::default() }
+    fn after(share: &Mutex<Presses>) -> Self {
+        Presses { was: share.lock().unwrap().held.clone(), ..Default::default() }
     }
 
     /// One controller, by its buttons and left stick.
-    fn add(&mut self, is: impl Fn(Button) -> bool, (x, y): (f32, f32)) {
+    fn add(&mut self, pad: &Pad) {
+        let (x, y) = pad.left;
         self.connected = true;
         // A stick has to come well back before it lets go, or one resting near the edge would move again and again.
         let far = |v: f32, a| v > if self.was.contains(&a) { 0.35 } else { 0.55 };
         let sides = [
-            (is(Button::DPadLeft) || far(-x, Left), Left),
-            (is(Button::DPadRight) || far(x, Right), Right),
+            (pad.is(Button::DPadLeft) || far(-x, Left), Left),
+            (pad.is(Button::DPadRight) || far(x, Right), Right),
             (far(y, Up), Up),
             (far(-y, Down), Down),
         ];
-        for (on, act) in PAD.iter().map(|(b, a)| (is(*b), *a)).chain(sides) {
+        for (on, act) in PAD.iter().map(|(b, a)| (pad.is(*b), *a)).chain(sides) {
             if on && !self.held.contains(&act) {
                 self.held.push(act);
             }
@@ -138,7 +134,7 @@ impl Pads {
     }
 
     /// Takes in how the controllers stand now, and returns whether anything changed.
-    fn turn(&mut self, mut new: Pads, awake: bool) -> bool {
+    fn turn(&mut self, mut new: Presses, awake: bool) -> bool {
         let moved = new.held != self.held || new.connected != self.connected;
         new.taps = std::mem::take(&mut self.taps);
         new.since = self.since;
@@ -151,85 +147,29 @@ impl Pads {
     }
 }
 
-/// Follows the controllers while Deck is in front. Windows only shares them with those who keep asking.
-///
-/// Xbox-style ones are read straight away, at almost no cost. The general service is slow to start and costs more, so
-/// it only runs once a controller of another make is plugged in, and stays only if it finds it.
-#[cfg(windows)]
-fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
-    crate::device::unhurried();
-    let mut xbox = crate::xbox::Pads::open();
-    let mut other: Option<(Gilrs, Instant)> = None;
-    let mut fresh = true;
-    let (mut used, mut checked) = (Instant::now(), Instant::now());
+/// Follows the controllers while Deck is in front, asleep until one moves.
+fn follow(share: &Mutex<Presses>, awake: &AtomicBool, wake: impl Fn()) {
+    let mut watch = Watch::new();
     loop {
         if !awake.load(Relaxed) {
             // A game in front has them to itself.
-            fresh |= other.take().is_some();
             share.lock().unwrap().held.clear();
-            while !awake.load(Relaxed) {
-                std::thread::park();
-            }
-            fresh |= xbox.changed();
-            xbox.find();
-            used = Instant::now();
+            watch.rest(|| !awake.load(Relaxed));
         }
-        let mut new = Pads::after(share);
-        match xbox.read() {
-            Some(now) => now.iter().for_each(|p| new.add(|b| p.is(b), p.stick())),
-            None => xbox.find(),
+        let mut new = Presses::after(share);
+        watch.read().iter().for_each(|p| new.add(p));
+        let held = !new.held.is_empty();
+        let moved = share.lock().unwrap().turn(new, awake.load(Relaxed));
+        if moved {
+            wake();
         }
-        if let Some((g, _)) = &mut other {
-            while g.next_event().is_some() {}
-            look(&mut new, g);
-        }
-        if !new.held.is_empty() {
-            used = Instant::now();
-        }
-        if share.lock().unwrap().turn(new, awake.load(Relaxed)) {
-            moved();
-        }
-        // After the first look, so an Xbox-style controller never waits for the service.
-        if fresh {
-            other = crate::xbox::other().then(Gilrs::new).and_then(Result::ok).map(|g| (g, Instant::now()));
-            fresh = false;
-        }
-        if checked.elapsed() > Duration::from_secs(2) {
-            checked = Instant::now();
-            fresh |= xbox.changed();
-            if fresh || xbox.count() == 0 {
-                xbox.find();
-            }
-            // By now it has found every controller.
-            other = other.filter(|(g, t)| t.elapsed() < Duration::from_secs(2) || g.gamepads().count() > xbox.count());
-        }
-        std::thread::park_timeout(Duration::from_millis(match used.elapsed().as_secs() {
-            _ if xbox.count() == 0 && other.is_none() => 500,
-            0..5 => 8,
-            5..15 => 15,
-            // Still shorter than the quickest tap.
-            _ => 30,
-        }));
-    }
-}
-
-/// Follows the controllers, asleep until one moves.
-#[cfg(not(windows))]
-fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
-    let Result::Ok(mut g) = Gilrs::new() else { return };
-    loop {
-        let mut new = Pads::after(share);
-        look(&mut new, &g);
-        if share.lock().unwrap().turn(new, awake.load(Relaxed)) {
-            moved();
-        }
-        g.next_event_blocking(None);
+        watch.wait(held, moved);
     }
 }
 
 impl Input {
     pub fn new(ctx: &egui::Context) -> Self {
-        let pads: Arc<Mutex<Pads>> = Default::default();
+        let pads: Arc<Mutex<Presses>> = Default::default();
         let focused = Arc::new(AtomicBool::new(true));
         let (share, awake, ctx) = (pads.clone(), focused.clone(), ctx.clone());
         let thread = std::thread::spawn(move || follow(&share, &awake, || ctx.request_repaint()));
@@ -392,10 +332,10 @@ mod tests {
 
     #[test]
     fn a_stick_resting_near_the_edge_moves_once() {
-        let share = Mutex::new(Pads::default());
+        let share = Mutex::new(Presses::default());
         for y in [-0.5, -0.56, -0.54, -0.57, -0.4, -0.6, -0.1, -0.9] {
-            let mut new = Pads::after(&share);
-            new.add(|_| false, (0.0, y));
+            let mut new = Presses::after(&share);
+            new.add(&Pad { left: (0.0, y), ..Default::default() });
             share.lock().unwrap().turn(new, true);
         }
         assert_eq!(share.lock().unwrap().taps, [Down, Down]);
