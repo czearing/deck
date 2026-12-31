@@ -298,7 +298,7 @@ impl Controls {
             const FINDS: Duration = Duration::from_secs(2);
             let since = *self.looked.get_or_insert_with(Instant::now);
             if self.xbox.is_none() && self.any.is_none() {
-                (self.xbox, self.any) = (Some(Pads::open()), Gilrs::new().ok());
+                (self.xbox, self.any) = (Some(Pads::open()), crate::xbox::other().then(Gilrs::new).and_then(Result::ok));
             }
             if since.elapsed() > FINDS {
                 self.looked = Some(Instant::now());
@@ -312,6 +312,8 @@ impl Controls {
                     if self.xbox.is_some() {
                         self.any = None;
                     }
+                } else if let Some(x) = self.xbox.as_mut().filter(|x| x.count() == 0) {
+                    x.find();
                 }
             }
             if let Some(x) = self.xbox.as_ref().filter(|x| x.count() > 0) {
@@ -1046,6 +1048,7 @@ impl eframe::App for Player {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        crate::running::hide();
         self.speaker = None;
         if let Ok(g) = &mut self.game {
             g.close();

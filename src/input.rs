@@ -154,7 +154,7 @@ impl Pads {
 /// Follows the controllers while Deck is in front. Windows only shares them with those who keep asking.
 ///
 /// Xbox-style ones are read straight away, at almost no cost. The general service is slow to start and costs more, so
-/// it only runs for a moment when something is plugged in, and stays only if it finds a controller of another make.
+/// it only runs once a controller of another make is plugged in, and stays only if it finds it.
 #[cfg(windows)]
 fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
     crate::device::unhurried();
@@ -191,7 +191,7 @@ fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
         }
         // After the first look, so an Xbox-style controller never waits for the service.
         if fresh {
-            other = Gilrs::new().ok().map(|g| (g, Instant::now()));
+            other = crate::xbox::other().then(Gilrs::new).and_then(Result::ok).map(|g| (g, Instant::now()));
             fresh = false;
         }
         if checked.elapsed() > Duration::from_secs(2) {

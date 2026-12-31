@@ -80,6 +80,19 @@ pub fn open(name: &str) -> bool {
     os::programs().iter().any(|p| p.1.file_stem().is_some_and(|n| n.to_string_lossy().to_lowercase().starts_with(name)))
 }
 
+/// Waits for a program Deck started to end. One that Windows can't finish closing has ended too.
+pub fn over(child: &mut std::process::Child) {
+    while matches!(child.try_wait(), Ok(None)) && os::alive(child.id()) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Takes this program's windows off the screen as it closes, so none is left there if that takes long.
+pub fn hide() {
+    #[cfg(windows)]
+    os::hide(std::process::id());
+}
+
 fn program(pid: u32) -> String {
     os::path(pid).unwrap_or_default().to_string_lossy().into_owned()
 }
@@ -418,7 +431,7 @@ fn listen(bell: &Path) {
 #[cfg(windows)]
 mod os {
     use std::path::PathBuf;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, STILL_ACTIVE, WAIT_TIMEOUT};
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
@@ -470,14 +483,17 @@ mod os {
         all().into_iter().filter_map(|(p, _)| Some((p, path(p)?))).collect()
     }
 
+    /// One that has ended may stay around, stuck on a driver, but has its exit code by then.
     pub fn alive(pid: u32) -> bool {
         // SAFETY: plain calls on a handle that's closed after.
         unsafe {
-            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            let h = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
                 return false;
             }
-            let on = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            let mut code = 0;
+            let ended = GetExitCodeProcess(h, &mut code) != 0 && code != STILL_ACTIVE as u32;
+            let on = !ended && WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
             CloseHandle(h);
             on
         }
@@ -619,6 +635,13 @@ mod os {
                 SetWindowPos(w, std::ptr::null_mut(), s.left, s.top, s.right - s.left, s.bottom - s.top, how);
             }
             false
+        }
+    }
+
+    pub fn hide(pid: u32) {
+        for w in windows(&[pid]) {
+            // SAFETY: a plain call on a window that may have closed, which it allows.
+            unsafe { ShowWindow(w, SW_HIDE) };
         }
     }
 

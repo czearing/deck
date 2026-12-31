@@ -1,9 +1,10 @@
 //! Xbox-style controllers read straight from Windows, which costs far less than its general controller service. That
-//! service is still what finds other makes, so it's used whenever one is connected.
+//! service is still what reads other makes, so it's used whenever one is connected, and never otherwise: once the device
+//! has slept, it can keep a program that loaded it from ever closing.
 use gilrs::Button;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::UI::Input::XboxController::*;
-use windows_sys::Win32::UI::Input::{GetRawInputDeviceList, RAWINPUTDEVICELIST};
+use windows_sys::Win32::UI::Input::*;
 
 const BUTTONS: [(Button, u16); 14] = [
     (Button::South, XINPUT_GAMEPAD_A),
@@ -83,9 +84,55 @@ fn read(slot: u32) -> Option<Pad> {
     }
 }
 
+/// Whether a controller is connected that only the general service can read.
+pub fn other() -> bool {
+    const SIZE: u32 = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
+    let mut n = devices() + 8;
+    // SAFETY: each buffer goes with its length, and the union is read as what its type says it is.
+    unsafe {
+        let mut all: Vec<RAWINPUTDEVICELIST> = vec![std::mem::zeroed(); n as usize];
+        let got = GetRawInputDeviceList(all.as_mut_ptr(), &mut n, SIZE);
+        if got == u32::MAX {
+            return false;
+        }
+        all.iter().take(got as usize).filter(|d| d.dwType == RIM_TYPEHID).any(|d| {
+            let mut info: RID_DEVICE_INFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<RID_DEVICE_INFO>() as u32;
+            let mut size = info.cbSize;
+            if GetRawInputDeviceInfoW(d.hDevice, RIDI_DEVICEINFO, (&mut info as *mut RID_DEVICE_INFO).cast(), &mut size) == u32::MAX {
+                return false;
+            }
+            let mut name = [0u16; 512];
+            let mut size = name.len() as u32;
+            let len = GetRawInputDeviceInfoW(d.hDevice, RIDI_DEVICENAME, name.as_mut_ptr().cast(), &mut size);
+            let name = if len == u32::MAX { String::new() } else { String::from_utf16_lossy(&name[..(len as usize).min(512)]) };
+            foreign(info.Anonymous.hid.usUsagePage, info.Anonymous.hid.usUsage, &name)
+        })
+    }
+}
+
+/// A joystick or gamepad by its kind, and not an Xbox-style one, which has this in its name.
+fn foreign(page: u16, usage: u16, name: &str) -> bool {
+    page == 1 && matches!(usage, 4 | 5) && !name.to_uppercase().contains("IG_")
+}
+
 fn devices() -> u32 {
     let mut n = 0;
     // SAFETY: without a list to fill, this only counts.
     unsafe { GetRawInputDeviceList(std::ptr::null_mut(), &mut n, std::mem::size_of::<RAWINPUTDEVICELIST>() as u32) };
     n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_other_makes_need_the_general_service() {
+        assert!(!foreign(1, 5, r"\\?\HID#VID_045E&PID_028E&IG_0C#8&1ccf08e4&0&0000#"));
+        assert!(foreign(1, 5, r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&1&0&0000#"));
+        assert!(foreign(1, 4, ""));
+        assert!(!foreign(1, 6, r"\\?\HID#VID_0B05&PID_1ABE#"));
+        assert!(!foreign(12, 5, ""));
+    }
 }

@@ -1526,6 +1526,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         crate::running::holds(false);
+        crate::running::hide();
         self.write = None;
         self.writer.take().map(std::thread::JoinHandle::join);
         if self.leaving.is_none() {

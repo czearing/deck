@@ -141,7 +141,7 @@ impl App {
                 let (gone, program) = (s.gone.clone(), g.system == pc::ID);
                 running::emulating(&self.data, g.id, &g.path, child.id());
                 std::thread::spawn(move || {
-                    let _ = child.wait();
+                    running::over(&mut child);
                     // It may only have been a launcher, with the game still to come.
                     if program {
                         std::thread::sleep(Duration::from_secs(5));
