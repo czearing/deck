@@ -69,7 +69,10 @@ impl Script {
     }
 
     pub fn step(&mut self, ctx: &Context) -> Vec<Act> {
-        ctx.request_repaint();
+        // Only wakes for its own steps, so the frames counted are Deck's.
+        if self.shot.is_some() || self.drag.is_some() || self.hold.is_some_and(|h| Instant::now() < h.1) {
+            ctx.request_repaint();
+        }
         self.frames.push(ctx.input(|i| i.unstable_dt));
         for e in ctx.input(|i| i.raw.events.clone()) {
             if let Event::Screenshot { image, .. } = e {
@@ -81,8 +84,10 @@ impl Script {
             }
         }
         if Instant::now() < self.next || self.shot.is_some() || self.drag.is_some() {
+            ctx.request_repaint_after(self.next.saturating_duration_since(Instant::now()));
             return vec![];
         }
+        ctx.request_repaint();
         self.next = Instant::now() + Duration::from_millis(120);
         let Some(s) = self.steps.next() else {
             ctx.send_viewport_cmd(ViewportCommand::Close);

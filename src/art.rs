@@ -2,7 +2,7 @@
 //! ones still downloading. Textures and downloaded files are both
 //! capped, so neither memory nor disk grows with the library.
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
@@ -35,7 +35,8 @@ pub struct Art {
     queues: [Queue; 2],
     done: mpsc::Receiver<(Key, Option<TextureHandle>)>,
     held: HashMap<Key, (Option<TextureHandle>, u64)>,
-    asked: HashSet<Key>,
+    /// What's being loaded, and the frame it was last wanted in.
+    asked: HashMap<Key, u64>,
     frame: u64,
 }
 
@@ -75,7 +76,7 @@ impl Art {
                 ctx.request_repaint();
             });
         }
-        Art { queues, done, held: HashMap::new(), asked: HashSet::new(), frame: 0 }
+        Art { queues, done, held: HashMap::new(), asked: HashMap::new(), frame: 0 }
     }
 
     /// Takes in what has loaded and drops art long off screen. Called once a frame.
@@ -100,15 +101,16 @@ impl Art {
             }
             self.held.retain(|_, v| v.1 > old);
         }
-        // Requests scrolled past before they were started are dropped.
+        // What was scrolled past before it was started isn't worth the work.
+        let last = self.frame - 1;
         for queue in &self.queues {
-            let mut q = queue.0.lock().unwrap();
-            if q.len() > 90 {
-                let extra = q.len() - 60;
-                for k in q.drain(..extra) {
-                    self.asked.remove(&k);
+            queue.0.lock().unwrap().retain(|k| {
+                let wanted = self.asked.get(k).is_some_and(|f| *f >= last);
+                if !wanted {
+                    self.asked.remove(k);
                 }
-            }
+                wanted
+            });
         }
     }
 
@@ -135,7 +137,7 @@ impl Art {
             v.1 = self.frame;
             return v.0.clone();
         }
-        if self.asked.insert(key.clone()) {
+        if self.asked.insert(key.clone(), self.frame).is_none() {
             self.queues[0].0.lock().unwrap().push(key);
             self.queues[0].1.notify_one();
         }

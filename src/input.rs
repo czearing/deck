@@ -206,7 +206,7 @@ fn follow(share: &Mutex<Pads>, awake: &AtomicBool, moved: impl Fn()) {
         std::thread::park_timeout(Duration::from_millis(match used.elapsed().as_secs() {
             _ if xbox.count() == 0 && other.is_none() => 500,
             0..5 => 8,
-            5..60 => 15,
+            5..15 => 15,
             // Still shorter than the quickest tap.
             _ => 30,
         }));
