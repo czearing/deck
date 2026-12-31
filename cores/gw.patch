@@ -1,492 +1,1674 @@
 diff --git a/build/Makefile.common b/build/Makefile.common
-index 36a00d9..6100198 100644
+index 36a00d9..d9a8658 100644
 --- a/build/Makefile.common
 +++ b/build/Makefile.common
 @@ -7,6 +7,7 @@ INCLUDES += -I$(CORE_DIR) \
              -I$(CORE_DIR)/retroluxury/src
  
  SOURCES_C += $(CORE_DIR)/src/libretro.c
-+SOURCES_C += $(CORE_DIR)/src/gw_arena.c
++SOURCES_C += $(CORE_DIR)/src/gw_state.c
  SOURCES_C += $(CORE_DIR)/src/libretro_version.c
  SOURCES_C += $(CORE_DIR)/src/missing.c
  
 diff --git a/gwlua/functions.c b/gwlua/functions.c
-index a6c8211..4165776 100644
+index a6c8211..5290891 100644
 --- a/gwlua/functions.c
 +++ b/gwlua/functions.c
-@@ -631,3 +631,8 @@ void register_functions( lua_State* L, gwlua_t* state )
+@@ -105,6 +105,8 @@
+ #include "png/hand.h"
+ #include "png/snes.h"
+ 
++#include <gw_state.h>
++
+ #define __inline
+ #include "entries.c"
+ #undef __inline
+@@ -348,18 +350,14 @@ static int l_savevalue( lua_State* L )
+ 
+ #define MAX( a, b ) ( a > b ? a : b )
+ 
+-static int l_setbackground( lua_State* L )
++int gw_background( gwlua_t* state, rl_image_t* bg )
+ {
+-  gwlua_t* state = get_state( L );
+-  rl_image_t*** picture = (rl_image_t***)luaL_checkudata( L, 1, "picture" );
+-  rl_image_t* bg = **picture;
+-  
+   int width = MAX( bg->width, 480 );
+   int x0;
+   
+   if ( rl_backgrnd_create( width, bg->height ) )
+   {
+-    return luaL_error( L, "out of memory allocating the background framebuffer" );
++    return -1;
+   }
+   
+   x0 = ( width - bg->width ) / 2;
+@@ -368,6 +366,19 @@ static int l_setbackground( lua_State* L )
+   rl_backgrnd_clear( 0 );
+   rl_image_blit_nobg( bg, x0, 0 );
+   rl_sprites_translate( x0, 0 );
++  state->bg = bg;
++  return 0;
++}
++
++static int l_setbackground( lua_State* L )
++{
++  gwlua_t* state = get_state( L );
++  rl_image_t*** picture = (rl_image_t***)luaL_checkudata( L, 1, "picture" );
++  
++  if ( gw_background( state, **picture ) )
++  {
++    return luaL_error( L, "out of memory allocating the background framebuffer" );
++  }
+   
+   gwlua_set_fb( state->width, state->height );
+   return 0;
+@@ -480,27 +491,34 @@ static int l_inputstate( lua_State* L )
+   return 1;
+ }
+ 
+-static int l_loadbin( lua_State* L )
++int gw_find( gwrom_entry_t* entry, gwlua_t* state, const char* name )
+ {
+-  gwlua_t* state = get_state( L );
+-  size_t len;
+-  const char* name = luaL_checklstring( L, 1, &len );
+-  const struct binary_t* found = in_word_set( name, len );
+-  gwrom_entry_t entry;
++  const struct binary_t* found = in_word_set( name, strlen( name ) );
+   
+   if ( found )
+   {
+-    entry.data = (void*)found->data;
+-    entry.size = found->size;
++    entry->data = (void*)found->data;
++    entry->size = found->size;
+   }
+   else
+   {
+-    if ( gwrom_find( &entry, state->rom, name ) != GWROM_OK )
+-    {
+-      return 0;
+-    }
++    return gwrom_find( entry, state->rom, name ) == GWROM_OK;
++  }
++  
++  return 1;
++}
++
++static int l_loadbin( lua_State* L )
++{
++  const char* name = luaL_checkstring( L, 1 );
++  gwrom_entry_t entry;
++  
++  if ( !gw_find( &entry, get_state( L ), name ) )
++  {
++    return 0;
+   }
+   
++  gw_source( name, entry.data, entry.size );
+   lua_pushlstring( L, (char*)entry.data, entry.size );
+   return 1;
+ }
+@@ -593,6 +611,7 @@ void register_functions( lua_State* L, gwlua_t* state )
+   
+   lua_pushlightuserdata( L, (void*)state );
+   luaL_setfuncs( L, statics, 1 );
++  gw_state_module( L, "system" );
+ 
+   lua_pushstring( L, gw_version );
+   lua_setfield( L, -2, "GW_VERSIONSTR" );
+@@ -631,3 +650,9 @@ void register_functions( lua_State* L, gwlua_t* state )
      channels[ i ] = -1;
    }
  }
 +
-+void gw_sync_functions( gw_sync_t sync )
++int* gw_channels( rl_soundstop_t* stopped )
 +{
-+  GW_SYNC( channels );
++  *stopped = soundstopped;
++  return channels;
 +}
-diff --git a/lua/src/llimits.h b/lua/src/llimits.h
-index 8f71a6f..d02796f 100644
---- a/lua/src/llimits.h
-+++ b/lua/src/llimits.h
-@@ -56,7 +56,7 @@ typedef unsigned char lu_byte;
- ** this is for hashing only; there is no problem if the integer
- ** cannot hold the whole pointer value
- */
--#define point2int(p)	((unsigned int)((size_t)(p) & UINT_MAX))
-+#define point2int(p)	gw_point(p)
+diff --git a/gwlua/gwlua.c b/gwlua/gwlua.c
+index 6c58ae1..4274b33 100644
+--- a/gwlua/gwlua.c
++++ b/gwlua/gwlua.c
+@@ -1,4 +1,5 @@
+ #include <gwlua.h>
++#include <gw_state.h>
+ 
+ #include <string.h>
+ 
+@@ -127,10 +128,13 @@ int gwlua_create( gwlua_t* state, gwrom_t* rom )
+     lua_pop( state->L, 1 );
+   }
+   
++  gw_state_start( state->L, state );
++  
+   state->rom = rom;
+   state->width = state->height = 0;
+   state->zoom.x0 = state->zoom.y0 = state->zoom.w = state->zoom.h = -1;
+   state->screen = NULL;
++  state->bg = NULL;
+   state->now = 0;
+   memset( (void*)state->input, 0, sizeof( state->input ) );
+   state->layer = 16383;
+diff --git a/gwlua/gwlua.h b/gwlua/gwlua.h
+index acc4399..42dd056 100644
+--- a/gwlua/gwlua.h
++++ b/gwlua/gwlua.h
+@@ -61,6 +61,7 @@ typedef struct
+ {
+   rl_sound_t* data;
+   int loop;
++  int source; /* the file it came from, see gw_state.h */
+ }
+ gwlua_sound_t;
+ 
+@@ -83,6 +84,7 @@ struct gwlua_t
+   /* screen */
+   int width, height;
+   uint16_t* screen;
++  const rl_image_t* bg;
+ 
+   struct
+   {
+diff --git a/gwlua/image.c b/gwlua/image.c
+index b9cd6d1..c769c9e 100644
+--- a/gwlua/image.c
++++ b/gwlua/image.c
+@@ -1,4 +1,5 @@
+ #include <gwlua.h>
++#include <gw_state.h>
+ 
+ #include <stdint.h>
+ 
+@@ -20,12 +21,14 @@ static int l_pic_newindex( lua_State* L )
+   const char* key = luaL_checkstring( L, 2 );
+   const char* data;
+   size_t len;
++  gw_source_t* source;
+ 
+   switch ( gwlua_djb2( key ) )
+   {
+   case 0x7c95915fU: // data
+     data = luaL_checklstring( L, 3, &len );
+-    **self = rl_image_create( data, len );
++    source = gw_source_of( data, len );
++    **self = source ? gw_image( source ) : rl_image_create( data, len );
+     
+     if ( !**self )
+     {
+@@ -276,6 +279,14 @@ void register_image( lua_State* L, gwlua_t* state )
+     { NULL, NULL }
+   };
+   
++  gw_state_function( "picture.__index", l_pic_index );
++  gw_state_function( "picture.__newindex", l_pic_newindex );
++  gw_state_function( "picture.__tostring", l_pic_tostring );
++  gw_state_function( "image.__index", l_index );
++  gw_state_function( "image.__newindex", l_newindex );
++  gw_state_function( "image.__tostring", l_tostring );
++  gw_state_function( "image.__gc", l_gc );
++
+   lua_pushlightuserdata( L, (void*)state );
+   luaL_setfuncs( L, statics, 1 );
+ }
+diff --git a/gwlua/sound.c b/gwlua/sound.c
+index b24a4de..64f1798 100644
+--- a/gwlua/sound.c
++++ b/gwlua/sound.c
+@@ -1,4 +1,5 @@
+ #include <gwlua.h>
++#include <gw_state.h>
+ 
+ #include <stdint.h>
+ #include <string.h>
+@@ -33,6 +34,7 @@ static int l_newindex( lua_State* L )
+   const char* key = luaL_checkstring( L, 2 );
+   const char* data;
+   size_t len;
++  gw_source_t* source;
+ 
+   switch ( gwlua_djb2( key ) )
+   {
+@@ -45,6 +47,9 @@ static int l_newindex( lua_State* L )
+       return luaL_error( L, "out of memory creating the sound" );
+     }
+     
++    source = gw_source_of( data, len );
++    self->source = source ? gw_source_index( source ) : -1;
++    
+     return 0;
+   
+   case 0x7c9a2f5fU: /* loop */
+@@ -68,6 +73,7 @@ static int l_new( lua_State* L )
+   
+   self->data = NULL;
+   self->loop = 0;
++  self->source = -1;
+   
+   if ( luaL_newmetatable( L, "sound" ) != 0 )
+   {
+@@ -95,6 +101,11 @@ void register_sound( lua_State* L, gwlua_t* state )
+     { NULL, NULL }
+   };
+   
++  gw_state_function( "sound.__index", l_index );
++  gw_state_function( "sound.__newindex", l_newindex );
++  gw_state_function( "sound.__tostring", l_tostring );
++  gw_state_function( "sound.__gc", l_gc );
++
+   lua_pushlightuserdata( L, (void*)state );
+   luaL_setfuncs( L, statics, 1 );
+ }
+diff --git a/gwlua/timer.c b/gwlua/timer.c
+index a1104c7..7df1c66 100644
+--- a/gwlua/timer.c
++++ b/gwlua/timer.c
+@@ -1,4 +1,5 @@
+ #include <gwlua.h>
++#include <gw_state.h>
+ 
+ #include <stdint.h>
+ 
+@@ -138,6 +139,12 @@ void register_timer( lua_State* L, gwlua_t* state )
+     { NULL, NULL }
+   };
+   
++  gw_state_function( "timer.__index", l_index );
++  gw_state_function( "timer.__newindex", l_newindex );
++  gw_state_function( "timer.__tostring", l_tostring );
++  gw_state_function( "timer.__gc", l_gc );
++  gw_state_function( "timer.tick", l_tick );
++
+   lua_pushlightuserdata( L, (void*)state );
+   luaL_setfuncs( L, statics, 1 );
+ }
+diff --git a/lua/src/lapi.c b/lua/src/lapi.c
+index fbfafa3..572a80c 100644
+--- a/lua/src/lapi.c
++++ b/lua/src/lapi.c
+@@ -960,6 +960,8 @@ LUA_API int lua_pcallk (lua_State *L, int nargs, int nresults, int errfunc,
+ }
  
  
- 
++void gw_state_chunk (lua_State *L);  /* src/gw_state.c */
++
+ LUA_API int lua_load (lua_State *L, lua_Reader reader, void *data,
+                       const char *chunkname, const char *mode) {
+   ZIO z;
+@@ -978,6 +980,7 @@ LUA_API int lua_load (lua_State *L, lua_Reader reader, void *data,
+       setobj(L, f->upvals[0]->v, gt);
+       luaC_upvalbarrier(L, f->upvals[0]);
+     }
++    gw_state_chunk(L);
+   }
+   lua_unlock(L);
+   return status;
 diff --git a/lua/src/lstate.c b/lua/src/lstate.c
-index ff6b02d..3cff50c 100644
+index ff6b02d..d64fbbc 100644
 --- a/lua/src/lstate.c
 +++ b/lua/src/lstate.c
-@@ -73,27 +73,6 @@ typedef struct LG {
- #define fromstate(L)	(cast(LX *, cast(lu_byte *, (L)) - offsetof(LX, l)))
- 
- 
--/*
--** Compute an initial seed as random as possible. Rely on Address Space
--** Layout Randomization (if present) to increase randomness..
--*/
--#define addbuff(b,p,e) \
--  { size_t t = cast(size_t, e); \
--    memcpy(buff + p, &t, sizeof(t)); p += sizeof(t); }
--
--static unsigned int makeseed (lua_State *L) {
--  char buff[4 * sizeof(size_t)];
--  unsigned int h = luai_makeseed();
--  int p = 0;
--  addbuff(buff, p, L);  /* heap variable */
--  addbuff(buff, p, &h);  /* local variable */
--  addbuff(buff, p, luaO_nilobject);  /* global variable */
--  addbuff(buff, p, &lua_newstate);  /* public function */
--  lua_assert(p == sizeof(buff));
--  return luaS_hash(buff, p, h);
--}
--
--
- /*
- ** set GCdebt to a new value keeping the value (totalbytes + GCdebt)
- ** invariant
-@@ -306,7 +285,7 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud) {
+@@ -306,7 +306,7 @@ LUA_API lua_State *lua_newstate (lua_Alloc f, void *ud) {
    g->frealloc = f;
    g->ud = ud;
    g->mainthread = L;
 -  g->seed = makeseed(L);
-+  g->seed = luai_makeseed();
++  g->seed = 0x5bd1e995u;  /* the same in every run, so tables keep their order */
    g->gcrunning = 0;  /* no GC while building state */
    g->GCestimate = 0;
    g->strt.size = g->strt.nuse = 0;
 diff --git a/retroluxury/src/rl_backgrnd.c b/retroluxury/src/rl_backgrnd.c
-index 3bc258b..beacc58 100644
+index 3bc258b..7fb161a 100644
 --- a/retroluxury/src/rl_backgrnd.c
 +++ b/retroluxury/src/rl_backgrnd.c
-@@ -95,3 +95,11 @@ uint16_t* rl_backgrnd_fb( int* w, int* h )
+@@ -9,6 +9,7 @@ static uint16_t* fb;
+ 
+ int rl_backgrnd_create( int w, int h )
+ {
++  rl_free( pixels );
+   pixels = (uint16_t*)rl_malloc( ( ( w + RL_BACKGRND_MARGIN ) * h + RL_BACKGRND_MARGIN ) * sizeof( uint16_t ) );
    
-   return fb;
- }
-+
-+void gw_sync_backgrnd( gw_sync_t sync )
-+{
-+  GW_SYNC( fb );
-+  GW_SYNC( height );
-+  GW_SYNC( pixels );
-+  GW_SYNC( width );
-+}
+   if ( pixels )
 diff --git a/retroluxury/src/rl_rand.c b/retroluxury/src/rl_rand.c
-index e6bc582..9249530 100644
+index e6bc582..02413b4 100644
 --- a/retroluxury/src/rl_rand.c
 +++ b/retroluxury/src/rl_rand.c
-@@ -24,3 +24,8 @@ int rl_random( int min, int max )
+@@ -24,3 +24,5 @@ int rl_random( int min, int max )
    uint64_t dividend = max - min + 1;
    return (int)( ( ( dividend * rl_rand() ) >> 32 ) + min );
  }
 +
-+void gw_sync_rand( gw_sync_t sync )
-+{
-+  GW_SYNC( seed );
-+}
++uint64_t* gw_seed( void ) { return &seed; }
 diff --git a/retroluxury/src/rl_sound.c b/retroluxury/src/rl_sound.c
-index fab7b1c..5f7bd8a 100644
+index fab7b1c..dc79e94 100644
 --- a/retroluxury/src/rl_sound.c
 +++ b/retroluxury/src/rl_sound.c
-@@ -446,3 +446,9 @@ const int16_t* rl_sound_mix( void )
+@@ -1,4 +1,5 @@
+ #include <rl_sound.h>
++#include <gw_state.h>
+ #include <rl_memory.h>
+ #include <rl_config.h>
+ 
+@@ -446,3 +447,28 @@ const int16_t* rl_sound_mix( void )
    
    return audio_buffer;
  }
 +
-+void gw_sync_sound( gw_sync_t sync )
++int gw_voices_get( gw_voice_t* list )
 +{
-+  GW_SYNC( active );
-+  GW_SYNC( voices );
++  int i;
++  for ( i = 0; i < RL_MAX_VOICES; i++ )
++  {
++    list[ i ].sound    = voices[ i ].sound;
++    list[ i ].position = voices[ i ].sound ? voices[ i ].position : 0;
++    list[ i ].repeat   = voices[ i ].sound ? voices[ i ].repeat : 0;
++  }
++  return active;
++}
++
++void gw_voices_set( const gw_voice_t* list, int on, rl_soundstop_t stopped )
++{
++  int i;
++  for ( i = 0; i < RL_MAX_VOICES; i++ )
++  {
++    voices[ i ].sound    = list[ i ].sound;
++    voices[ i ].stop_cb  = stopped;
++    voices[ i ].position = list[ i ].position;
++    voices[ i ].repeat   = list[ i ].repeat;
++  }
++  active = on;
 +}
 diff --git a/retroluxury/src/rl_sprite.c b/retroluxury/src/rl_sprite.c
-index 78e5e94..7c3a0b2 100644
+index 78e5e94..1bccaee 100644
 --- a/retroluxury/src/rl_sprite.c
 +++ b/retroluxury/src/rl_sprite.c
-@@ -185,3 +185,14 @@ void rl_sprites_unblit( void )
+@@ -185,3 +185,23 @@ void rl_sprites_unblit( void )
      while ( sptptr >= sprites );
    }
  }
 +
-+void gw_sync_sprite( gw_sync_t sync )
++int gw_sprites_get( rl_sprite_t** list, int* x, int* y )
 +{
-+  GW_SYNC( num_sprites );
-+  GW_SYNC( num_visible );
-+  GW_SYNC( saved_backgrnd );
-+  GW_SYNC( saved_ptr );
-+  GW_SYNC( sprites );
-+  GW_SYNC( x0 );
-+  GW_SYNC( y0 );
++  int i;
++  for ( i = 0; i < num_sprites; i++ ) list[ i ] = sprites[ i ].sprite;
++  *x = x0;
++  *y = y0;
++  return num_sprites;
 +}
-diff --git a/src/gw_arena.c b/src/gw_arena.c
-new file mode 100755
-index 0000000..7a9c8d2
++
++/* Nothing is drawn yet, so there is nothing to erase on the next frame. */
++void gw_sprites_set( rl_sprite_t** list, int count, int x, int y )
++{
++  int i;
++  for ( i = 0; i < count; i++ ) sprites[ i ].sprite = list[ i ];
++  num_sprites = count;
++  num_visible = 0;
++  x0 = x;
++  y0 = y;
++}
+diff --git a/src/gw_state.c b/src/gw_state.c
+new file mode 100644
+index 0000000..e51bb8c
 --- /dev/null
-+++ b/src/gw_arena.c
-@@ -0,0 +1,266 @@
-+#define GW_ARENA_IMPL
-+#include "gw_arena.h"
-+#include <stdint.h>
++++ b/src/gw_state.c
+@@ -0,0 +1,1147 @@
++/* A state is everything Lua can reach, written object by object, and the little the C side keeps. Nothing in it is an
++   address: C functions go by name, Lua functions by their place in the script, artwork and sounds by the file they came
++   from. So any build of this core can load it, whatever the system or the size of a pointer. */
++#include "gw_state.h"
 +
-+/* The build puts the header in front of every file, this one too. */
-+#undef malloc
-+#undef calloc
-+#undef realloc
-+#undef free
-+#undef time
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
 +
-+#define ARENA_SIZE ( 48u * 1024 * 1024 )
-+#define HEADER     16
-+#define CLASSES    128
++#include <bsreader.h>
++#include <lauxlib.h>
++#include <lualib.h>
 +
-+/* The system puts the core somewhere else each run, but a state is full of addresses. So the arena asks for a place
-+   nothing else uses and always gets it, and only addresses inside the core itself have to be moved. */
-+#define PLACE ( (uint8_t*)( (uintptr_t)0x5a << 40 ) )
-+#define arena PLACE
++#include <lapi.h>
++#include <lfunc.h>
++#include <lgc.h>
++#include <lmem.h>
++#include <lobject.h>
++#include <lstate.h>
++#include <lstring.h>
++#include <ltable.h>
 +
-+#ifdef _WIN32
-+#include <windows.h>
-+static int reserve( void ) { return VirtualAlloc( PLACE, ARENA_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE ) == PLACE; }
-+#else
-+#include <sys/mman.h>
-+static int reserve( void )
++/*---------------------------------------------------------------------------*/
++/* Names for what a state can't hold */
++
++typedef struct { char name[ 48 ]; lua_CFunction function; } function_t;
++typedef struct { char name[ 48 ]; uint32_t hash; Proto** protos; uint32_t count; } chunk_t;
++
++static function_t   functions[ 512 ];
++static int          num_functions;
++static chunk_t      chunks[ 64 ];
++static int          num_chunks;
++static gw_source_t* sources;
++static int          num_sources;
++static const void*  clibs;
++
++static void forget_chunks( void )
 +{
-+  void* at = mmap( PLACE, ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
-+  if ( at == PLACE ) return 1;
-+  if ( at != MAP_FAILED ) munmap( at, ARENA_SIZE );
-+  return 0;
-+}
-+#endif
-+
-+static int ready;
-+
-+/* How far the core reaches from there, either way. */
-+#define AROUND ( 1u << 20 )
-+#define INSIDE( at, mid ) ( ( at ) - ( mid ) + AROUND < 2 * AROUND )
-+
-+/* What Lua hashes an address by: the same in every run. */
-+unsigned gw_point( const void* ptr )
-+{
-+  uintptr_t at = (uintptr_t)ptr, here = (uintptr_t)&ready;
-+  return (unsigned)( INSIDE( at, here ) ? at - here : at );
++  while ( num_chunks ) free( chunks[ --num_chunks ].protos );
 +}
 +
-+static uint32_t used = HEADER;
-+static uint32_t freed[ CLASSES ];
-+
-+/* Multiples of 16 up to 1 KB, then four sizes to each power of two. */
-+static uint32_t round_up( uint32_t size, unsigned* cls )
++void gw_state_function( const char* name, lua_CFunction function )
 +{
-+  unsigned bits;
-+  uint32_t step;
++  int i;
++  for ( i = 0; i < num_functions; i++ )
++    if ( !strcmp( functions[ i ].name, name ) ) return;
++  if ( num_functions == sizeof( functions ) / sizeof( functions[ 0 ] ) ) return;
++  snprintf( functions[ num_functions ].name, sizeof( functions[ 0 ].name ), "%s", name );
++  functions[ num_functions++ ].function = function;
++}
 +
-+  if ( size <= 1024 )
++/* Names every C function in the table on top of the stack. */
++void gw_state_module( lua_State* L, const char* name )
++{
++  char full[ 48 ];
++  lua_pushnil( L );
++  while ( lua_next( L, -2 ) )
 +  {
-+    size = size ? ( size + 15 ) & ~15u : 16;
-+    *cls = size / 16 - 1;
-+    return size;
-+  }
++    if ( lua_type( L, -2 ) == LUA_TSTRING ) snprintf( full, sizeof( full ), "%s.%s", name, lua_tostring( L, -2 ) );
++    else snprintf( full, sizeof( full ), "%s.%d", name, (int)lua_tointeger( L, -2 ) );
 +
-+  bits = 31 - __builtin_clz( size - 1 );
-+  step = 1u << ( bits - 2 );
-+  size = ( size + step - 1 ) & ~( step - 1 );
-+  *cls = 64 + ( bits - 10 ) * 4 + ( size - ( 1u << bits ) ) / step - 1;
-+  return size;
++    if ( lua_iscfunction( L, -1 ) ) gw_state_function( full, lua_tocfunction( L, -1 ) );
++    else if ( !strcmp( full, "package.searchers" ) ) gw_state_module( L, full );
++    lua_pop( L, 1 );
++  }
 +}
 +
-+void* gw_malloc( size_t want )
++/* The standard libraries are open and nothing else has run yet. */
++void gw_state_start( lua_State* L, gwlua_t* state )
 +{
-+  unsigned cls;
-+  uint32_t size, at;
++  static const char* const libs[] = { "_G", "package", "coroutine", "table", "string", "math", "utf8", "debug" };
++  unsigned i;
 +
-+  if ( want > ARENA_SIZE / 2 || !( ready || ( ready = reserve() ) ) ) return NULL;
-+  size = round_up( (uint32_t)want, &cls );
-+  at = freed[ cls ];
-+
-+  if ( at )
++  forget_chunks();
++  luaL_getsubtable( L, LUA_REGISTRYINDEX, "_LOADED" );
++  for ( i = 0; i < sizeof( libs ) / sizeof( libs[ 0 ] ); i++ )
 +  {
-+    memcpy( &freed[ cls ], arena + at, 4 );
-+    return arena + at;
++    lua_getfield( L, -1, libs[ i ] );
++    gw_state_module( L, libs[ i ] );
++    lua_pop( L, 1 );
 +  }
++  lua_pop( L, 1 );
 +
-+  if ( size + HEADER > ARENA_SIZE - used ) return NULL;
-+  memcpy( arena + used, &size, 4 );
-+  at = used + HEADER;
-+  used = at + size;
-+  return arena + at;
++  /* The package library keeps a table of its own under an address. */
++  lua_pushnil( L );
++  while ( lua_next( L, LUA_REGISTRYINDEX ) )
++  {
++    if ( lua_islightuserdata( L, -2 ) && lua_getmetatable( L, -1 ) )
++    {
++      clibs = lua_touserdata( L, -3 );
++      gw_state_module( L, "clibs" );
++      lua_pop( L, 1 );
++    }
++    lua_pop( L, 1 );
++  }
 +}
 +
-+void gw_free( void* ptr )
++static uint32_t mix( uint32_t hash, const void* data, size_t size )
 +{
-+  unsigned cls;
-+  uint32_t size, at;
-+
-+  if ( !ptr ) return;
-+  at = (uint32_t)( (uint8_t*)ptr - arena );
-+  memcpy( &size, arena + at - HEADER, 4 );
-+  round_up( size, &cls );
-+  memcpy( arena + at, &freed[ cls ], 4 );
-+  freed[ cls ] = at;
++  const uint8_t* at = (const uint8_t*)data;
++  while ( size-- ) hash = ( hash ^ *at++ ) * 16777619u;
++  return hash;
 +}
 +
-+void* gw_calloc( size_t count, size_t size )
++static uint32_t count_protos( const Proto* p )
 +{
-+  void* ptr;
-+  if ( size && count > ARENA_SIZE / size ) return NULL;
-+  ptr = gw_malloc( count * size );
-+  if ( ptr ) memset( ptr, 0, count * size );
-+  return ptr;
++  uint32_t n = 1;
++  int i;
++  for ( i = 0; i < p->sizep; i++ ) n += count_protos( p->p[ i ] );
++  return n;
 +}
 +
-+void* gw_realloc( void* ptr, size_t want )
++static void list_protos( chunk_t* chunk, Proto* p )
 +{
-+  uint32_t size;
-+  void* next;
++  int i;
++  chunk->protos[ chunk->count++ ] = p;
++  chunk->hash = mix( chunk->hash, p->code, p->sizecode * sizeof( Instruction ) );
++  for ( i = 0; i < p->sizep; i++ ) list_protos( chunk, p->p[ i ] );
++}
 +
-+  if ( !ptr ) return gw_malloc( want );
-+  if ( !want ) { gw_free( ptr ); return NULL; }
-+  memcpy( &size, (uint8_t*)ptr - HEADER, 4 );
-+  if ( want <= size && want * 2 > size ) return ptr;
-+  next = gw_malloc( want );
-+  if ( !next ) return want <= size ? ptr : NULL;
-+  memcpy( next, ptr, want < size ? want : size );
-+  gw_free( ptr );
++/* A script was just loaded and is on top of the stack. It's kept, so its functions can be found again. */
++void gw_state_chunk( lua_State* L )
++{
++  LClosure* main = clLvalue( L->top - 1 );
++  LClosure* kept;
++  chunk_t* chunk = chunks + num_chunks;
++
++  if ( num_chunks == sizeof( chunks ) / sizeof( chunks[ 0 ] ) ) return;
++  chunk->protos = (Proto**)malloc( count_protos( main->p ) * sizeof( Proto* ) );
++  if ( !chunk->protos ) return;
++  snprintf( chunk->name, sizeof( chunk->name ), "%s", main->p->source ? getstr( main->p->source ) : "" );
++  chunk->hash = 2166136261u;
++  chunk->count = 0;
++  list_protos( chunk, main->p );
++  num_chunks++;
++
++  if ( lua_rawgetp( L, LUA_REGISTRYINDEX, chunks ) != LUA_TTABLE )
++  {
++    lua_pop( L, 1 );
++    lua_newtable( L );
++    lua_pushvalue( L, -1 );
++    lua_rawsetp( L, LUA_REGISTRYINDEX, chunks );
++  }
++  /* A copy without its globals, which would otherwise outlive the game they belong to. */
++  kept = luaF_newLclosure( L, 0 );
++  kept->p = main->p;
++  setclLvalue( L, L->top, kept );
++  L->top++;
++  lua_rawseti( L, -2, num_chunks );
++  lua_pop( L, 1 );
++}
++
++static chunk_t* find_chunk( const char* name )
++{
++  int i;
++  for ( i = 0; i < num_chunks; i++ )
++    if ( !strcmp( chunks[ i ].name, name ) ) return chunks + i;
++  return NULL;
++}
++
++/*---------------------------------------------------------------------------*/
++/* Artwork and sounds */
++
++gw_source_t* gw_source( const char* name, const void* data, size_t size )
++{
++  gw_source_t* next;
++  int i;
++  for ( i = 0; i < num_sources; i++ )
++    if ( !strcmp( sources[ i ].name, name ) ) return sources + i;
++  if ( num_sources % 256 == 0 )
++  {
++    next = (gw_source_t*)realloc( sources, ( num_sources + 256 ) * sizeof( gw_source_t ) );
++    if ( !next ) return NULL;
++    sources = next;
++  }
++  next = sources + num_sources;
++  next->name = (char*)malloc( strlen( name ) + 1 );
++  if ( !next->name ) return NULL;
++  strcpy( next->name, name );
++  next->data = data;
++  next->size = size;
++  next->image = NULL;
++  num_sources++;
 +  return next;
 +}
 +
-+/* The state holds addresses, so only the build that made one can read it. */
-+static const char build[ 32 ] = "GWST2 " __DATE__ " " __TIME__;
-+
-+void gw_sync_core( gw_sync_t sync );
-+void gw_sync_sound( gw_sync_t sync );
-+void gw_sync_sprite( gw_sync_t sync );
-+void gw_sync_rand( gw_sync_t sync );
-+void gw_sync_backgrnd( gw_sync_t sync );
-+void gw_sync_functions( gw_sync_t sync );
-+
-+static uint8_t* cursor;
-+static size_t   total;
-+
-+/* An address inside the core is kept as if the core were at HOME. Nothing else a game keeps is that large. */
-+#define HOME   ( (uint64_t)0x6b << 48 )
-+
-+static void settle( uint8_t* bytes, const void* at, size_t size, int saving )
++/* Usually the one just loaded. */
++gw_source_t* gw_source_of( const void* data, size_t size )
 +{
-+  uint64_t here = (uint64_t)(uintptr_t)&ready, from = saving ? here : HOME, to = saving ? HOME : here, word;
-+  size_t i = ( 8 - (uintptr_t)at % 8 ) % 8;
-+  for ( ; i + 8 <= size; i += 8 )
++  int i;
++  for ( i = num_sources - 1; i >= 0; i-- )
++    if ( sources[ i ].size == size && !memcmp( sources[ i ].data, data, size ) ) return sources + i;
++  return NULL;
++}
++
++int gw_source_index( const gw_source_t* source ) { return (int)( source - sources ); }
++
++rl_image_t* gw_image( gw_source_t* source )
++{
++  if ( !source->image ) source->image = rl_image_create( source->data, source->size );
++  return source->image;
++}
++
++static gw_source_t* source_by_name( gwlua_t* state, const char* name )
++{
++  gwrom_entry_t entry;
++  return gw_find( &entry, state, name ) ? gw_source( name, entry.data, entry.size ) : NULL;
++}
++
++/* The game is being closed; the next one has other files. */
++void gw_state_forget( void )
++{
++  int i;
++  forget_chunks();
++  for ( i = 0; i < num_sources; i++ )
 +  {
-+    memcpy( &word, bytes + i, 8 );
-+    if ( !INSIDE( word, from ) ) continue;
-+    word += to - from;
-+    memcpy( bytes + i, &word, 8 );
++    free( sources[ i ].name );
++    rl_image_destroy( sources[ i ].image );
++  }
++  free( sources );
++  sources = NULL;
++  num_sources = 0;
++}
++
++/*---------------------------------------------------------------------------*/
++/* The format. Numbers are little-endian, as every system this runs on is. */
++
++static const char magic[ 8 ] = "GWST3";
++#define HEADER 16 /* magic, bytes after the header, their hash */
++
++enum { V_NIL, V_FALSE, V_TRUE, V_INTEGER, V_FLOAT, V_FUNCTION, V_CLIBS, V_STATE, V_THREAD, V_NULL, V_OBJECT };
++enum { O_STRING = 1, O_TABLE, O_FUNCTION, O_UPVALUE, O_CLOSURE, O_IMAGE, O_PICTURE, O_SOUND, O_TIMER };
++#define KINDS ( O_TIMER - O_IMAGE + 1 )
++static const char* const kinds[ KINDS ] = { "image", "picture", "sound", "timer" };
++
++#define NONE 0xffffffffu
++#define BASIC_TYPES LUA_NUMTAGS
++
++/*---------------------------------------------------------------------------*/
++/* Saving */
++
++typedef struct { const void* ptr; uint32_t id; } slot_t;
++
++static struct
++{
++  uint8_t* data;
++  size_t   size, room;
++  const char* failed;
++
++  slot_t*      slots;
++  uint32_t     num_slots;
++  const void** objects;
++  uint8_t*     types;
++  uint32_t     num_objects, room_objects;
++
++  const rl_sprite_t* sprites[ RL_MAX_SPRITES * 2 ];
++  uint32_t           num_sprites;
++  Table*             metas[ KINDS ];
++  gwlua_t*           state;
++}
++out;
++
++static void put( const void* data, size_t size )
++{
++  if ( out.failed ) return;
++  if ( out.size + size > out.room )
++  {
++    size_t room = ( out.size + size ) * 2;
++    uint8_t* next = (uint8_t*)realloc( out.data, room );
++    if ( !next ) { out.failed = "out of memory"; return; }
++    out.data = next;
++    out.room = room;
++  }
++  memcpy( out.data + out.size, data, size );
++  out.size += size;
++}
++
++static void put8( unsigned x ) { uint8_t v = (uint8_t)x; put( &v, 1 ); }
++static void put32( uint32_t x ) { put( &x, 4 ); }
++static void put64( int64_t x ) { put( &x, 8 ); }
++
++static void put_name( const char* name )
++{
++  size_t size = strlen( name );
++  if ( size > 255 ) { out.failed = "a name is too long"; return; }
++  put8( (unsigned)size );
++  put( name, size );
++}
++
++static slot_t* find_slot( const void* ptr )
++{
++  uint32_t at = (uint32_t)( ( (uintptr_t)ptr >> 3 ) * 2654435761u ) & ( out.num_slots - 1 );
++  while ( out.slots[ at ].ptr && out.slots[ at ].ptr != ptr ) at = ( at + 1 ) & ( out.num_slots - 1 );
++  return out.slots + at;
++}
++
++static uint32_t object( const void* ptr, int type )
++{
++  slot_t* slot;
++  if ( out.failed ) return 0;
++
++  if ( out.num_objects * 2 >= out.num_slots )
++  {
++    uint32_t i, size = out.num_slots ? out.num_slots * 2 : 16384;
++    slot_t* slots = (slot_t*)calloc( size, sizeof( slot_t ) );
++    const void** objects = (const void**)realloc( out.objects, size * sizeof( void* ) );
++    uint8_t* types;
++    if ( objects ) out.objects = objects;
++    types = (uint8_t*)realloc( out.types, size );
++    if ( types ) out.types = types;
++    if ( !slots || !objects || !types ) { free( slots ); out.failed = "out of memory"; return 0; }
++    free( out.slots );
++    out.slots = slots;
++    out.num_slots = size;
++    for ( i = 0; i < out.num_objects; i++ )
++    {
++      slot = find_slot( out.objects[ i ] );
++      slot->ptr = out.objects[ i ];
++      slot->id = i;
++    }
++  }
++
++  slot = find_slot( ptr );
++  if ( !slot->ptr )
++  {
++    slot->ptr = ptr;
++    slot->id = out.num_objects;
++    out.objects[ out.num_objects ] = ptr;
++    out.types[ out.num_objects++ ] = (uint8_t)type;
++  }
++  return slot->id;
++}
++
++static void put_function( lua_CFunction function )
++{
++  int i;
++  for ( i = 0; i < num_functions; i++ )
++    if ( functions[ i ].function == function ) { put_name( functions[ i ].name ); return; }
++  out.failed = "a C function has no name";
++}
++
++static void put_object( const void* ptr, int type )
++{
++  put8( V_OBJECT );
++  put32( object( ptr, type ) );
++}
++
++static void put_value( const TValue* v )
++{
++  switch ( ttype( v ) )
++  {
++  case LUA_TNIL:     put8( V_NIL ); break;
++  case LUA_TBOOLEAN: put8( bvalue( v ) ? V_TRUE : V_FALSE ); break;
++  case LUA_TNUMINT:  put8( V_INTEGER ); put64( ivalue( v ) ); break;
++  case LUA_TNUMFLT:  { double x = fltvalue( v ); put8( V_FLOAT ); put( &x, 8 ); break; }
++  case LUA_TSHRSTR:
++  case LUA_TLNGSTR:  put_object( tsvalue( v ), O_STRING ); break;
++  case LUA_TTABLE:   put_object( hvalue( v ), O_TABLE ); break;
++  case LUA_TLCL:     put_object( clLvalue( v ), O_FUNCTION ); break;
++  case LUA_TCCL:     put_object( clCvalue( v ), O_CLOSURE ); break;
++  case LUA_TLCF:     put8( V_FUNCTION ); put_function( fvalue( v ) ); break;
++  case LUA_TLIGHTUSERDATA:
++    if ( pvalue( v ) == clibs ) put8( V_CLIBS );
++    else if ( pvalue( v ) == (void*)out.state ) put8( V_STATE );
++    else if ( !pvalue( v ) ) put8( V_NULL );
++    else out.failed = "an address was kept";
++    break;
++  case LUA_TTHREAD:
++    if ( thvalue( v ) == G( out.state->L )->mainthread ) put8( V_THREAD );
++    else out.failed = "a coroutine is under way";
++    break;
++  case LUA_TUSERDATA:
++  {
++    int kind;
++    for ( kind = 0; kind < KINDS; kind++ )
++      if ( uvalue( v )->metatable && uvalue( v )->metatable == out.metas[ kind ] ) break;
++    if ( kind == KINDS ) out.failed = "an unknown kind of object";
++    else put_object( uvalue( v ), O_IMAGE + kind );
++    break;
++  }
++  default: out.failed = "an unknown kind of value";
 +  }
 +}
 +
-+static void count( void* data, size_t size ) { total += size; }
-+static void save( void* data, size_t size ) { memcpy( cursor, data, size ); settle( cursor, data, size, 1 ); cursor += size; }
-+static void load( void* data, size_t size ) { memcpy( data, cursor, size ); settle( data, data, size, 0 ); cursor += size; }
-+
-+static void sync_all( gw_sync_t sync )
++static void put_table( Table* t )
 +{
-+  GW_SYNC( freed );
-+  gw_sync_core( sync );
-+  gw_sync_sound( sync );
-+  gw_sync_sprite( sync );
-+  gw_sync_rand( sync );
-+  gw_sync_backgrnd( sync );
-+  gw_sync_functions( sync );
++  uint32_t i, used = 0, nodes = sizenode( t );
++  size_t count;
++  TValue meta;
++
++  if ( t->metatable ) { sethvalue( out.state->L, &meta, t->metatable ); } else setnilvalue( &meta );
++  put_value( &meta );
++  put32( t->sizearray );
++  for ( i = 0; i < t->sizearray; i++ ) put_value( &t->array[ i ] );
++  put32( nodes == 1 && ttisnil( gval( gnode( t, 0 ) ) ) ? 0 : nodes );
++  count = out.size;
++  put32( 0 );
++  for ( i = 0; i < nodes; i++ )
++  {
++    const Node* n = gnode( t, i );
++    if ( ttisnil( gval( n ) ) ) continue;
++    if ( ttislightuserdata( gkey( n ) ) && pvalue( gkey( n ) ) == (void*)chunks ) continue;
++    put_value( gkey( n ) );
++    put_value( gval( n ) );
++    used++;
++  }
++  if ( !out.failed ) memcpy( out.data + count, &used, 4 );
 +}
 +
-+/* The arena as this game leaves it on starting with a stopped clock, the same in every session. Artwork and sound are
-+   most of it and never change, so a state holds only the difference and compresses to a few kilobytes. */
-+static uint8_t* base;
-+static uint32_t base_used;
-+static int      stopped;
-+
-+time_t gw_time( time_t* at )
++static void put_closure( const LClosure* f )
 +{
-+  time_t now = stopped ? 0 : time( NULL );
-+  if ( at ) *at = now;
-+  return now;
++  int i;
++  uint32_t j;
++  for ( i = 0; i < num_chunks; i++ )
++  {
++    for ( j = 0; j < chunks[ i ].count; j++ )
++    {
++      if ( chunks[ i ].protos[ j ] != f->p ) continue;
++      put8( i );
++      put32( j );
++      put8( f->nupvalues );
++      for ( i = 0; i < f->nupvalues; i++ )
++      {
++        if ( upisopen( f->upvals[ i ] ) ) { out.failed = "a function is still running"; return; }
++        put32( object( f->upvals[ i ], O_UPVALUE ) );
++      }
++      return;
++    }
++  }
++  out.failed = "a function came from nowhere";
 +}
 +
-+int gw_state_begin( int ( *start )( void ) )
++static uint32_t sprite( const rl_sprite_t* s )
 +{
-+  uint32_t before = used;
-+  uint8_t* first;
++  uint32_t i;
++  for ( i = 0; i < out.num_sprites; i++ )
++    if ( out.sprites[ i ] == s ) return i;
++  if ( i == sizeof( out.sprites ) / sizeof( out.sprites[ 0 ] ) ) { out.failed = "too many sprites"; return 0; }
++  out.sprites[ out.num_sprites++ ] = s;
++  return i;
++}
++
++static void put_image( const rl_image_t* image )
++{
++  int i;
++  if ( !image ) { put8( 0 ); return; }
++  for ( i = 0; i < num_sources; i++ )
++    if ( sources[ i ].image == image ) { put_name( sources[ i ].name ); return; }
++  out.failed = "a picture came from nowhere";
++}
++
++static void put_userdata( const Udata* u, int type )
++{
++  const void* data = getudatamem( u );
++  TValue v;
++
++  sethvalue( out.state->L, &v, u->metatable );
++  put_value( &v );
++  getuservalue( out.state->L, u, &v );
++  put_value( &v );
++
++  if ( type == O_IMAGE )
++  {
++    const gwlua_image_t* image = (const gwlua_image_t*)data;
++    put32( sprite( image->sprite ) );
++    put32( image->width );
++    put32( image->height );
++    put32( image->mousedown_ref );
++    put32( image->mouseup_ref );
++    put32( image->click_ref );
++  }
++  else if ( type == O_PICTURE )
++  {
++    const char* image = *(const char* const*)data;
++    put32( sprite( (const rl_sprite_t*)( image - offsetof( rl_sprite_t, image ) ) ) );
++  }
++  else if ( type == O_SOUND )
++  {
++    const gwlua_sound_t* sound = (const gwlua_sound_t*)data;
++    if ( !sound->data ) put8( 0 );
++    else if ( sound->source < 0 ) out.failed = "a sound came from nowhere";
++    else put_name( sources[ sound->source ].name );
++    put32( sound->data ? sound->data->ud[ 0 ].i : 0 );
++    put8( sound->loop );
++  }
++  else
++  {
++    const gwlua_timer_t* timer = (const gwlua_timer_t*)data;
++    put64( timer->interval );
++    put64( timer->expiration );
++    put8( timer->is_enabled );
++    put32( timer->callback_ref );
++  }
++}
++
++static void put_core( const gw_screen_t* screen )
++{
++  gwlua_t* state = out.state;
++  gw_voice_t voices[ RL_MAX_VOICES ];
++  uint32_t i, id;
++  int active, x0, y0;
++  rl_soundstop_t stopped;
++  rl_sprite_t* listed[ RL_MAX_SPRITES + 1 ];
++
++  put32( out.num_sprites );
++  put32( gw_sprites_get( listed, &x0, &y0 ) );
++  put32( x0 );
++  put32( y0 );
++  for ( i = 0; i < out.num_sprites; i++ )
++  {
++    const rl_sprite_t* s = out.sprites[ i ];
++    put32( s->layer );
++    put32( s->flags );
++    put32( s->x );
++    put32( s->y );
++    put_image( s->image );
++  }
++
++  active = gw_voices_get( voices );
++  put32( active );
++  for ( i = 0; i < RL_MAX_VOICES; i++ )
++  {
++    for ( id = 0; voices[ i ].sound && id < out.num_objects; id++ )
++      if ( out.types[ id ] == O_SOUND && ( (const gwlua_sound_t*)getudatamem( (const Udata*)out.objects[ id ] ) )->data == voices[ i ].sound ) break;
++    put32( voices[ i ].sound && id < out.num_objects ? id : NONE );
++    put32( voices[ i ].position );
++    put32( voices[ i ].repeat );
++  }
++  put( gw_channels( &stopped ), RL_MAX_VOICES * 4 );
++  put64( *gw_seed() );
++
++  put_image( state->bg );
++  put32( state->zoom.x0 );
++  put32( state->zoom.y0 );
++  put32( state->zoom.w );
++  put32( state->zoom.h );
++  put64( state->now );
++  put( state->input, sizeof( state->input ) );
++  put32( state->pointer.x );
++  put32( state->pointer.y );
++  put8( state->pointer.pressed );
++  put32( state->layer );
++  put32( state->tick_ref );
++
++  put32( *screen->offset );
++  put32( *screen->width );
++  put32( *screen->height );
++  put32( screen->sram_size );
++  put( screen->sram, screen->sram_size );
++}
++
++const void* gw_state_save( gwlua_t* state, const gw_screen_t* screen, size_t* size )
++{
++  lua_State* L = state->L;
++  rl_sprite_t* listed[ RL_MAX_SPRITES + 1 ];
++  uint32_t id, length, hash;
++  int i, x0, y0, count;
++
++  *size = 0;
++  if ( !L || lua_gettop( L ) ) return NULL;
++
++  out.failed = NULL;
++  out.size = out.num_objects = out.num_sprites = 0;
++  if ( out.slots ) memset( out.slots, 0, out.num_slots * sizeof( slot_t ) );
++  out.state = state;
++  for ( i = 0; i < KINDS; i++ )
++  {
++    luaL_getmetatable( L, kinds[ i ] );
++    out.metas[ i ] = (Table*)lua_topointer( L, -1 );
++    lua_pop( L, 1 );
++  }
++
++  /* The sprites come first and in the order they're drawn. */
++  count = gw_sprites_get( listed, &x0, &y0 );
++  for ( i = 0; i < count; i++ ) sprite( listed[ i ] );
++
++  put( magic, sizeof( magic ) );
++  put32( 0 );
++  put32( 0 );
++  put8( num_chunks );
++  for ( i = 0; i < num_chunks; i++ )
++  {
++    put_name( chunks[ i ].name );
++    put32( chunks[ i ].hash );
++  }
++
++  put_value( &G( L )->l_registry );
++  for ( i = 0; i < BASIC_TYPES; i++ )
++  {
++    TValue v;
++    if ( G( L )->mt[ i ] ) { sethvalue( L, &v, G( L )->mt[ i ] ); } else setnilvalue( &v );
++    put_value( &v );
++  }
++
++  for ( id = 0; id < out.num_objects && !out.failed; id++ )
++  {
++    const void* ptr = out.objects[ id ];
++    int type = out.types[ id ];
++    put8( type );
++    if ( type == O_STRING )
++    {
++      const TString* s = (const TString*)ptr;
++      put32( (uint32_t)s->len );
++      put( getstr( s ), s->len );
++    }
++    else if ( type == O_TABLE ) put_table( (Table*)ptr );
++    else if ( type == O_FUNCTION ) put_closure( (const LClosure*)ptr );
++    else if ( type == O_UPVALUE ) put_value( ( (const UpVal*)ptr )->v );
++    else if ( type == O_CLOSURE )
++    {
++      const CClosure* f = (const CClosure*)ptr;
++      put_function( f->f );
++      put8( f->nupvalues );
++      for ( i = 0; i < f->nupvalues; i++ ) put_value( &f->upvalue[ i ] );
++    }
++    else put_userdata( (const Udata*)ptr, type );
++  }
++  put8( 0 );
++  put_core( screen );
++
++  if ( out.failed )
++  {
++    gwlua_log( "This game can't be saved right now: %s\n", out.failed );
++    return NULL;
++  }
++  length = (uint32_t)( out.size - HEADER );
++  hash = mix( 2166136261u, out.data + HEADER, length );
++  memcpy( out.data + 8, &length, 4 );
++  memcpy( out.data + 12, &hash, 4 );
++  *size = out.size;
++  return out.data;
++}
++
++/*---------------------------------------------------------------------------*/
++/* Loading. Everything is built beside the running game, which is only given up once it all worked. */
++
++static struct
++{
++  const uint8_t* at;
++  const uint8_t* end;
++  gwlua_t*           state;
++  const gw_screen_t* screen;
++
++  chunk_t*      chunks[ 256 ];
++  GCObject**    objects;
++  uint8_t*      types;
++  uint32_t      num_objects;
++  rl_sprite_t** sprites;
++  uint32_t      num_sprites;
++  const uint8_t* screen_at;
++}
++in;
++
++static void bad( lua_State* L ) { luaL_error( L, "it isn't a state of this game" ); }
++
++static const uint8_t* take( lua_State* L, size_t size )
++{
++  const uint8_t* at = in.at;
++  if ( size > (size_t)( in.end - at ) ) bad( L );
++  in.at += size;
++  return at;
++}
++
++static unsigned take8( lua_State* L ) { return *take( L, 1 ); }
++static uint32_t take32( lua_State* L ) { uint32_t x; memcpy( &x, take( L, 4 ), 4 ); return x; }
++static int64_t take64( lua_State* L ) { int64_t x; memcpy( &x, take( L, 8 ), 8 ); return x; }
++
++static const char* take_name( lua_State* L, char* name )
++{
++  unsigned size = take8( L );
++  memcpy( name, take( L, size ), size );
++  name[ size ] = 0;
++  return name;
++}
++
++/* While the objects are being made there is nothing to point at yet, so `v` is only good on the second reading. */
++static void take_value( lua_State* L, TValue* v )
++{
++  char name[ 256 ];
++  int i;
++
++  setnilvalue( v );
++  switch ( take8( L ) )
++  {
++  case V_NIL:     break;
++  case V_FALSE:   setbvalue( v, 0 ); break;
++  case V_TRUE:    setbvalue( v, 1 ); break;
++  case V_INTEGER: setivalue( v, take64( L ) ); break;
++  case V_FLOAT:   { double x; memcpy( &x, take( L, 8 ), 8 ); setfltvalue( v, x ); break; }
++  case V_CLIBS:   setpvalue( v, (void*)clibs ); break;
++  case V_STATE:   setpvalue( v, (void*)in.state ); break;
++  case V_NULL:    setpvalue( v, NULL ); break;
++  case V_THREAD:  setthvalue( L, v, G( L )->mainthread ); break;
++  case V_FUNCTION:
++    take_name( L, name );
++    for ( i = 0; i < num_functions && strcmp( functions[ i ].name, name ); i++ );
++    if ( i == num_functions ) bad( L );
++    setfvalue( v, functions[ i ].function );
++    break;
++  case V_OBJECT:
++  {
++    uint32_t id = take32( L );
++    if ( !in.num_objects ) break;
++    if ( id >= in.num_objects || in.types[ id ] == O_UPVALUE ) bad( L );
++    setgcovalue( L, v, in.objects[ id ] );
++    break;
++  }
++  default: bad( L );
++  }
++}
++
++static Table* take_table( lua_State* L )
++{
++  TValue v;
++  take_value( L, &v );
++  if ( ttisnil( &v ) ) return NULL;
++  if ( !ttistable( &v ) ) bad( L );
++  return hvalue( &v );
++}
++
++/* A script the running game hasn't got to yet. */
++static chunk_t* load_chunk( lua_State* L, const char* name )
++{
++  char file[ 256 ];
++  gwrom_entry_t entry;
++  int failed = 1;
++  size_t stem = strlen( name );
++
++  if ( gw_find( &entry, in.state, name ) ) failed = luaL_loadbufferx( L, (const char*)entry.data, entry.size, name, "t" );
++  else if ( stem > 4 )
++  {
++    snprintf( file, sizeof( file ), "%.*s.bs", (int)stem - 4, name );
++    if ( gw_find( &entry, in.state, file ) )
++    {
++      void* bs = bsnew( entry.data );
++      failed = !bs || lua_load( L, (lua_Reader)bsread, bs, name, "t" );
++      free( bs );
++    }
++  }
++  if ( failed ) bad( L );
++  lua_pop( L, 1 );
++  return find_chunk( name );
++}
++
++static void take_chunks( lua_State* L )
++{
++  char name[ 256 ];
++  unsigned i, count = take8( L );
++  for ( i = 0; i < count; i++ )
++  {
++    chunk_t* chunk = find_chunk( take_name( L, name ) );
++    if ( !chunk ) chunk = load_chunk( L, name );
++    if ( !chunk || chunk->hash != take32( L ) ) bad( L );
++    in.chunks[ i ] = chunk;
++  }
++  for ( ; i < 256; i++ ) in.chunks[ i ] = NULL;
++}
++
++static const size_t sizes[ KINDS ] = { sizeof( gwlua_image_t ), sizeof( rl_image_t** ), sizeof( gwlua_sound_t ), sizeof( gwlua_timer_t ) };
++static const size_t written[ KINDS ] = { 24, 4, 0, 21 };
++
++/* First reading: makes every object, empty. */
++static void make_objects( lua_State* L )
++{
++  char name[ 256 ];
++  uint32_t i, n, id, room = 0;
++  int type;
++  TValue v;
++
++  for ( id = 0; ( type = take8( L ) ) != 0; id++ )
++  {
++    GCObject* o;
++    if ( id == room )
++    {
++      GCObject** objects;
++      uint8_t* types;
++      room = room ? room * 2 : 16384;
++      objects = (GCObject**)realloc( in.objects, room * sizeof( GCObject* ) );
++      if ( objects ) in.objects = objects;
++      types = (uint8_t*)realloc( in.types, room );
++      if ( types ) in.types = types;
++      if ( !objects || !types ) bad( L );
++    }
++
++    if ( type == O_STRING )
++    {
++      n = take32( L );
++      o = obj2gco( luaS_newlstr( L, (const char*)take( L, n ), n ) );
++    }
++    else if ( type == O_TABLE )
++    {
++      Table* t = luaH_new( L );
++      uint32_t slots, nodes;
++      o = obj2gco( t );
++      take_value( L, &v );
++      slots = take32( L );
++      if ( slots > (size_t)( in.end - in.at ) ) bad( L );
++      for ( i = 0; i < slots; i++ ) take_value( L, &v );
++      nodes = take32( L );
++      n = take32( L );
++      if ( nodes > ( 1u << 20 ) || n > nodes ) bad( L );
++      for ( i = 0; i < n * 2; i++ ) take_value( L, &v );
++      luaH_resize( L, t, slots, nodes );
++    }
++    else if ( type == O_FUNCTION )
++    {
++      const chunk_t* chunk = in.chunks[ take8( L ) ];
++      LClosure* f;
++      i = take32( L );
++      n = take8( L );
++      if ( !chunk || i >= chunk->count || n != (uint32_t)chunk->protos[ i ]->sizeupvalues ) bad( L );
++      f = luaF_newLclosure( L, n );
++      f->p = chunk->protos[ i ];
++      o = obj2gco( f );
++      take( L, n * 4 );
++    }
++    else if ( type == O_UPVALUE )
++    {
++      UpVal* up = luaM_new( L, UpVal );
++      up->refcount = 0;
++      up->v = &up->u.value;
++      setnilvalue( up->v );
++      o = (GCObject*)up; /* counted by the functions that use it, not collected */
++      take_value( L, &v );
++    }
++    else if ( type == O_CLOSURE )
++    {
++      take_name( L, name );
++      n = take8( L );
++      o = obj2gco( luaF_newCclosure( L, n ) );
++      for ( i = 0; i < n; i++ ) take_value( L, &v );
++    }
++    else if ( type >= O_IMAGE && type <= O_TIMER )
++    {
++      Udata* u = luaS_newudata( L, sizes[ type - O_IMAGE ] );
++      memset( getudatamem( u ), 0, sizes[ type - O_IMAGE ] );
++      o = obj2gco( u );
++      take_value( L, &v );
++      take_value( L, &v );
++      if ( type == O_SOUND ) { take_name( L, name ); take( L, 5 ); }
++      else take( L, written[ type - O_IMAGE ] );
++    }
++    else { bad( L ); return; }
++
++    in.objects[ id ] = o;
++    in.types[ id ] = (uint8_t)type;
++  }
++  in.num_objects = id;
++}
++
++static rl_sprite_t* take_sprite( lua_State* L )
++{
++  uint32_t i = take32( L );
++  if ( i >= in.num_sprites ) bad( L );
++  return in.sprites[ i ];
++}
++
++static rl_image_t* take_image( lua_State* L )
++{
++  char name[ 256 ];
++  gw_source_t* source;
++  rl_image_t* image;
++  if ( !*take_name( L, name ) ) return NULL;
++  source = source_by_name( in.state, name );
++  image = source ? gw_image( source ) : NULL;
++  if ( !image ) bad( L );
++  return image;
++}
++
++/* Second reading: fills them. */
++static void fill_objects( lua_State* L )
++{
++  char name[ 256 ];
++  uint32_t i, n, id;
++  TValue v, k;
++
++  for ( id = 0; id < in.num_objects; id++ )
++  {
++    GCObject* o = in.objects[ id ];
++    int type = take8( L );
++
++    if ( type == O_STRING ) take( L, take32( L ) );
++    else if ( type == O_TABLE )
++    {
++      Table* t = gco2t( o );
++      t->metatable = take_table( L );
++      n = take32( L );
++      for ( i = 0; i < n; i++ ) take_value( L, &t->array[ i ] );
++      take32( L );
++      n = take32( L );
++      for ( i = 0; i < n; i++ )
++      {
++        take_value( L, &k );
++        take_value( L, &v );
++        if ( ttisnil( &k ) || ( ttisfloat( &k ) && fltvalue( &k ) != fltvalue( &k ) ) ) bad( L );
++        setobj2t( L, luaH_set( L, t, &k ), &v );
++      }
++      t->flags = 0;
++    }
++    else if ( type == O_FUNCTION )
++    {
++      LClosure* f = gco2lcl( o );
++      take( L, 6 );
++      for ( i = 0; i < f->nupvalues; i++ )
++      {
++        n = take32( L );
++        if ( n >= in.num_objects || in.types[ n ] != O_UPVALUE ) bad( L );
++        f->upvals[ i ] = (UpVal*)in.objects[ n ];
++        f->upvals[ i ]->refcount++;
++      }
++    }
++    else if ( type == O_UPVALUE ) take_value( L, ( (UpVal*)o )->v );
++    else if ( type == O_CLOSURE )
++    {
++      CClosure* f = gco2ccl( o );
++      take_name( L, name );
++      for ( i = 0; i < (uint32_t)num_functions && strcmp( functions[ i ].name, name ); i++ );
++      if ( i == (uint32_t)num_functions ) bad( L );
++      f->f = functions[ i ].function;
++      n = take8( L );
++      for ( i = 0; i < n; i++ ) take_value( L, &f->upvalue[ i ] );
++    }
++    else
++    {
++      Udata* u = gco2u( o );
++      void* data = getudatamem( u );
++      u->metatable = take_table( L );
++      take_value( L, &v );
++      setuservalue( L, u, &v );
++
++      if ( type == O_IMAGE )
++      {
++        gwlua_image_t* image = (gwlua_image_t*)data;
++        image->sprite = take_sprite( L );
++        image->width = take32( L );
++        image->height = take32( L );
++        image->mousedown_ref = take32( L );
++        image->mouseup_ref = take32( L );
++        image->click_ref = take32( L );
++      }
++      else if ( type == O_PICTURE ) *(rl_image_t***)data = &take_sprite( L )->image;
++      else if ( type == O_SOUND )
++      {
++        gwlua_sound_t* sound = (gwlua_sound_t*)data;
++        sound->source = -1;
++        if ( *take_name( L, name ) )
++        {
++          gw_source_t* source = source_by_name( in.state, name );
++          sound->data = source ? rl_sound_create( source->data, source->size, 0 ) : NULL;
++          if ( !sound->data ) bad( L );
++          sound->source = gw_source_index( source );
++        }
++        n = take32( L );
++        if ( sound->data ) sound->data->ud[ 0 ].i = n;
++        sound->loop = take8( L );
++      }
++      else
++      {
++        gwlua_timer_t* timer = (gwlua_timer_t*)data;
++        timer->state = in.state;
++        timer->interval = take64( L );
++        timer->expiration = take64( L );
++        timer->is_enabled = take8( L );
++        timer->callback_ref = take32( L );
++      }
++    }
++  }
++  if ( take8( L ) ) bad( L );
++}
++
++/* The old objects mustn't give back their places in the registry, which is another one by the time they're collected. */
++static void let_go( lua_State* L )
++{
++  Table* metas[ KINDS ];
++  GCObject* o;
++  int i;
++  for ( i = 0; i < KINDS; i++ )
++  {
++    luaL_getmetatable( L, kinds[ i ] );
++    metas[ i ] = (Table*)lua_topointer( L, -1 );
++    lua_pop( L, 1 );
++  }
++  for ( o = G( L )->finobj; o; o = o->next )
++  {
++    if ( o->tt != LUA_TUSERDATA || !gco2u( o )->metatable ) continue;
++    if ( gco2u( o )->metatable == metas[ O_IMAGE - O_IMAGE ] )
++    {
++      gwlua_image_t* image = (gwlua_image_t*)getudatamem( gco2u( o ) );
++      image->mousedown_ref = image->mouseup_ref = image->click_ref = LUA_NOREF;
++    }
++    else if ( gco2u( o )->metatable == metas[ O_TIMER - O_IMAGE ] )
++      ( (gwlua_timer_t*)getudatamem( gco2u( o ) ) )->callback_ref = LUA_NOREF;
++  }
++}
++
++static int l_load( lua_State* L )
++{
++  const uint8_t* body;
++  Table* registry;
++  Table* basic[ BASIC_TYPES ];
++  gw_voice_t voices[ RL_MAX_VOICES ];
++  gwlua_t next = *in.state;
++  rl_soundstop_t stopped;
++  rl_sprite_t* old[ RL_MAX_SPRITES + 1 ];
++  const uint8_t *channels, *input, *sram;
++  uint64_t seed;
++  int i, active, listed, x0, y0, offset, width, height, count;
++  uint32_t n;
++  TValue v;
++
++  /* A finished collection leaves every object unmarked, so new ones can be joined up in any order. */
++  lua_gc( L, LUA_GCCOLLECT, 0 );
++  lua_gc( L, LUA_GCSTOP, 0 );
++
++  take_chunks( L );
++  body = in.at;
++  for ( i = 0; i <= BASIC_TYPES; i++ ) take_value( L, &v );
++  make_objects( L );
++
++  in.num_sprites = take32( L );
++  if ( in.num_sprites > RL_MAX_SPRITES * 2 ) bad( L );
++  in.sprites = (rl_sprite_t**)calloc( in.num_sprites + 1, sizeof( rl_sprite_t* ) );
++  if ( !in.sprites ) bad( L );
++  listed = take32( L );
++  if ( listed < 0 || listed > RL_MAX_SPRITES || (uint32_t)listed > in.num_sprites ) bad( L );
++  x0 = take32( L );
++  y0 = take32( L );
++  for ( n = 0; n < in.num_sprites; n++ )
++  {
++    rl_sprite_t* s = in.sprites[ n ] = (rl_sprite_t*)calloc( 1, sizeof( rl_sprite_t ) );
++    if ( !s ) bad( L );
++    s->layer = (uint16_t)take32( L );
++    s->flags = (uint16_t)take32( L );
++    s->x = take32( L );
++    s->y = take32( L );
++    s->image = take_image( L );
++  }
++  in.screen_at = in.at;
++
++  in.at = body;
++  registry = take_table( L );
++  if ( !registry ) bad( L );
++  for ( i = 0; i < BASIC_TYPES; i++ ) basic[ i ] = take_table( L );
++  fill_objects( L );
++
++  in.at = in.screen_at;
++  active = take32( L );
++  for ( i = 0; i < RL_MAX_VOICES; i++ )
++  {
++    n = take32( L );
++    if ( n != NONE && ( n >= in.num_objects || in.types[ n ] != O_SOUND ) ) bad( L );
++    voices[ i ].sound = n == NONE ? NULL : ( (gwlua_sound_t*)getudatamem( gco2u( in.objects[ n ] ) ) )->data;
++    voices[ i ].position = take32( L );
++    voices[ i ].repeat = take32( L );
++    if ( voices[ i ].sound && (unsigned)voices[ i ].position > (unsigned)voices[ i ].sound->samples ) bad( L );
++  }
++  channels = take( L, RL_MAX_VOICES * 4 );
++  seed = take64( L );
++
++  next.bg = take_image( L );
++  next.zoom.x0 = take32( L );
++  next.zoom.y0 = take32( L );
++  next.zoom.w = take32( L );
++  next.zoom.h = take32( L );
++  next.now = take64( L );
++  input = take( L, sizeof( next.input ) );
++  memcpy( next.input, input, sizeof( next.input ) );
++  next.pointer.x = take32( L );
++  next.pointer.y = take32( L );
++  next.pointer.pressed = take8( L );
++  next.layer = (uint16_t)take32( L );
++  next.tick_ref = take32( L );
++
++  offset = take32( L );
++  width = take32( L );
++  height = take32( L );
++  if ( take32( L ) != in.screen->sram_size ) bad( L );
++  sram = take( L, in.screen->sram_size );
++  if ( next.bg && gw_background( &next, (rl_image_t*)next.bg ) ) bad( L );
++  if ( offset < 0 || width < 0 || height < 0 || width > next.width || (int64_t)offset + (int64_t)( height - 1 ) * next.width + width > (int64_t)next.width * next.height ) bad( L );
++
++  /* Everything is there. From here on nothing can fail. */
++  gw_channels( &stopped );
++  let_go( L );
++  count = gw_sprites_get( old, &i, &i );
++  gw_sprites_set( in.sprites, listed, x0, y0 );
++  gw_voices_set( voices, active, stopped );
++  memcpy( gw_channels( &stopped ), channels, RL_MAX_VOICES * 4 );
++  *gw_seed() = seed;
++  *in.state = next;
++  *in.screen->offset = offset;
++  *in.screen->width = width;
++  *in.screen->height = height;
++  memcpy( in.screen->sram, sram, in.screen->sram_size );
++
++  lua_rawgetp( L, LUA_REGISTRYINDEX, chunks );
++  sethvalue( L, &G( L )->l_registry, registry );
++  lua_rawsetp( L, LUA_REGISTRYINDEX, chunks );
++  for ( i = 0; i < BASIC_TYPES; i++ ) G( L )->mt[ i ] = basic[ i ];
++
++  /* Newest first, as that's the order they're looked for in. */
++  for ( n = in.num_objects; n-- > 0; )
++  {
++    GCObject* o = in.objects[ n ];
++    if ( in.types[ n ] == O_TABLE && gco2t( o )->metatable ) luaC_checkfinalizer( L, o, gco2t( o )->metatable );
++    else if ( in.types[ n ] >= O_IMAGE && gco2u( o )->metatable ) luaC_checkfinalizer( L, o, gco2u( o )->metatable );
++  }
++
++  lua_gc( L, LUA_GCCOLLECT, 0 );
++  for ( i = 0; i < count; i++ ) free( old[ i ] );
++  in.num_sprites = 0; /* the game's now */
++  return 0;
++}
++
++int gw_state_load( gwlua_t* state, const gw_screen_t* screen, const void* data, size_t size )
++{
++  const uint8_t* from = (const uint8_t*)data;
++  lua_State* L = state->L;
++  uint32_t length, hash, i;
 +  int failed;
 +
-+  total = 0;
-+  sync_all( count );
-+  free( base );
-+  base = NULL;
-+  first = (uint8_t*)malloc( total + before );
-+  if ( !first ) return -1;
-+  cursor = first;
-+  sync_all( save );
-+  save( arena, before );
++  if ( !L || size < HEADER || memcmp( from, magic, sizeof( magic ) ) ) return 0;
++  memcpy( &length, from + 8, 4 );
++  memcpy( &hash, from + 12, 4 );
++  if ( length > size - HEADER || mix( 2166136261u, from + HEADER, length ) != hash ) return 0;
 +
-+  stopped = 1;
-+  failed = start();
-+  stopped = 0;
-+  if ( !failed )
++  memset( &in, 0, sizeof( in ) );
++  in.at = from + HEADER;
++  in.end = in.at + length;
++  in.state = state;
++  in.screen = screen;
++
++  lua_pushcfunction( L, l_load );
++  failed = lua_pcall( L, 0, 0, 0 );
++  if ( failed )
 +  {
-+    base = (uint8_t*)malloc( used );
-+    base_used = used;
-+    if ( base ) { memcpy( base, arena, used ); settle( base, arena, used, 1 ); }
++    gwlua_log( "This state can't be loaded: %s\n", lua_tostring( L, -1 ) );
++    lua_pop( L, 1 );
 +  }
++  lua_gc( L, LUA_GCRESTART, 0 );
 +
-+  memset( arena, 0, used );
-+  used = before;
-+  cursor = first;
-+  sync_all( load );
-+  load( arena, before );
-+  free( first );
-+  return failed || !base ? -1 : start();
++  for ( i = 0; i < in.num_sprites; i++ ) free( in.sprites[ i ] );
++  free( in.sprites );
++  free( in.objects );
++  free( in.types );
++  return !failed;
 +}
-+
-+static void difference( uint8_t* bytes, uint32_t size )
-+{
-+  uint32_t i, both = size < base_used ? size : base_used;
-+  for ( i = 0; i < both; i++ ) bytes[ i ] ^= base[ i ];
-+}
-+
-+size_t gw_state_size( void )
-+{
-+  total = 0;
-+  sync_all( count );
-+  return sizeof( build ) + 4 + total + used;
-+}
-+
-+int gw_state_save( void* data, size_t size )
-+{
-+  if ( !base || size < gw_state_size() ) return 0;
-+  cursor = (uint8_t*)data;
-+  save( (void*)build, sizeof( build ) );
-+  save( &used, 4 );
-+  sync_all( save );
-+  memcpy( cursor, arena, used );
-+  settle( cursor, arena, used, 1 );
-+  difference( cursor, used );
-+  return 1;
-+}
-+
-+int gw_state_load( const void* data, size_t size )
-+{
-+  uint32_t next;
-+  const uint8_t* from = (const uint8_t*)data;
-+
-+  if ( !base || size < sizeof( build ) + 4 || memcmp( from, build, sizeof( build ) ) ) return 0;
-+  memcpy( &next, from + sizeof( build ), 4 );
-+  total = 0;
-+  sync_all( count );
-+  if ( next > ARENA_SIZE || size < sizeof( build ) + 4 + total + next ) return 0;
-+  used = next;
-+  cursor = (uint8_t*)from + sizeof( build ) + 4;
-+  sync_all( load );
-+  memcpy( arena, cursor, used );
-+  difference( arena, used );
-+  settle( arena, arena, used, 0 );
-+  return 1;
-+}
-diff --git a/src/gw_arena.h b/src/gw_arena.h
-new file mode 100755
-index 0000000..77a1552
+diff --git a/src/gw_state.h b/src/gw_state.h
+new file mode 100644
+index 0000000..df2f37f
 --- /dev/null
-+++ b/src/gw_arena.h
-@@ -0,0 +1,29 @@
-+/* Everything the game allocates comes from one arena at a fixed address, so a save state is a copy of it. */
-+#ifndef GW_ARENA_H
-+#define GW_ARENA_H
-+#include <stdlib.h>
++++ b/src/gw_state.h
+@@ -0,0 +1,62 @@
++/* Save states that load in any build of this core. See gw_state.c. */
++#ifndef GW_STATE_H
++#define GW_STATE_H
 +#include <stddef.h>
-+#include <string.h>
-+#include <time.h>
++#include <stdint.h>
++#include <lua.h>
++#include <gwlua.h>
++#include <gwrom.h>
 +
-+void* gw_malloc( size_t size );
-+void* gw_calloc( size_t count, size_t size );
-+void* gw_realloc( void* ptr, size_t size );
-+void  gw_free( void* ptr );
-+time_t gw_time( time_t* at );
++/* What a picture or a sound was made from. */
++typedef struct
++{
++  char*       name;
++  const void* data;
++  size_t      size;
++  rl_image_t* image;
++}
++gw_source_t;
 +
-+typedef void ( *gw_sync_t )( void* data, size_t size );
-+#define GW_SYNC( x ) sync( (void*)&( x ), sizeof( x ) )
++/* What the frontend side of the core keeps. */
++typedef struct
++{
++  int*   offset;
++  int*   width;
++  int*   height;
++  void*  sram;
++  size_t sram_size;
++}
++gw_screen_t;
 +
-+#ifndef GW_ARENA_IMPL
-+#define malloc  gw_malloc
-+#define calloc  gw_calloc
-+#define realloc gw_realloc
-+#define free    gw_free
-+#define time    gw_time
-+/* Lua would seed its hashes from the clock, and no two runs would lay out memory alike. */
-+#define luai_makeseed() 0x5bd1e995u
-+/* Nor would they agree on where a table keeps what it finds by address. */
-+unsigned gw_point( const void* ptr );
-+#endif
++typedef struct
++{
++  const rl_sound_t* sound;
++  int position, repeat;
++}
++gw_voice_t;
++
++void gw_state_start( lua_State* L, gwlua_t* state );
++void gw_state_forget( void );
++void gw_state_function( const char* name, lua_CFunction function );
++void gw_state_module( lua_State* L, const char* name );
++void gw_state_chunk( lua_State* L );
++
++int          gw_find( gwrom_entry_t* entry, gwlua_t* state, const char* name );
++gw_source_t* gw_source( const char* name, const void* data, size_t size );
++gw_source_t* gw_source_of( const void* data, size_t size );
++int          gw_source_index( const gw_source_t* source );
++rl_image_t*  gw_image( gw_source_t* source );
++int          gw_background( gwlua_t* state, rl_image_t* bg );
++
++/* Returns the state and its size, or NULL. It's good until the next call. */
++const void* gw_state_save( gwlua_t* state, const gw_screen_t* screen, size_t* size );
++int         gw_state_load( gwlua_t* state, const gw_screen_t* screen, const void* data, size_t size );
++
++/* What the other files keep to themselves. */
++int       gw_sprites_get( rl_sprite_t** list, int* x0, int* y0 );
++void      gw_sprites_set( rl_sprite_t** list, int count, int x0, int y0 );
++int       gw_voices_get( gw_voice_t* list );
++void      gw_voices_set( const gw_voice_t* list, int active, rl_soundstop_t stopped );
++uint64_t* gw_seed( void );
++int*      gw_channels( rl_soundstop_t* stopped );
 +#endif
 diff --git a/src/libretro.c b/src/libretro.c
-index 9ca1d5e..6ea7138 100644
+index 9ca1d5e..921a9d5 100644
 --- a/src/libretro.c
 +++ b/src/libretro.c
-@@ -32,6 +32,7 @@ static retro_input_poll_t input_poll_cb;
+@@ -5,6 +5,7 @@
+ #include <stdarg.h>
+ 
+ #include <gwlua.h>
++#include <gw_state.h>
+ 
+ /*---------------------------------------------------------------------------*/
+ 
+@@ -32,6 +33,8 @@ static retro_input_poll_t input_poll_cb;
  static retro_input_state_t input_state_cb;
  
  static int     init;
 +static bool    announce;
++static bool    fresh; /* the state last made is still the one the game is in */
  static gwrom_t rom;
  static gwlua_t state;
  static sram_t  sram;
-@@ -276,7 +277,7 @@ bool retro_load_game( const struct retro_game_info* info )
-    log_cb( RETRO_LOG_INFO, "\n%s\n%s", gw_gitstamp, rl_gitstamp );
- 
-    if (env_cb(RETRO_ENVIRONMENT_GET_GAME_INFO_EXT, &info_ext) &&
--         info_ext->persistent_data)
-+         info_ext->persistent_data && false)
-    {
-       libretro_supports_persistent_buffer = true;
-       rom_data                            = (const uint8_t*)info_ext->data;
-@@ -355,6 +356,15 @@ void retro_get_system_av_info( struct retro_system_av_info* info )
+@@ -355,6 +358,12 @@ void retro_get_system_av_info( struct retro_system_av_info* info )
    info->timing.sample_rate = 44100.0;
  }
  
-+int gw_state_begin( int ( *begin )( void ) );
-+static int create( void ) { return gwlua_create( &state, &rom ); }
-+
 +static bool start( void )
 +{
-+  init = gw_state_begin( create ) ? -1 : 1;
++  init = gwlua_create( &state, &rom ) ? -1 : 1;
 +  return init == 1;
 +}
 +
  void retro_run(void)
  {
     unsigned id;
-@@ -382,12 +392,23 @@ void retro_run(void)
+@@ -381,13 +390,25 @@ void retro_run(void)
+    };
  
     input_poll_cb();
- 
++   fresh = false;
++
 +   if ( announce )
 +   {
 +      struct retro_system_av_info info;
@@ -497,7 +1679,7 @@ index 9ca1d5e..6ea7138 100644
 +      env_cb( RETRO_ENVIRONMENT_SET_GEOMETRY, &info.geometry );
 +      announce = false;
 +   }
-+
+ 
     if ( init == 0 )
     {
        struct retro_system_av_info info;
@@ -508,44 +1690,64 @@ index 9ca1d5e..6ea7138 100644
        {
           log_cb( RETRO_LOG_ERROR, "Error inializing gwlua" );
           init = -1;
-@@ -498,9 +519,22 @@ void retro_run(void)
+@@ -497,10 +518,46 @@ void retro_run(void)
+ 
  void retro_deinit(void) { libretro_supports_bitmasks = false; }
  void retro_set_controller_port_device( unsigned port, unsigned device ) { }
- void retro_reset(void) { gwlua_reset(&state); }
+-void retro_reset(void) { gwlua_reset(&state); }
 -size_t retro_serialize_size(void) { return 0; }
 -bool retro_serialize( void* data, size_t size ) { return false; }
 -bool retro_unserialize( const void* data, size_t size ) { return false; }
++void retro_reset(void) { rl_sound_stop_all(); fresh = false; gwlua_reset(&state); }
 +
-+size_t gw_state_size( void );
-+int gw_state_save( void* data, size_t size );
-+int gw_state_load( const void* data, size_t size );
++static const gw_screen_t screen = { &offset, &soft_width, &soft_height, &sram, sizeof( sram ) };
 +
-+size_t retro_serialize_size(void) { return gw_state_size(); }
-+bool retro_serialize( void* data, size_t size ) { return gw_state_save( data, size ); }
++/* A state is made when its size is asked for, which is always just before the state itself. */
++static const void* serialized( size_t* size )
++{
++  static const void* data;
++  static size_t made;
++  if ( !fresh ) data = init == 1 ? gw_state_save( &state, &screen, &made ) : NULL;
++  fresh = data != NULL;
++  *size = data ? made : 0;
++  return data;
++}
++
++size_t retro_serialize_size(void)
++{
++  size_t size;
++  if ( init == 0 ) start();
++  serialized( &size );
++  return size;
++}
++
++bool retro_serialize( void* data, size_t size )
++{
++  size_t made;
++  const void* from = serialized( &made );
++  if ( !from || size < made ) return false;
++  memcpy( data, from, made );
++  return true;
++}
 +
 +bool retro_unserialize( const void* data, size_t size )
 +{
 +  if ( init == 0 && !start() ) return false;
-+  if ( !gw_state_load( data, size ) ) return false;
++  if ( init != 1 || !gw_state_load( &state, &screen, data, size ) ) return false;
++  fresh = false;
 +  announce = true;
 +  return true;
 +}
-+
  void retro_cheat_reset(void) { }
  void retro_cheat_set( unsigned a, bool b, const char* c ) { }
  
-@@ -514,3 +548,14 @@ void retro_unload_game(void)
- }
+@@ -508,7 +565,9 @@ bool retro_load_game_special(unsigned a, const struct retro_game_info* b, size_t
  
- unsigned retro_get_region(void) { return RETRO_REGION_NTSC; }
-+
-+void gw_sync_core( gw_sync_t sync )
-+{
-+  GW_SYNC( init );
-+  GW_SYNC( offset );
-+  GW_SYNC( soft_width );
-+  GW_SYNC( soft_height );
-+  GW_SYNC( rom );
-+  GW_SYNC( state );
-+  GW_SYNC( sram );
-+}
+ void retro_unload_game(void)
+ {
++  rl_sound_stop_all();
+   gwlua_destroy(&state);
++  gw_state_forget();
+   gwrom_destroy(&rom);
+   libretro_supports_persistent_buffer = false;
+ }

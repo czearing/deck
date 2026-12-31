@@ -25,7 +25,7 @@ mkdir -p out && out=$PWD/out
 
 (
   get gw libretro/gw-libretro 864cffd1a73acfecc79c9e9daec9f45d71b44efd
-  build Makefile.libretro "-include $PWD/src/gw_arena.h"
+  build Makefile.libretro
   zip -9q "$out/gw_libretro.$ext.zip" gw_libretro.$ext
 )
 (
