@@ -38,10 +38,6 @@ impl App {
         if stream::streams(g) {
             return self.stream(g);
         }
-        self.start_from(g, Pick::Ask);
-    }
-
-    fn start_from(&mut self, g: &Game, pick: Pick) {
         let mut new = Starting {
             id: g.id,
             title: g.title.clone(),
@@ -66,44 +62,31 @@ impl App {
                 let how = db::open(&data).and_then(|db| {
                     let program = g.system == pc::ID;
                     let mut how = if program { Ok(pc::ready(&g.path)?) } else { emu::ready(&data, &db, &g.system, &g.path)? };
-                    let Ok(ready) = &how else { return Ok(Ok(how)) };
-                    // The player picked one, so it's that or nothing.
-                    let picked = matches!(pick, Pick::Mine | Pick::Theirs);
+                    let Ok(ready) = &how else { return Ok(how) };
                     if server::get(&data).is_none() || !crate::net::online() {
-                        anyhow::ensure!(!picked, "You're offline, so that save couldn't be put in place. The game wasn't started.");
-                        return Ok(Ok(how));
+                        return Ok(how);
                     }
                     let sync = || {
                         if program && saves::unknown(&db, &g.path) {
                             cloud::place(&data, &db, &g.path)?;
                         }
                         match saves::pick(&data, &db, &g.system, &g.path, ready.save.clone()) {
-                            Some(save) => cloud::sync(&data, &db, &g.system, &g.path, &save, pick),
+                            Some(save) => cloud::sync(&data, &db, &g.system, &g.path, &save, Pick::Play),
                             None => Ok(Done::Fine),
                         }
                     };
-                    match cloud::again(if picked { 3 } else { 1 }, sync) {
-                        Err(e) if picked => {
-                            let why = if let Fail::Other(e) = &e { e.to_string() } else { server::lost(&e).to_string() };
-                            anyhow::bail!("That save couldn't be put in place, so the game wasn't started. {why}. Try again in a moment.");
-                        }
-                        Ok(Done::Clash(mine, theirs)) => return Ok(Err((Some(mine), theirs))),
-                        Ok(Done::Found(theirs)) => return Ok(Err((None, theirs))),
+                    match cloud::again(1, sync) {
                         Err(Fail::Other(e)) => drop(tell.send(Told::Note(format!("This save couldn't be synced: {e}")))),
                         Err(e) => drop(tell.send(Told::Note(format!("{}. Playing with this device's save.", server::lost(&e).trim_end_matches('.'))))),
-                        Ok(Done::Fine) => {}
+                        Ok(_) => {}
                     }
                     // What came may be from another core than what was here.
                     if matches!(g.system.as_str(), "GB" | "GBC") {
                         how = emu::ready(&data, &db, &g.system, &g.path)?;
                     }
-                    Ok(Ok(how))
+                    Ok(how)
                 });
-                let _ = tell.send(match how {
-                    Ok(Err(times)) => Told::Clash(Box::new(g), times),
-                    Ok(Ok(how)) => Told::Emulator(Box::new(g), Ok(how)),
-                    Err(e) => Told::Emulator(Box::new(g), Err(e.to_string())),
-                });
+                let _ = tell.send(Told::Emulator(Box::new(g), how.map_err(|e| e.to_string())));
                 ctx.request_repaint();
             });
         }
@@ -162,29 +145,6 @@ impl App {
         }
     }
 
-    /// Asks which save to go on from. There may be none here.
-    pub(super) fn clash(&mut self, g: Game, (mine, theirs): (Option<i64>, i64)) {
-        if self.starting.take_if(|s| s.id == g.id && s.host.is_empty()).is_none() {
-            return;
-        }
-        if !matches!(&self.view, View::Game(p) if p.g.id == g.id) {
-            self.open(g);
-        }
-        if let View::Game(page) = &mut self.view {
-            let name = |what: &str, at| format!("{what} · {}", cloud::ago(at));
-            let here = mine.map_or("Start without a save".into(), |at| name("Use this device's save", at));
-            page.over = Over::Keep(usize::from(mine.is_none()), [here, name("Use the server's save", theirs)]);
-        }
-        self.say(match mine {
-            Some(_) => "Saved in two places. The other one is kept as a backup.",
-            None => "Your server has a save of this game. It stays there either way.",
-        });
-    }
-
-    pub(super) fn keep(&mut self, at: usize, g: Game) {
-        self.start_from(&g, [Pick::Mine, Pick::Theirs][at]);
-    }
-
     /// A game whose save is Deck's to sync.
     fn synced(&self, id: u32) -> Option<Game> {
         let g = db::games(&self.db, &[id]).ok()?.pop()?;
@@ -228,7 +188,7 @@ impl App {
             }
             let Some(save) = saves::of(&data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten() else { return };
             say(match cloud::sync(&data, &db, &g.system, &g.path, &save, Pick::Send) {
-                Ok(Done::Clash(..)) => format!("{} was also saved elsewhere. Pick a save when you next play it.", g.title),
+                Ok(Done::Newer) => format!("{} was played more recently elsewhere. It goes on from there the next time.", g.title),
                 Err(Fail::Away) => "Your server is away. This save goes up once it's back.".into(),
                 Err(Fail::Key) => server::AGAIN.into(),
                 Err(Fail::Other(e)) => format!("{}'s save couldn't be synced: {e}", g.title),
@@ -424,14 +384,12 @@ fn settled(data: &std::path::Path, g: &Game, pick: &saves::Pick) -> String {
         saves::settle(data, &db, &g.system, &g.path, pick)?;
         cloud::retry();
         match saves::of(data, &db, &[(g.system.clone(), g.path.clone())]).pop().flatten() {
-            Some(save) => cloud::sync(data, &db, &g.system, &g.path, &save, Pick::Ask).map(Some),
+            Some(save) => cloud::sync(data, &db, &g.system, &g.path, &save, Pick::Play).map(Some),
             None => Ok(None),
         }
     };
     match how() {
         Ok(None) => "Its saves stay on this device".into(),
-        Ok(Some(Done::Found(_))) => "Your server has a save of it. Pick whether to use that when you next play it.".into(),
-        Ok(Some(Done::Clash(..))) => "It was also saved elsewhere. Pick a save when you next play it.".into(),
         Ok(_) => "Its saves are synced".into(),
         Err(Fail::Away) => "Your server is away. Its saves go up once it's back.".into(),
         Err(Fail::Other(e)) => e.to_string(),

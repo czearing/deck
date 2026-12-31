@@ -521,17 +521,17 @@ pub fn parts(files: &Files) -> BTreeMap<String, String> {
 }
 
 /// Brings together a shared save changed in two places since `base`: other games' parts don't get in each other's way.
-/// `mine` says which to use for a part changed in both; without it that's a clash, and nothing comes back.
-pub fn merge(base: &BTreeMap<String, String>, here: &Files, there: &Files, mine: Option<bool>) -> Option<Files> {
+/// `mine` says which to use for a part changed in both.
+pub fn merge(base: &BTreeMap<String, String>, here: &Files, there: &Files, mine: bool) -> Files {
     let (a, b) = (parts(here), parts(there));
     let mut out = Files::new();
     for u in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
         let (was, a, b) = (base.get(u), a.get(u), b.get(u));
-        let ours = if a == b || b == was { true } else if a == was { false } else { mine? };
+        let ours = if a == b || b == was { true } else if a == was { false } else { mine };
         let from = if ours { here } else { there };
         out.extend(from.iter().filter(|(n, _)| unit(n) == u).map(|(n, f)| (n.clone(), f.clone())));
     }
-    Some(out)
+    out
 }
 
 /// Folders that go by the same name on every device, likeliest first.

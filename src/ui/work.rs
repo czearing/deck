@@ -66,9 +66,6 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
                     _ => {}
                 }
                 match crate::cloud::catch_up(&data, db) {
-                    Ok(0) => {}
-                    Ok(1) => say(Told::Note("A game was also saved elsewhere. Pick a save when you next play it.".into())),
-                    Ok(n) => say(Told::Note(format!("{n} games were also saved elsewhere. Pick a save when you next play each."))),
                     Err(server::Fail::Key) => say(Told::Note(server::AGAIN.into())),
                     Err(server::Fail::Other(e)) => eprintln!("saves: {e}"),
                     _ => {}

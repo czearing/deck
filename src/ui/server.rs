@@ -154,8 +154,7 @@ impl App {
                     cloud::retry();
                     let how = cloud::check(&server).and_then(|()| cloud::catch_up(&data, &db::open(&data)?));
                     let note = match how {
-                        Ok(0) => "All your saves are synced".into(),
-                        Ok(n) => format!("Saved both here and there: {n}. Pick a save when you next play each."),
+                        Ok(()) => "All your saves are synced".into(),
                         Err(Fail::Away) => "Your server is away. Saves go up once it's back.".into(),
                         Err(Fail::Other(e)) => format!("Your saves couldn't be synced: {e}"),
                         Err(e) => server::lost(&e).into(),

@@ -155,7 +155,10 @@ fn add(data: &Path, args: &[String]) -> Result<()> {
         };
         match send_save(data, &db, save) {
             Ok(true) => say!("\nYour save is on {} too.\n", server.door.name),
-            Ok(false) => kept.push(save.at.path().display().to_string()),
+            Ok(false) => {
+                say!("\nYour server has a newer save of this game, so that one stays.\n");
+                kept.push(save.at.path().display().to_string());
+            }
             Err(e) => {
                 say!("\nYour save couldn't be sent: {:#}\n", why(e));
                 kept.push(save.at.path().display().to_string());
@@ -352,16 +355,9 @@ fn save(data: &Path, there: &[Offer], game: &Game, part: &Part, load: &Load) -> 
     saves::added(data, run, &dir, tag::file_name(&load.folder), of)
 }
 
-/// Sends a save unless there's another on the server that the player would rather keep, and says whether it's there.
+/// Sends a save unless the server has a newer one, and says whether it's there.
 fn send_save(data: &Path, db: &rusqlite::Connection, save: &saves::Save) -> Result<bool, Fail> {
-    let sync = |pick| cloud::sync(data, db, pc::ID, &save.key, save, pick);
-    let Done::Clash(here, there) = sync(Pick::Send)? else { return Ok(true) };
-    say!("\nYour server has another save of this game, from {}. The one in this folder is from {}.\n", when(there), when(here));
-    let mine = ask("Press Enter to keep the server's, or type 2 to use this one: ").is_ok_and(|s| s == "2");
-    if mine {
-        sync(Pick::Mine)?;
-    }
-    Ok(mine)
+    Ok(cloud::sync(data, db, pc::ID, &save.key, save, Pick::Send)? == Done::Fine)
 }
 
 fn when(at: i64) -> String {

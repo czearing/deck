@@ -85,8 +85,10 @@ the same without the save. An empty body means something is saved that only the 
 - `If-Match: "<the ETag Deck last saw>"` to replace that save
 - `If-None-Match: *` for a first save
 
-It answers 204 with the new `ETag`, or 412 if the save there changed in the meantime. Deck then fetches it and lets the
-player pick. `Last-Modified` says when the save was made, which can be long before it's sent. Take saves up to 64 MB, also for games the server doesn't have, and
+It answers 204 with the new `ETag`, or 412 if the save there changed in the meantime. Deck then fetches it, and the newest
+of the two wins on every device. `Last-Modified` says when the save was made, which can be long before it's sent.
+`X-Saved-At` says the same in milliseconds since 1970, and is worth answering `GET` and `HEAD` with too. A `PUT` with
+`X-Save-Replaces: other` is taking the place of a save from another device, so keep that one somewhere if you can. Take saves up to 64 MB, also for games the server doesn't have, and
 answer 413 to bigger ones.
 
 ### Where a game was left

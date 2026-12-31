@@ -64,7 +64,7 @@ If one is matched wrongly, rename its folder to the game's title. With a server,
 **Your server** — go on from where you left off on any device, and download games from your own collection. Choose
 **Settings → Server**, type its address, then scan the code with your phone and sign in there. Deck fetches the newest
 save before a game starts, and sends yours while you play and when you close it. Without the server you play as usual, and saves go up once it's back.
-What you last played is the same everywhere too. If a game was saved in two places, also before you connected, Deck asks which to use. The last few replaced saves stay in the `saves` folder of Deck's data folder.
+What you last played is the same everywhere too. If a game was saved in two places, also before you connected, the newest is used. The last few replaced saves stay in the `saves` folder of Deck's data folder.
 The server's games show up in your library, and take no space until you download them. Ones with a cloud play right away on the server, inside Deck and with the same save: **View + Menu** leaves. **Download** one to play it on the device instead. Without internet, Deck shows only what's on the device. Any server that answers
 [a few simple requests](docs/server.md) works.
 
@@ -85,7 +85,7 @@ there, and sending a newer recompilation replaces the old one. Only what changed
 go on.
 
 A save in the folder goes up too, if it's in `profile/save` or a folder called `saves` or the like. A Switch recompilation's save
-becomes the one its emulators use as well. If your server has a different save of the game, Deck asks which to keep.
+becomes the one its emulators use as well. If your server has a different save of the game, the newest is used, and the other is kept in the `saves` folder.
 
 Longshot plays from the original's `.nup` file, so send and download both. Deck shows it where that file is, and Longshot
 builds itself again the first time you play it on another device.

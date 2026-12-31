@@ -111,8 +111,6 @@ enum Told {
     Running(Option<u32>),
     /// The emulator for a game that was asked for, or what else could play it.
     Emulator(Box<Game>, Result<Result<crate::emu::Ready, Vec<crate::emu::Choice>>, String>),
-    /// A game was saved both here and on the server, at these times.
-    Clash(Box<Game>, (Option<i64>, i64)),
     Note(String),
     /// What could play a game.
     Choices(u32, Vec<crate::emu::Choice>),
@@ -735,7 +733,6 @@ impl App {
                 }
                 Told::Running(id) => self.changed(id),
                 Told::Emulator(g, how) => self.emulate(*g, how),
-                Told::Clash(g, times) => self.clash(*g, times),
                 Told::Note(s) => self.say(s),
                 Told::Choices(id, all) => self.offer(id, all),
                 Told::Saves(id, all) => self.offer_saves(id, all),
@@ -1480,7 +1477,7 @@ impl App {
             View::Game(ref page) if page.over != Over::No => match page.over {
                 Over::Shot(_) => &[["LS", "← →", "Picture"], ["B", "Esc", "Close"]],
                 Over::Advanced(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Back"]],
-                Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Saves(..) | Over::Keep(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
+                Over::More(_) | Over::Swap(_) | Over::With(..) | Over::Saves(..) | Over::Versions(_) => &[["A", "Enter", "Select"], ["B", "Esc", "Close"]],
                 Over::Read(Some(_), _) => &[["LS", "↑ ↓", "Scroll"], ["LS", "← →", "Next review"], ["B", "Esc", "Close"]],
                 _ => &[["LS", "↑ ↓", "Scroll"], ["B", "Esc", "Close"]],
             },

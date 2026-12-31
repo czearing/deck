@@ -26,8 +26,6 @@ pub enum Over {
     Saves(usize, Vec<(String, saves::Pick)>),
     /// Its other versions, to change to one.
     Versions(usize),
-    /// It was saved in two places: this one's, or the server's.
-    Keep(usize, [String; 2]),
 }
 
 #[derive(Clone)]
@@ -109,7 +107,6 @@ impl Page {
             Over::Swap(at) => (4, *at),
             Over::With(at, _) => (5, *at),
             Over::Versions(at) => (6, *at),
-            Over::Keep(at, _) => (7, *at),
             Over::Saves(at, _) => (8, *at),
             Over::Advanced(at) => (9, *at),
         };
@@ -429,22 +426,6 @@ impl App {
                     return self.change(page, id);
                 }
                 Act::Back => page.over = Over::No,
-                _ => {}
-            }
-            self.view = View::Game(page);
-            return;
-        }
-        if let Over::Keep(at, _) = &mut page.over {
-            match a {
-                Act::Up => *at = 0,
-                Act::Down => *at = 1,
-                Act::Back => page.over = Over::No,
-                Act::Ok => {
-                    let (at, g) = (*at, page.g.clone());
-                    page.over = Over::No;
-                    self.view = View::Game(page);
-                    return self.keep(at, g);
-                }
                 _ => {}
             }
             self.view = View::Game(page);
@@ -1038,7 +1019,6 @@ impl App {
                 let one = |v: &Version| Row::new(if v.id == page.g.id { icon::CHECK } else { icon::VERSIONS }, &v.name);
                 Some(("Versions".into(), page.versions.iter().map(one).collect(), *at))
             }
-            Over::Keep(at, names) => Some(("Which save?".into(), names.iter().map(|n| Row::new(icon::SAVE, n)).collect(), *at)),
             Over::With(at, all) => {
                 let one = |c: &Choice| Row::new(if matches!(c.does, Does::Get(_)) { icon::LINK } else { icon::PAD }, &c.label);
                 Some(("Emulator".into(), all.iter().map(one).collect(), *at))
@@ -1061,7 +1041,6 @@ impl App {
             match &page.over {
                 Over::Swap(_) => self.swap(i, g),
                 Over::Versions(_) => self.change(Box::new(page.clone()), page.versions[i].id),
-                Over::Keep(..) => self.keep(i, g),
                 Over::With(_, all) => self.take(all[i].does.clone(), g),
                 Over::Saves(_, all) => self.settle_saves(g, all[i].1.clone()),
                 _ => {}

@@ -1,5 +1,6 @@
 //! Keeps in-game saves on the user's own server, so a game goes on from where it was left on any device. A save
-//! only moves when it changed: here, it's sent; there, it's fetched; in both, the player picks.
+//! only moves when it changed: here, it's sent; there, it's fetched; in both, the newest wins and the other is kept
+//! as a backup.
 use crate::pc;
 use crate::saves::{self, blank, hex, sum, At, Files, Save, Slot, BIGGEST, SLOTS};
 pub use crate::server::Fail;
@@ -11,7 +12,7 @@ use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,22 +25,22 @@ static TURN: Mutex<()> = Mutex::new(());
 static AWAY: Mutex<Option<Instant>> = Mutex::new(None);
 /// There may be saves the server hasn't got.
 static LATE: AtomicBool = AtomicBool::new(true);
+/// How far the server's clock is ahead of this device's, in milliseconds.
+static AHEAD: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Pick {
-    Ask,
-    Mine,
-    Theirs,
-    /// Only sends, and changes nothing here, for when nobody is about to play.
+    /// The newest is put in place, as someone is about to play.
+    Play,
+    /// Only sends, and changes nothing here, for when nobody is.
     Send,
 }
 
+#[derive(Debug, PartialEq)]
 pub enum Done {
     Fine,
-    /// Saved both here and there since they were last the same, at these times.
-    Clash(i64, i64),
-    /// Only saved there, at this time, and never played from here.
-    Found(i64),
+    /// The server has a newer one, which the next start puts in place.
+    Newer,
 }
 
 /// What was the same here and on the server.
@@ -59,15 +60,20 @@ fn now() -> SystemTime {
     SystemTime::now()
 }
 
-fn secs(t: SystemTime) -> i64 {
-    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+/// In milliseconds, by the server's clock.
+fn millis(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) + AHEAD.load(Relaxed)
+}
+
+fn dated(res: &ureq::Response, name: &str) -> Option<i64> {
+    res.header(name).and_then(|t| chrono::DateTime::parse_from_rfc2822(t).ok()).map(|t| t.timestamp_millis())
 }
 
 /// Asks the server about a save, and remembers whether it's there at all.
 fn ask(server: &Server, method: &str, id: &str, heads: &[(&str, &str)], body: Option<&[u8]>) -> Result<(ureq::Response, String), Fail> {
     let wait = match method {
         // Something else can be filling the connection.
-        "HEAD" => 10,
+        "HEAD" => 5,
         // However big it is, as long as it keeps coming.
         "GET" => 0,
         _ => 25 + body.map_or(0, |b| b.len() as u64 >> 17),
@@ -80,15 +86,22 @@ fn ask(server: &Server, method: &str, id: &str, heads: &[(&str, &str)], body: Op
 
 fn reach(server: &Server, method: &str, path: &str, heads: &[(&str, &str)], body: Option<&[u8]>, wait: u64) -> Result<ureq::Response, Fail> {
     let once = || server.call(method, &format!("/saves/{path}"), heads, body, wait);
+    let from = Instant::now();
     let how = match once() {
-        // A connection can drop where a new one goes right through.
-        Err(Fail::Away) if method != "HEAD" => once(),
+        // A connection can drop where a new one goes right through. One that ran out of time would only do so again, and a
+        // game can be waiting to start.
+        Err(Fail::Away) if method != "HEAD" && (wait == 0 || from.elapsed() < Duration::from_secs(wait - 1)) => once(),
         how => how,
     };
     if let Err(Fail::Away) = how {
         return Err(away());
     }
     *AWAY.lock().unwrap() = None;
+    if let Some(there) = how.as_ref().ok().and_then(|res| dated(res, "date")) {
+        // It's to the second, and took a moment to get here.
+        let ahead = there + 500 - now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+        AHEAD.store(if ahead.abs() < 5000 { 0 } else { ahead }, Relaxed);
+    }
     how
 }
 
@@ -118,7 +131,8 @@ fn fetch(server: &Server, id: &str, at: Option<&At>) -> Result<There, Fail> {
     let core = if let Some(At::Own(_, core)) = at { vec![("x-core", core.as_str())] } else { vec![] };
     let (res, rev) = ask(server, "GET", id, &core, None)?;
     let state = res.header("x-state-size").filter(|_| !core.is_empty()).and_then(|n| n.parse().ok()).unwrap_or(0);
-    let at = res.header("last-modified").and_then(|t| chrono::DateTime::parse_from_rfc2822(t).ok()).map_or(0, |t| t.timestamp());
+    // The date alone is only to the second.
+    let at = res.header("x-saved-at").and_then(|t| t.parse().ok()).or_else(|| dated(&res, "last-modified")).unwrap_or(0);
     let mut save = Vec::new();
     res.into_reader().take(BIGGEST + 1).read_to_end(&mut save).map_err(|_| away())?;
     if save.len() as u64 > BIGGEST {
@@ -127,12 +141,16 @@ fn fetch(server: &Server, id: &str, at: Option<&At>) -> Result<There, Fail> {
     Ok(There { rev, save, state, at })
 }
 
-fn send(server: &Server, id: &str, rev: &str, at: &At, save: &Files, places: &Value) -> Result<String, Fail> {
+fn send(server: &Server, id: &str, rev: &str, at: &At, save: &Files, places: &Value, other: bool) -> Result<String, Fail> {
     let (body, state) = at.pack(save, places)?;
-    let made: chrono::DateTime<chrono::Utc> = at.time().unwrap_or_else(now).into();
-    let made = made.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let time = millis(at.time().unwrap_or_else(now));
+    let made = chrono::DateTime::from_timestamp_millis(time).unwrap_or_default().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+    let time = time.to_string();
     let size = state.map_or(String::new(), |s| s.1.to_string());
-    let mut heads = vec![if rev == "new" { ("if-none-match", "*") } else { ("if-match", rev) }, ("last-modified", &made)];
+    let mut heads = vec![if rev == "new" { ("if-none-match", "*") } else { ("if-match", rev) }, ("last-modified", &made), ("x-saved-at", &time)];
+    if other {
+        heads.push(("x-save-replaces", "other"));
+    }
     if let Some((core, _)) = state {
         heads.extend([("x-core", core), ("x-state-size", &size)]);
     }
@@ -278,9 +296,16 @@ pub fn sync(data: &Path, db: &Connection, system: &str, rom: &str, save: &Save, 
     };
     let game = Game { data, db, key: &save.key, shared: save.shared, id, server };
     // Slots first: a browser only looks for new ones once the save itself is new.
-    let slots = game.slots(&save.at, pick);
-    let done = match game.step(&save.at, pick) {
-        Err(Fail::Stale) => game.step(&save.at, if pick == Pick::Send { pick } else { Pick::Ask }),
+    let (slots, rev) = std::thread::scope(|s| {
+        // Someone is waiting, so the save is asked about meanwhile.
+        let rev = (pick == Pick::Play && !hushed()).then(|| {
+            let (server, id) = (&game.server, &game.id);
+            s.spawn(move || peek(server, id))
+        });
+        (game.slots(&save.at, pick), rev.and_then(|r| r.join().ok()?.ok()))
+    });
+    let done = match game.step(&save.at, pick, rev) {
+        Err(Fail::Stale) => game.step(&save.at, pick, None),
         done => done,
     };
     if matches!(done, Ok(Done::Fine)) { slots } else { done }
@@ -350,11 +375,11 @@ impl Game<'_> {
         if kept(self.db, "slots").is_none() || pick == Pick::Send && !slots_due(self.db, self.key, at) {
             return Ok(Done::Fine);
         }
-        if AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        if hushed() {
             LATE.store(true, Relaxed);
             return Err(Fail::Away);
         }
-        let res = match reach(&self.server, "GET", &format!("{}/slots", self.id), &[("x-core", core)], None, 10) {
+        let res = match reach(&self.server, "GET", &format!("{}/slots", self.id), &[("x-core", core)], None, 5) {
             Err(Fail::Never) => return Ok(Done::Fine),
             res => res?,
         };
@@ -362,21 +387,22 @@ impl Game<'_> {
         res.into_reader().take(1 << 16).read_to_end(&mut text).map_err(|_| away())?;
         let list: Value = serde_json::from_slice(&text)?;
         let (mine, mut known) = (saves::slots(srm), slots_known(self.db, self.key));
-        let mut clash = None;
+        let mut done = Done::Fine;
         for i in 0..SLOTS {
             let (n, here, there) = (i + 1, mine[i], list["slots"][(i + 1).to_string()].as_i64().unwrap_or(0));
             let new = here > 0 && here != known[i];
             if here != there {
                 if new && (there == 0 || there == known[i]) {
                     self.send_slot(srm, core, n, here, there)?;
-                } else if new && pick == Pick::Mine {
+                } else if new && here + AHEAD.load(Relaxed) >= there {
                     let (theirs, _) = self.fetch_slot(core, n)?;
                     self.spare_slot(&theirs)?;
                     self.send_slot(srm, core, n, here, there)?;
-                } else if new && pick != Pick::Theirs {
-                    clash = clash.or(Some(Done::Clash(here / 1000, there / 1000)));
-                    continue;
-                } else if there > 0 && pick != Pick::Send && (new || here == 0 || there != known[i]) {
+                } else if there > 0 && (new || here == 0 || there != known[i]) {
+                    if pick == Pick::Send {
+                        done = Done::Newer;
+                        continue;
+                    }
                     let (theirs, at) = self.fetch_slot(core, n)?;
                     if here > 0 {
                         self.spare_slot(&Slot::read(srm, core, n)?)?;
@@ -394,7 +420,7 @@ impl Game<'_> {
                 keep(self.db, &format!("slots:{}", self.key), &serde_json::to_string(&known)?)?;
             }
         }
-        Ok(clash.unwrap_or(Done::Fine))
+        Ok(done)
     }
 
     fn spare_slot(&self, slot: &Slot) -> Result<()> {
@@ -451,7 +477,8 @@ impl Game<'_> {
         at.write(save)
     }
 
-    fn step(&self, at: &At, mut pick: Pick) -> Result<Done, Fail> {
+    /// `rev` is what the server has, if that's just been asked.
+    fn step(&self, at: &At, pick: Pick, mut rev: Option<String>) -> Result<Done, Fail> {
         let mut row = row(self.db, self.key);
         if self.copies() {
             let this = |r: &Row| r.id == self.id && r.at == *at;
@@ -467,12 +494,7 @@ impl Game<'_> {
                 return Ok(Done::Fine);
             }
             let was = r.at.clone();
-            if let Ok(clash @ Done::Clash(..)) = self.step(&was, pick) {
-                return Ok(clash);
-            }
-            if pick == Pick::Theirs {
-                pick = Pick::Ask;
-            }
+            let _ = self.step(&was, pick, rev.take());
             row = self::row(self.db, self.key);
             if let (Some(mut old), Some(r)) = (was.read()?, &row) {
                 let same = r.hash == sum(&old);
@@ -504,11 +526,11 @@ impl Game<'_> {
         if pick == Pick::Send && !changed {
             return Ok(Done::Fine);
         }
-        if AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+        if hushed() {
             LATE.store(true, Relaxed);
             return Err(Fail::Away);
         }
-        let rev = peek(&self.server, &self.id)?;
+        let rev = rev.map_or_else(|| peek(&self.server, &self.id), Ok)?;
         let same = row.as_ref().is_some_and(|r| r.rev == rev);
         if still {
             if same {
@@ -517,8 +539,8 @@ impl Game<'_> {
             here = at.read()?;
             changed = here.as_ref().is_some_and(|h| row.as_ref().is_none_or(|r| r.hash != sum(h)));
         }
-        let send = |rev: &str, save: &Files, places: &Value| -> Result<String, Fail> {
-            self::send(&self.server, &self.id, rev, at, save, places)
+        let send = |rev: &str, save: &Files, places: &Value, other: bool| -> Result<String, Fail> {
+            self::send(&self.server, &self.id, rev, at, save, places, other)
         };
         let places = |note: &Value| saves::places(self.db, self.key, note);
         match &here {
@@ -529,7 +551,7 @@ impl Game<'_> {
             }
             // One without a place would take the server's away, so that's looked at first.
             Some(save) if rev == "new" || same && !(matches!(at, At::Own(..)) && placeless(save)) => {
-                let rev = send(&rev, save, &places(&Value::Null))?;
+                let rev = send(&rev, save, &places(&Value::Null), false)?;
                 self.note(&rev, at, &stamp, Some(save))?;
                 return Ok(Done::Fine);
             }
@@ -537,27 +559,21 @@ impl Game<'_> {
         }
         let There { rev, save: there, state, at: when } = fetch(&self.server, &self.id, Some(at))?;
         let (mut there, note) = if there.is_empty() { Default::default() } else { at.open(there, state)? };
-        if matches!(at, At::Own(..)) {
-            there.values_mut().for_each(|f| f.1 = when * 1000);
+        if !matches!(at, At::Folder(..)) {
+            there.values_mut().for_each(|f| f.1 = when - AHEAD.load(Relaxed));
         }
         let places = places(&note);
         if blank(&there) {
             // Nothing this device can use. What was played here goes up beside it.
             let only = |h: &&Files| changed && (pick == Pick::Send || h.keys().all(|k| k == saves::STATE));
             let rev = match here.as_ref().filter(only) {
-                Some(save) => send(&rev, save, &places)?,
+                Some(save) => send(&rev, save, &places, false)?,
                 None => rev,
             };
             self.note(&rev, at, &stamp, here.as_ref())?;
             return Ok(Done::Fine);
         }
         let Some(save) = here else {
-            match pick {
-                // Starts anew. What that saves meets the server's the next time.
-                Pick::Mine => return Ok(Done::Fine),
-                Pick::Ask if row.is_none() && !self.shared => return Ok(Done::Found(when)),
-                _ => {}
-            }
             self.put(at, &there)?;
             self.note(&rev, at, &at.stamp(), Some(&there))?;
             return Ok(Done::Fine);
@@ -575,26 +591,22 @@ impl Game<'_> {
             self.note(&rev, at, &stamp, Some(&save))?;
             return Ok(Done::Fine);
         }
-        let mine = match pick {
-            Pick::Mine => Some(true),
-            Pick::Theirs => Some(false),
-            _ => None,
-        };
+        let mine = at.time().map_or(0, millis) >= when;
         let had = row.as_ref().map(|r| r.hash.clone());
+        // Otherwise only something this device can't use changed there.
+        let both = changed && !same && had.as_ref() != Some(&theirs);
         let new = match self.shared {
             true => saves::merge(&row.map(|r| r.parts).unwrap_or_default(), &save, &there, mine),
-            false if !changed => Some(there.clone()),
-            // Only something this device can't use changed there.
-            false if same || had.as_ref() == Some(&theirs) => Some(save.clone()),
-            false => mine.map(|m| if m { save.clone() } else { there.clone() }),
+            false if !changed || both && !mine => there.clone(),
+            false => save.clone(),
         };
-        let Some(new) = new else {
-            return Ok(Done::Clash(at.time().map_or(0, secs), when));
-        };
+        if pick == Pick::Send && !self.shared && both && !mine {
+            return Ok(Done::Newer);
+        }
         let mut rev = rev;
         if sum(&new) != theirs {
             self.spare(at, &there)?;
-            rev = send(&rev, &new, &places)?;
+            rev = send(&rev, &new, &places, both && !self.shared)?;
         }
         if sum(&new) == sum(&save) {
             self.note(&rev, at, &stamp, Some(&save))?;
@@ -633,16 +645,20 @@ pub fn due(db: &Connection, save: &Save) -> bool {
     !stamp.is_empty() && quiet && row(db, &save.key).is_none_or(|r| own(&r.stamp) != stamp) || slots_due(db, &save.key, &save.at)
 }
 
+/// It didn't answer just now, so it isn't waited for again.
+fn hushed() -> bool {
+    AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+}
+
 /// Whether the server didn't answer a moment ago, so the background needn't ask it again yet.
 pub fn resting() -> bool {
     AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(300))
 }
 
-/// Sends what the server missed while it was away, or before Deck knew it, and says how many games were saved both here
-/// and there. Costs next to nothing when there's nothing to send.
-pub fn catch_up(data: &Path, db: &Connection) -> Result<usize, Fail> {
+/// Sends what the server missed while it was away, or before Deck knew it. Costs next to nothing when there's nothing to send.
+pub fn catch_up(data: &Path, db: &Connection) -> Result<(), Fail> {
     if resting() || !LATE.load(Relaxed) || server::get(data).is_none() {
-        return Ok(0);
+        return Ok(());
     }
     LATE.store(false, Relaxed);
     let all: Vec<(String, String)> = db
@@ -659,7 +675,7 @@ pub fn catch_up(data: &Path, db: &Connection) -> Result<usize, Fail> {
         own.map_or(g.0 == pc::ID && !saves::known(db, &g.1), still)
     };
     let due: Vec<_> = all.into_iter().filter(|g| !fresh(g)).collect();
-    let (mut met, mut bad, mut both) = (HashSet::new(), None, 0);
+    let (mut met, mut bad) = (HashSet::new(), None);
     for ((system, rom), save) in due.iter().zip(saves::of(data, db, &due)) {
         let Some(save) = save.filter(|s| met.insert(s.key.clone())) else { continue };
         match sync(data, db, system, rom, &save, Pick::Send) {
@@ -667,12 +683,11 @@ pub fn catch_up(data: &Path, db: &Connection) -> Result<usize, Fail> {
                 LATE.store(true, Relaxed);
                 return Err(e);
             }
-            Ok(Done::Clash(..)) => both += 1,
             Err(Fail::Other(e)) => bad = Some(format!("{}: {e}", Path::new(rom).file_stem().unwrap_or_default().to_string_lossy())),
             _ => {}
         }
     }
-    bad.map_or(Ok(both), |e| Err(Fail::Other(e)))
+    bad.map_or(Ok(()), |e| Err(Fail::Other(e)))
 }
 
 /// Does what the player is waiting for, and up to `more` times over while the server doesn't answer. That it didn't a
@@ -697,7 +712,7 @@ pub fn retry() {
 
 pub fn ago(at: i64) -> String {
     let many = |n: i64, what: &str| format!("{n} {what}{} ago", if n == 1 { "" } else { "s" });
-    match (secs(now()) - at) / 60 {
+    match (now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) - at) / 60 {
         m if m < 1 => "just now".into(),
         m if m < 60 => many(m, "minute"),
         m if m < 1440 => many(m / 60, "hour"),
@@ -722,8 +737,140 @@ mod tests {
         assert!(!further(&save(b"world 2", None), &save(b"world 2", None)));
     }
 
+    /// What's known of the server is shared by all of Deck, so tests that ask one go in turn.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    /// A server with room for one save: its number, time and bytes, and whether the last one took another's place.
+    type Shelf = std::sync::Arc<Mutex<(u32, i64, Vec<u8>, bool)>>;
+
+    fn serve(shelf: Shelf) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", door.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut line in door.incoming().flatten() {
+                let mut from = BufReader::new(line.try_clone().unwrap());
+                let mut heads: Vec<String> = Vec::new();
+                loop {
+                    let mut l = String::new();
+                    if from.read_line(&mut l).unwrap_or(0) == 0 || l.trim().is_empty() {
+                        break;
+                    }
+                    heads.push(l.trim().to_string());
+                }
+                let head = |n: &str| heads.iter().find_map(|h| h.split_once(": ").filter(|h| h.0.eq_ignore_ascii_case(n)).map(|h| h.1.to_string()));
+                let mut body = vec![0; head("content-length").and_then(|n| n.parse().ok()).unwrap_or(0)];
+                from.read_exact(&mut body).unwrap();
+                let mut has = shelf.lock().unwrap();
+                let method = heads.first().map_or("", |h| h.split(' ').next().unwrap()).to_string();
+                let mut how = if has.0 == 0 { "404 Not Found" } else { "200 OK" };
+                if method == "PUT" {
+                    let on = head("if-match").unwrap_or("\"0\"".into());
+                    if on == format!("\"{}\"", has.0) {
+                        let other = head("x-save-replaces").is_some();
+                        *has = (has.0 + 1, head("x-saved-at").unwrap().parse().unwrap(), std::mem::take(&mut body), other);
+                        how = "204 No Content";
+                    } else {
+                        how = "412 Precondition Failed";
+                    }
+                }
+                let out = if method == "GET" { &has.2[..] } else { &[] };
+                let size = if method == "HEAD" { has.2.len() } else { out.len() };
+                let _ = write!(line, "HTTP/1.1 {how}\r\nETag: \"{}\"\r\nX-Saved-At: {}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n", has.0, has.1);
+                let _ = line.write_all(out);
+            }
+        });
+        address
+    }
+
+    struct Device {
+        top: PathBuf,
+        db: Connection,
+        save: Save,
+    }
+
+    impl Device {
+        fn new(name: &str, address: &str) -> Self {
+            let top = std::env::temp_dir().join(format!("deck-sync-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            let db = crate::db::open(&top).unwrap();
+            let server = serde_json::json!({ "address": address, "api": "/api", "name": "Test", "user": "me", "token": "none" });
+            std::fs::write(top.join("server.json"), server.to_string()).unwrap();
+            let id = Some(format!("NDS-{}", "A".repeat(40)));
+            Device { save: Save { at: At::File(top.join("game.sav")), key: "game.nds".into(), id, shared: false }, top, db }
+        }
+
+        /// Saves in the game, so many minutes ago.
+        fn play(&self, what: &str, ago: u64) {
+            std::fs::write(self.save.at.path(), what).unwrap();
+            let f = std::fs::File::options().write(true).open(self.save.at.path()).unwrap();
+            f.set_modified(now() - Duration::from_secs(ago * 60)).unwrap();
+        }
+
+        fn sync(&self, pick: Pick) -> Done {
+            sync(&self.top, &self.db, "NDS", "game.nds", &self.save, pick).unwrap()
+        }
+
+        fn has(&self) -> String {
+            std::fs::read_to_string(self.save.at.path()).unwrap_or_default()
+        }
+
+        fn spares(&self) -> Vec<String> {
+            let dir = self.top.join("saves").join(self.save.id.as_ref().unwrap());
+            std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| std::fs::read_to_string(e.path()).unwrap()).collect()
+        }
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.top);
+        }
+    }
+
+    #[test]
+    fn the_newest_save_wins_on_every_device_and_the_other_is_kept() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        retry();
+        let shelf = Shelf::default();
+        let address = serve(shelf.clone());
+        let (one, two) = (Device::new("one", &address), Device::new("two", &address));
+        let there = || String::from_utf8(shelf.lock().unwrap().2.clone()).unwrap();
+
+        // A device that never played it goes on from the server's.
+        one.play("town", 60);
+        assert_eq!(one.sync(Pick::Send), Done::Fine);
+        assert_eq!(two.sync(Pick::Play), Done::Fine);
+        assert_eq!(two.has(), "town");
+        // It's as old as it was, wherever it's put.
+        assert!(two.save.at.time().unwrap().elapsed().unwrap() > Duration::from_secs(3500));
+
+        // Both play on without the server. The older is sent first, and gives way to the newer.
+        one.play("cave", 30);
+        two.play("castle", 10);
+        assert_eq!(one.sync(Pick::Send), Done::Fine);
+        assert!(!shelf.lock().unwrap().3);
+        assert_eq!(two.sync(Pick::Play), Done::Fine);
+        assert_eq!((two.has(), there()), ("castle".into(), "castle".into()));
+        assert!(shelf.lock().unwrap().3 && two.spares() == ["cave"]);
+
+        // The older is sent last: nothing changes until the next start, which goes on from the newer.
+        one.play("bridge", 20);
+        assert_eq!(one.sync(Pick::Send), Done::Newer);
+        assert_eq!((one.has(), there()), ("bridge".into(), "castle".into()));
+        assert_eq!(one.sync(Pick::Play), Done::Fine);
+        assert_eq!((one.has(), there()), ("castle".into(), "castle".into()));
+        assert_eq!(one.spares(), ["bridge"]);
+
+        // One that wasn't played since takes whatever is there.
+        two.play("end", 0);
+        assert_eq!(two.sync(Pick::Send), Done::Fine);
+        assert_eq!(one.sync(Pick::Play), Done::Fine);
+        assert_eq!(one.has(), "end");
+    }
+
     #[test]
     fn a_failure_of_something_else_does_not_hold_up_the_player() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         // Refused at once for a minute after any failure, as `step` does.
         let resting = || AWAY.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(60));
         away();
