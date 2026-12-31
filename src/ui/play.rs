@@ -3,13 +3,13 @@
 use super::*;
 use crate::input::Act;
 use crate::pads::{self, Pads};
-use crate::saves::SLOTS;
+use crate::saves::{self, SLOTS};
 use crate::setup::Setup;
 use crate::libretro::{self, Core, Pad, Pixels, KEPT, PLAYERS};
 use crate::speaker::Speaker;
 use anyhow::{Context as _, Result};
 use sha1::{Digest, Sha1};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::thread::JoinHandle;
@@ -105,6 +105,8 @@ struct Playing {
     stem: String,
     /// What each kind of the cartridge's memory held when it was last written.
     was: [Vec<u8>; KEPT.len()],
+    /// What to tell the player as it opens.
+    told: Option<String>,
     /// States are packed and written off the game's time, in order.
     write: Option<Sender<Box<dyn FnOnce() + Send>>>,
     writer: Option<JoinHandle<()>>,
@@ -114,6 +116,13 @@ struct Playing {
 fn latest(main: Option<SystemTime>, slots: &[Option<SystemTime>]) -> Option<usize> {
     let newest = slots.iter().enumerate().filter_map(|(i, t)| Some(((*t)?, i))).max()?;
     (Some(newest.0) > main).then_some(newest.1)
+}
+
+/// What to call a place that can't be opened, so the next one kept doesn't replace it: a free slot, or else a file of its own.
+fn spare(own: &Path, stem: &str) -> Result<String> {
+    let names = (1..=SLOTS).map(|i| i.to_string()).chain((1..1000).map(|i| format!("old{i}")));
+    let mut free = names.filter(|n| !own.join(format!("{stem}.{n}")).exists());
+    free.next().context("There are too many saves of this game")
 }
 
 fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -127,14 +136,8 @@ impl Playing {
         let core = Core::open(core, rom, bios, &own, &mut setup, gl)?;
         let (write, jobs) = channel::<Box<dyn FnOnce() + Send>>();
         let writer = std::thread::spawn(move || jobs.into_iter().for_each(|j| j()));
-        let mut g = Playing { core, setup, own, stem, was: Default::default(), write: Some(write), writer: Some(writer) };
-        for (i, (kind, ext)) in KEPT.iter().enumerate() {
-            let have = std::fs::read(g.file(ext)).unwrap_or_default();
-            let memory = g.core.kept(*kind);
-            let n = have.len().min(memory.len());
-            memory[..n].copy_from_slice(&have[..n]);
-            g.was[i] = memory.to_vec();
-        }
+        let mut g = Playing { core, setup, own, stem, was: Default::default(), told: None, write: Some(write), writer: Some(writer) };
+        g.fill();
         // Some cores can only take a state once they've run.
         // melonDS crashes on one in its first moments, and loses the ground's picture a little later.
         for _ in 0..if g.core.file.is_some() { 60 } else { 1 } {
@@ -143,20 +146,51 @@ impl Playing {
         // One saved by hand after all else, here or on another device, is where the player was last.
         let time = |ext: &str| std::fs::metadata(g.file(ext)).ok()?.modified().ok();
         let slots: Vec<_> = (1..=SLOTS).map(|i| time(&i.to_string())).collect();
-        let mut back = match latest(time(KEPT[0].1).max(time("auto")), &slots).map(|i| g.read(&(i + 1).to_string())) {
-            Some(Ok((_, disc, state))) => g.take(disc, &state),
-            _ => false,
-        };
+        let mut back = false;
+        if let Some(i) = latest(time(KEPT[0].1).max(time("auto")), &slots) {
+            if let Ok((_, disc, state)) = g.read(&(i + 1).to_string()) {
+                back = g.take(disc, &state);
+                if !back {
+                    g.told = Some(format!("Slot {} is from another version and can't be opened", i + 1));
+                    g.over();
+                }
+            }
+        }
         if let (false, Ok((sum, disc, state))) = (back, g.read("auto")) {
             // A save from elsewhere is newer than where this device left off.
             if sum == g.sum() {
                 back = g.take(disc, &state);
+                if !back {
+                    let to = spare(&g.own, &g.stem)?;
+                    std::fs::rename(g.file("auto"), g.file(&to)).context("The place you left off couldn't be kept")?;
+                    let at = if to.len() == 1 { format!("in slot {to}") } else { "beside the game's save".into() };
+                    g.told = Some(format!("Where you left off is from another version and can't be opened. It's kept {at}"));
+                    g.over();
+                }
             }
         }
         if !back {
             g.skip();
         }
         Ok(g)
+    }
+
+    /// Puts back what the cartridge kept.
+    fn fill(&mut self) {
+        for (i, (kind, ext)) in KEPT.iter().enumerate() {
+            let have = std::fs::read(self.file(ext)).unwrap_or_default();
+            let memory = self.core.kept(*kind);
+            let n = have.len().min(memory.len());
+            memory[..n].copy_from_slice(&have[..n]);
+            self.was[i] = memory.to_vec();
+        }
+    }
+
+    /// Starts from the game's own save, after a state that wouldn't open.
+    fn over(&mut self) {
+        self.fill();
+        self.core.reset();
+        self.core.run(true, false);
     }
 
     /// Hurries through the dark, silent start some games have, which looks like they're stuck.
@@ -201,11 +235,7 @@ impl Playing {
     }
 
     fn read(&self, name: &str) -> Result<([u8; 20], u32, Vec<u8>)> {
-        let b = std::fs::read(self.file(name))?;
-        let b = b.strip_prefix(MARK).filter(|b| b.len() > 24).context("That save is damaged")?;
-        let mut state = Vec::new();
-        flate2::read::DeflateDecoder::new(&b[24..]).read_to_end(&mut state)?;
-        Ok((b[..20].try_into()?, u32::from_le_bytes(b[20..24].try_into()?), state))
+        saves::unfold(&std::fs::read(self.file(name))?)
     }
 
     fn take(&mut self, disc: u32, state: &[u8]) -> bool {
@@ -503,7 +533,8 @@ impl Player {
             };
             p.slots = (1..=SLOTS).map(slot).collect();
             let pad = !p.controls.get_or_insert_with(Pads::new).read().is_empty();
-            p.say(if pad { "View + Menu pauses" } else { "Esc pauses" });
+            let told = p.game.as_mut().ok().and_then(|g| g.told.take());
+            p.say(told.unwrap_or_else(|| if pad { "View + Menu pauses" } else { "Esc pauses" }.into()));
             stay_on(true);
             #[cfg(unix)]
             heed();
@@ -1075,5 +1106,18 @@ mod tests {
         assert_eq!(latest(at(5), &[at(4), at(5)]), None);
         assert_eq!(latest(at(5), &[at(9), at(7), None]), Some(0));
         assert_eq!(latest(None, &[None, at(1)]), Some(1));
+    }
+
+    #[test]
+    fn a_place_that_does_not_open_never_replaces_another() {
+        let dir = std::env::temp_dir().join(format!("deck-spare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..SLOTS + 2 {
+            seen.push(spare(&dir, "game").unwrap());
+            std::fs::write(dir.join(format!("game.{}", seen.last().unwrap())), "").unwrap();
+        }
+        assert_eq!((&seen[0][..], &seen[SLOTS][..], &seen[SLOTS + 1][..]), ("1", "old1", "old2"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

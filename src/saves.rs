@@ -3,7 +3,7 @@
 //! or picked by the player.
 use crate::cloud::{keep, kept};
 use crate::guide::key;
-use crate::{emu, pc, switch, whole};
+use crate::{emu, pc, supergrafx, switch, whole};
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
@@ -24,8 +24,8 @@ const PART: &str = "deck-part";
 /// What a save is made of: each file's name, what's in it and when it was written, in milliseconds.
 pub type Files = BTreeMap<String, (Vec<u8>, i64)>;
 
-/// What's sent of a save, and the core and size of the state at its end if it has one.
-type Packed<'a> = (Vec<u8>, Option<(&'a str, usize)>);
+/// What's sent of a save, and of the state at its end if it has one: its core, its size and which disc was in.
+type Packed<'a> = (Vec<u8>, Option<(&'a str, usize, u32)>);
 
 /// Where a save is.
 #[derive(Clone, PartialEq, Debug)]
@@ -39,20 +39,27 @@ pub enum At {
 
 /// What the place a game was left at is called beside its save.
 pub const STATE: &str = "state";
+/// And which disc was in, unless that's the first.
+const DISC: &str = "disc";
 const MARK: &[u8] = b"DECK1";
 const STATE_MOST: u64 = 32 << 20;
 
-/// Where a game was left, for the save it goes with. One on a later disc only means something on this device.
-fn left(srm: &Path) -> Option<Vec<u8>> {
-    let auto = std::fs::read(srm.with_extension("auto")).ok()?;
-    let b = auto.strip_prefix(MARK).filter(|b| b.len() > 24)?;
-    let own: [u8; 20] = std::fs::read(srm).map(|s| Sha1::digest(s).into()).unwrap_or_default();
-    if b[..20] != own || b[20..24] != [0; 4] {
-        return None;
-    }
+/// What's in a file of a place: the save it goes with, which disc was in, and the state as the core in use now takes it.
+pub fn unfold(file: &[u8]) -> Result<([u8; 20], u32, Vec<u8>)> {
+    let b = file.strip_prefix(MARK).filter(|b| b.len() > 24).context("That save is damaged")?;
     let mut state = Vec::new();
-    flate2::read::DeflateDecoder::new(&b[24..]).take(STATE_MOST).read_to_end(&mut state).ok()?;
-    Some(state).filter(|s| !s.is_empty())
+    flate2::read::DeflateDecoder::new(&b[24..]).take(STATE_MOST).read_to_end(&mut state)?;
+    if let Some(now) = supergrafx::current(&state) {
+        state = now;
+    }
+    Ok((b[..20].try_into()?, u32::from_le_bytes(b[20..24].try_into()?), state))
+}
+
+/// Where a game was left and on which disc, for the save it goes with.
+fn left(srm: &Path) -> Option<(u32, Vec<u8>)> {
+    let (sum, disc, state) = unfold(&std::fs::read(srm.with_extension("auto")).ok()?).ok()?;
+    let own: [u8; 20] = std::fs::read(srm).map(|s| Sha1::digest(s).into()).unwrap_or_default();
+    (sum == own && !state.is_empty()).then_some((disc, state))
 }
 
 /// The slots of Deck's own player.
@@ -81,16 +88,13 @@ impl Slot {
     pub fn read(srm: &Path, core: &str, n: usize) -> Result<Self> {
         let at = slot_file(srm, n);
         let all = std::fs::read(&at)?;
-        let b = all.strip_prefix(MARK).filter(|b| b.len() > 24).with_context(|| format!("slot {n} is damaged"))?;
-        let mut raw = Vec::new();
-        flate2::read::DeflateDecoder::new(&b[24..]).take(STATE_MOST).read_to_end(&mut raw)?;
+        let (_, disc, raw) = unfold(&all).with_context(|| format!("slot {n}"))?;
         let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         z.write_all(&raw)?;
         let mut picture = Cursor::new(Vec::new());
         if let Ok(shot) = image::open(srm.with_extension(format!("{n}.png"))) {
             let _ = shot.thumbnail(320, 240).to_rgb8().write_to(&mut picture, image::ImageFormat::Png);
         }
-        let disc = u32::from_le_bytes(b[20..24].try_into()?);
         Ok(Slot { core: made_on(srm, core, &raw).into(), disc, state: z.finish()?, picture: picture.into_inner() })
     }
 
@@ -119,21 +123,21 @@ impl Slot {
     }
 }
 
-/// The core a state is from. Deck used to play Game Boy and Nintendo 64 games on another, and those go on there.
+/// The core a state is from. Deck used to play some systems' games on others, and those go on there.
 fn made_on<'a>(srm: &Path, core: &'a str, state: &[u8]) -> &'a str {
-    let gb = srm.parent().and_then(Path::file_name).is_some_and(|d| d == "GB" || d == "GBC");
-    match (core, state) {
-        ("mgba", [_, 0, 0x40, 0, ..]) => core,
-        ("mgba", _) if gb => "gambatte",
+    let system = srm.parent().and_then(Path::file_name).unwrap_or_default();
+    match core {
+        "mgba" if (system == "GB" || system == "GBC") && !matches!(state, [_, 0, 0x40, 0, ..]) => "gambatte",
+        "handy" if state.starts_with(b"MDFNSVST") => "mednafen_lynx",
         // Both start the same, up to the version.
-        ("parallel_n64", [b'M', b'6', b'4', b'+', _, _, _, _, _, _, 1..=255, ..]) => "mupen64plus_next",
+        "parallel_n64" if matches!(state, [b'M', b'6', b'4', b'+', _, _, _, _, _, _, 1..=255, ..]) => "mupen64plus_next",
         _ => core,
     }
 }
 
 /// The core to play a game on so it goes on where it was left.
 pub fn core<'a>(srm: &Path, usual: &'a str) -> &'a str {
-    left(srm).map_or(usual, |s| made_on(srm, usual, &s))
+    left(srm).map_or(usual, |s| made_on(srm, usual, &s.1))
 }
 
 /// The save of a game, or the one all games of a system share.
@@ -314,8 +318,9 @@ impl At {
                 Err(e) => return Err(e.into()),
             }
         }
-        if let Some(state) = matches!(self, At::Own(..)).then(|| left(self.path())).flatten() {
+        if let Some((disc, state)) = matches!(self, At::Own(..)).then(|| left(self.path())).flatten() {
             files.insert(STATE.into(), (state, 0));
+            place_disc(&mut files, disc);
         }
         for (name, path, about) in self.list()? {
             let data = std::fs::read(&path).with_context(|| format!("{} couldn't be read", path.display()))?;
@@ -327,7 +332,7 @@ impl At {
     /// Puts a save in place. If it can't all be written, what was there comes back.
     pub fn write(&self, new: &Files) -> Result<()> {
         if let At::Own(srm, _) = self {
-            return own(srm, new.get(""), new.get(STATE));
+            return own(srm, new.get(""), new.get(STATE), disc_of(new));
         }
         let old = self.read()?.unwrap_or_default();
         let to = |name: &str| if name.is_empty() { self.path().to_path_buf() } else { self.path().join(name) };
@@ -371,8 +376,8 @@ impl At {
         done
     }
 
-    /// Reads what a server sent, of which the last `state` bytes are where the game was left.
-    pub fn open(&self, mut bytes: Vec<u8>, state: usize) -> Result<(Files, Value)> {
+    /// Reads what a server sent, of which the last `state` bytes are where the game was left, on that disc.
+    pub fn open(&self, mut bytes: Vec<u8>, state: usize, disc: u32) -> Result<(Files, Value)> {
         let At::Folder(..) = self else {
             let mut files = Files::new();
             if state > 0 {
@@ -380,6 +385,7 @@ impl At {
                 let mut raw = Vec::new();
                 flate2::read::GzDecoder::new(&packed[..]).take(STATE_MOST).read_to_end(&mut raw)?;
                 files.insert(STATE.into(), (raw, 0));
+                place_disc(&mut files, disc);
             }
             if !bytes.is_empty() {
                 files.insert(String::new(), (bytes, 0));
@@ -402,7 +408,7 @@ impl At {
             z.write_all(state)?;
             let state_z = z.finish()?;
             out.extend(&state_z);
-            return Ok((out, Some((made_on(srm, core, state), state_z.len()))));
+            return Ok((out, Some((made_on(srm, core, state), state_z.len(), disc_of(files)))));
         };
         Ok((self.zip(files, places)?, None))
     }
@@ -432,8 +438,28 @@ impl At {
     }
 }
 
+fn disc_of(files: &Files) -> u32 {
+    files.get(DISC).and_then(|f| f.0[..].try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+fn place_disc(files: &mut Files, disc: u32) {
+    if disc > 0 {
+        files.insert(DISC.into(), (disc.to_le_bytes().into(), 0));
+    }
+}
+
+/// Whether there's only a place in it, as the game keeps no save of its own.
+pub fn only_place(files: &Files) -> bool {
+    files.keys().all(|k| k == STATE || k == DISC)
+}
+
+/// Leaves out what only Deck's own player can use.
+pub fn without_place(files: &mut Files) {
+    files.retain(|k, _| k != STATE && k != DISC);
+}
+
 /// Puts a save of Deck's player in place. A state only counts with the save it names, so one can't outlive the other.
-fn own(srm: &Path, save: Option<&(Vec<u8>, i64)>, state: Option<&(Vec<u8>, i64)>) -> Result<()> {
+fn own(srm: &Path, save: Option<&(Vec<u8>, i64)>, state: Option<&(Vec<u8>, i64)>, disc: u32) -> Result<()> {
     let auto = srm.with_extension("auto");
     std::fs::create_dir_all(srm.parent().context("no folder")?)?;
     let put = |to: &Path, data: &[u8], time: i64| -> Result<()> {
@@ -458,7 +484,7 @@ fn own(srm: &Path, save: Option<&(Vec<u8>, i64)>, state: Option<&(Vec<u8>, i64)>
     let Some((state, time)) = state else { return Ok(gone(&auto)?) };
     let mut out = MARK.to_vec();
     out.extend(save.map_or([0; 20], |s| -> [u8; 20] { Sha1::digest(&s.0).into() }));
-    out.extend([0; 4]);
+    out.extend(disc.to_le_bytes());
     let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::fast());
     z.write_all(state)?;
     put(&auto, &z.finish()?, *time)
@@ -509,7 +535,7 @@ pub fn same(a: &Files, b: &Files) -> bool {
     let body = |f: &Files| f.get(STATE).map(|s| s.0[s.0.len().min(14)..].to_vec());
     let near = |a: Vec<u8>, b: Vec<u8>| !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a));
     let save = |f: &Files| f.get("").map(|s| hex(&s.0));
-    sum(a) == sum(b) || save(a) == save(b) && body(a).zip(body(b)).is_some_and(|(a, b)| near(a, b))
+    sum(a) == sum(b) || save(a) == save(b) && disc_of(a) == disc_of(b) && body(a).zip(body(b)).is_some_and(|(a, b)| near(a, b))
 }
 
 /// The part of a shared save a file belongs to. A game's own folder moves as one, and a memory card by itself.
@@ -992,5 +1018,37 @@ pub fn settle(data: &Path, db: &Connection, system: &str, path: &str, pick: &Pic
             set(db, path, p)
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_on_a_later_disc_comes_back_on_that_disc() {
+        let dir = std::env::temp_dir().join(format!("deck-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = |name: &str| At::Own(dir.join("PS1").join(name), "pcsx_rearmed".into());
+        let (one, two) = (own("one.srm"), own("two.srm"));
+        let mut files = Files::from([(String::new(), (b"card".to_vec(), 5)), (STATE.into(), (b"the cave".to_vec(), 5))]);
+        place_disc(&mut files, 1);
+        one.write(&files).unwrap();
+
+        let here = one.read().unwrap().unwrap();
+        let (body, state) = one.pack(&here, &Value::Null).unwrap();
+        let (_, size, disc) = state.unwrap();
+        assert_eq!(disc, 1);
+        let there = two.open(body, size, disc).unwrap().0;
+        two.write(&there).unwrap();
+        let there = two.read().unwrap().unwrap();
+        assert!(same(&here, &there));
+        assert_eq!((&there[STATE].0[..], disc_of(&there)), (&b"the cave"[..], 1));
+
+        // The same place on another disc is another place.
+        let mut first = there.clone();
+        first.remove(DISC);
+        assert!(!same(&here, &first));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -103,6 +103,8 @@ sends that to a server whose list of games played, below, has `"states": true`.
 - `GET` has `X-Core` with the core Deck plays that game on. If there's a state for it, answer in the same way, with
   `X-State-Size`. If there's none, or it's another core's, answer with the save alone.
 
+Both also have `X-Disc`, which disc was in, from 0, when the game has several. A state only loads with the same disc in.
+
 A save and its state belong together: when a save comes without a state, drop the one before it.
 
 ### Save slots

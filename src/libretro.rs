@@ -331,6 +331,7 @@ pub const KEPT: [(c_uint, &str); 2] = [(0, "srm"), (1, "rtc")];
 
 pub struct Core {
     run: Call,
+    reset: Call,
     unload: Call,
     end: Call,
     size: unsafe extern "C" fn() -> usize,
@@ -342,6 +343,8 @@ pub struct Core {
     pub rate: f64,
     /// Only takes states of its own size.
     exact: bool,
+    mupen: bool,
+    melon: bool,
     /// Where it keeps the game's own save, for one that doesn't hand that over.
     pub file: Option<PathBuf>,
     /// Cores may go on reading the game from where they were given it.
@@ -438,6 +441,7 @@ impl Core {
             }
             Ok(Core {
                 run: get!("run"),
+                reset: get!("reset"),
                 unload: get!("unload_game"),
                 end: get!("deinit"),
                 size: get!("serialize_size"),
@@ -448,6 +452,8 @@ impl Core {
                 fps: if av.fps > 1.0 { av.fps } else { 60.0 },
                 rate: if av.rate > 1.0 { av.rate } else { 44100.0 },
                 exact: core.to_string_lossy().contains("fbneo"),
+                mupen: core.to_string_lossy().contains("mupen64plus_next"),
+                melon: core.to_string_lossy().contains("melonds"),
                 file,
                 _game: (name, data),
             })
@@ -469,6 +475,12 @@ impl Core {
         });
     }
 
+    /// Starts the game over, as a state it couldn't take may have been half read.
+    pub fn reset(&mut self) {
+        // SAFETY: a game is loaded, and this is the thread that loaded it.
+        drawing(|| unsafe { (self.reset)() });
+    }
+
     pub fn state(&self) -> Option<Vec<u8>> {
         // SAFETY: the buffer is as big as the core asked for.
         unsafe {
@@ -481,6 +493,12 @@ impl Core {
         // FinalBurn Neo doesn't check, and can hang on one from another version.
         // SAFETY: a plain call.
         if self.exact && state.len() != unsafe { (self.size)() } {
+            return false;
+        }
+        if self.mupen && !mupen_takes(state) {
+            return false;
+        }
+        if self.melon && !self.state().is_some_and(|own| melon_takes(state, &own)) {
             return false;
         }
         // SAFETY: the core checks what it's given, and is told how long it is.
@@ -539,6 +557,19 @@ pub fn with<T>(f: impl FnOnce(&mut Host) -> T) -> T {
     host(f)
 }
 
+/// Whether Mupen64Plus-Next can read this place. It crashes on those of ParaLLEl N64, which only counts up in the last byte.
+fn mupen_takes(state: &[u8]) -> bool {
+    let version = state.strip_prefix(b"M64+SAVE").and_then(|v| v.first_chunk::<4>()).map(|v| u32::from_be_bytes(*v));
+    version.is_some_and(|v| v > 0x10000 && v & 0xff == 0)
+}
+
+/// Whether melonDS can read this place: whole, and of the version it writes itself. It says it loaded any other too, and
+/// starts the game over.
+fn melon_takes(state: &[u8], own: &[u8]) -> bool {
+    let size = |b: &[u8]| b.get(8..12).and_then(|v| v.try_into().ok()).map(u32::from_le_bytes);
+    state.starts_with(b"MELN") && state.get(..8) == own.get(..8) && size(state).is_some_and(|n| n as usize == state.len())
+}
+
 /// The game inside a zip, unpacked to `to` with everything beside it when the core reads it from disk by itself.
 fn unzip(path: &Path, exts: &[&str], to: Option<&Path>) -> Result<(PathBuf, Vec<u8>)> {
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
@@ -557,4 +588,31 @@ fn unzip(path: &Path, exts: &[&str], to: Option<&Path>) -> Result<(PathBuf, Vec<
     let mut b = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut b)?;
     Ok((path.with_file_name(name.rsplit('/').next().unwrap_or(&name)), b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mupen_is_kept_from_the_places_that_crash_it() {
+        let place = |version: [u8; 4]| [&b"M64+SAVE"[..], &version, &[0; 64]].concat();
+        assert!(mupen_takes(&place([0, 1, 1, 0])));
+        assert!(mupen_takes(&place([0, 1, 9, 0])));
+        assert!(!mupen_takes(&place([0, 1, 0, 0])));
+        assert!(!mupen_takes(&place([0, 1, 0, 2])));
+        assert!(!mupen_takes(b"M64+SAVE"));
+        assert!(!mupen_takes(b"something else entirely"));
+    }
+
+    #[test]
+    fn melon_is_only_given_whole_places_of_its_own_version() {
+        let place = |version: u8, size: u8| [&b"MELN"[..], &[version, 0, 0, 0, size, 0, 0, 0], &[0; 8]].concat();
+        let own = place(9, 20);
+        assert!(melon_takes(&place(9, 20), &own));
+        assert!(!melon_takes(&place(10, 20), &own));
+        assert!(!melon_takes(&place(9, 20)[..16], &own));
+        assert!(!melon_takes(b"something else entirely", &own));
+        assert!(!melon_takes(b"", b""));
+    }
 }

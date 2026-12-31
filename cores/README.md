@@ -6,8 +6,8 @@ from the same source, so change one only together with Novel's, after trying pla
 
 The ones below are built by `build.sh` with Deck's own changes. Every other core is libretro's own.
 
-- `gw.patch` gives [Game & Watch](https://github.com/libretro/gw-libretro) save states, which it has none of. One only loads in the
-  build that made it, so changing this ends the states people have.
+- `gw.patch` gives [Game & Watch](https://github.com/libretro/gw-libretro) save states, which it has none of. They hold names
+  and never addresses, so one loads in every build, and Novel's has the same patch.
 - `bluemsx.patch` has the controller type the keys [MSX](https://github.com/libretro/blueMSX-libretro) games read, and hands Deck a
   cartridge's battery memory. It comes with C-BIOS, a free stand-in for the MSX's own software. It's under the GNU GPL v2, and so
   is the patch.

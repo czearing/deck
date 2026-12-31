@@ -17,7 +17,7 @@
 
 # Deck itself, for systems with a core that draws in memory or with OpenGL.
 [Deck]
-cores = A26:stella2014 A52:a5200 A78:prosystem LYNX:mednafen_lynx GB:mgba GBC:mgba GBA:mgba NES:fceumm FDS:fceumm SNES:snes9x N64:mupen64plus_next GEN:genesis_plus_gx SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx SCD:genesis_plus_gx 32X:picodrive PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_supergrafx VB:mednafen_vb PKMN:pokemini NDS:melonds WS:mednafen_wswan WSC:mednafen_wswan NGP:mednafen_ngp NGPC:mednafen_ngp PS1:pcsx_rearmed ARC:fbneo NEOGEO:fbneo NGCD:neocd COL:gearcoleco INTV:freeintv VEC:vecx SV:potator MSX:bluemsx GW:gw
+cores = A26:stella2014 A52:a5200 A78:prosystem LYNX:handy GB:mgba GBC:mgba GBA:mgba NES:fceumm FDS:fceumm SNES:snes9x N64:mupen64plus_next GEN:genesis_plus_gx SMS:genesis_plus_gx GG:genesis_plus_gx SG:genesis_plus_gx SCD:genesis_plus_gx 32X:picodrive PCE:mednafen_pce_fast PCECD:mednafen_pce_fast SGX:mednafen_pce VB:mednafen_vb PKMN:pokemini NDS:melonds WS:mednafen_wswan WSC:mednafen_wswan NGP:mednafen_ngp NGPC:mednafen_ngp PS1:pcsx_rearmed ARC:fbneo NEOGEO:fbneo NGCD:neocd COL:gearcoleco INTV:freeintv VEC:vecx SV:potator MSX:bluemsx GW:gw
 run = play {system} {core} {bios} {rom}
 saves = {data}/play/{system}/{name}.srm
 

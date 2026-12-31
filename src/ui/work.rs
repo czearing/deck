@@ -91,6 +91,7 @@ pub fn watch(data: PathBuf, checks: Receiver<Check>, tell: Sender<Told>, ctx: Co
                 if let Err(e) = crate::setup::renew(&data, &s) {
                     eprintln!("systems: {e:?}");
                 }
+                crate::emu::renew(&data);
                 match tag::scan_server(&mut db, &s) {
                     Ok(n) => {
                         found += n;

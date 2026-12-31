@@ -87,6 +87,7 @@ fn catalog(data: &Path) -> Vec<Emulator> {
     let mut all = read(&std::fs::read_to_string(data.join("emulators.txt")).unwrap_or_default());
     let mut rest = read(include_str!("../assets/emulators.txt"));
     rest.sort_by_key(|e| e.systems.len());
+    let set: Vec<String> = all.iter().filter(|e| e.name == OWN).flat_map(|e| &e.cores).map(|c| c.0.clone()).collect();
     for e in rest {
         match all.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&e.name)) {
             Some(own) => {
@@ -100,13 +101,17 @@ fn catalog(data: &Path) -> Vec<Emulator> {
             None => all.push(e),
         }
     }
-    // Deck also plays what the player's server has a core for.
+    // Deck plays a system on the core the player's server does, as a place kept on one doesn't open on another.
     if let Some(own) = all.iter_mut().find(|e| e.name == OWN) {
         for (system, core) in crate::setup::cores(data) {
+            if set.contains(&system) {
+                continue;
+            }
             if !own.systems.contains(&system) {
                 own.systems.push(system.clone());
-                own.cores.push((system, core));
             }
+            own.cores.retain(|c| c.0 != system);
+            own.cores.push((system, core));
         }
     }
     all
@@ -625,8 +630,55 @@ fn cores(e: &Emulator, program: &Path, data: &Path) -> Result<PathBuf> {
 /// The ones Deck builds itself, from its `cores` folder.
 const CHANGED: [&str; 3] = ["bluemsx", "gw", "parallel_n64"];
 
-/// A core, downloaded if it isn't there yet. One that is stays as it is, as another version may not take its saves.
+const RELEASE: &str = "https://github.com/czearing/deck/releases/download/cores";
+
+/// The hash of the build Deck plays on here, the same version as in Novel's player.
+fn pin(name: &str) -> Option<&'static str> {
+    let column = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", _) => 1,
+        ("macos", "aarch64") => 2,
+        _ => return None,
+    };
+    let lines = include_str!("../cores/pinned.txt").lines().map(|l| l.split(' ').collect::<Vec<_>>());
+    lines.into_iter().find(|l| l[0] == name)?.get(column).copied()
+}
+
+/// The hash of a core, which is kept beside it as they're large.
+fn hash(path: &Path) -> Result<String> {
+    let of = path.metadata()?;
+    let stamp = format!("{} {}", of.len(), of.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+    let beside = path.with_extension("sum");
+    let known = std::fs::read_to_string(&beside).unwrap_or_default();
+    if let Some((_, sum)) = known.split_once('\n').filter(|k| k.0 == stamp) {
+        return Ok(sum.into());
+    }
+    let sum = sha256(&std::fs::read(path)?);
+    let _ = std::fs::write(beside, format!("{stamp}\n{sum}"));
+    Ok(sum)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Gets the cores already here in the version they should be, so no game has to wait for one.
+pub fn renew(data: &Path) {
+    let dir = data.join("play").join("cores");
+    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if let Some(name) = name.strip_suffix(std::env::consts::DLL_SUFFIX).and_then(|n| n.strip_suffix("_libretro")) {
+            if let Err(e) = core(&dir, name, true) {
+                eprintln!("{name}: {e:#}");
+            }
+        }
+    }
+}
+
+/// A core, downloaded if it isn't there yet. Deck's own are the version Novel's player has, and the rest stay as they are.
 fn core(dir: &Path, name: &str, own: bool) -> Result<PathBuf> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (os, ext) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", _) => ("windows/x86_64", "dll"),
         ("macos", "aarch64") => ("apple/osx/arm64", "dylib"),
@@ -635,32 +687,43 @@ fn core(dir: &Path, name: &str, own: bool) -> Result<PathBuf> {
     };
     let file = format!("{name}_libretro.{ext}");
     let path = dir.join(&file);
-    if !path.exists() {
-        let from = if own && CHANGED.contains(&name) {
-            "https://github.com/czearing/deck/releases/download/cores".into()
-        } else {
-            format!("https://buildbot.libretro.com/nightly/{os}/latest")
-        };
-        let zip = fetch(&format!("{from}/{file}.zip"))
-            .context("Couldn't download what plays this system. Check your connection.")?;
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
-        let mut core = Vec::new();
-        zip.by_name(&file)?.read_to_end(&mut core)?;
-        std::fs::create_dir_all(dir)?;
-        // The console's own software can come with it, in a folder with its name.
-        let beside: Vec<String> = zip.file_names().filter(|n| *n != file && !n.ends_with('/')).map(Into::into).collect();
-        for name in beside {
-            let mut f = zip.by_name(&name)?;
-            let to = dir.join(f.enclosed_name().context("A download came with a file that can't be saved")?);
-            std::fs::create_dir_all(to.parent().unwrap_or(dir))?;
-            std::io::copy(&mut f, &mut std::fs::File::create(to)?)?;
+    let there = path.exists();
+    if let Some(want) = pin(name).filter(|_| own) {
+        if there && hash(&path).is_ok_and(|h| h == want) {
+            return Ok(path);
         }
-        let part = path.with_extension("part");
-        std::fs::write(&part, &core)
-            .and_then(|_| std::fs::rename(&part, &path))
-            .context("Couldn't save what plays this system. Check there's space for it.")?;
+        match get(&format!("{RELEASE}/{file}-{}.zip", &want[..12]), dir, &file, Some(want)) {
+            Ok(()) => return Ok(path),
+            Err(e) => eprintln!("{file}: {e:#}"),
+        }
+    }
+    if !there {
+        get(&format!("https://buildbot.libretro.com/nightly/{os}/latest/{file}.zip"), dir, &file, None)?;
     }
     Ok(path)
+}
+
+/// Downloads a core and what comes with it.
+fn get(from: &str, dir: &Path, file: &str, want: Option<&str>) -> Result<()> {
+    let zip = fetch(from).context("Couldn't download what plays this system. Check your connection.")?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
+    let mut core = Vec::new();
+    zip.by_name(file)?.read_to_end(&mut core)?;
+    anyhow::ensure!(want.is_none_or(|w| sha256(&core) == w), "The download of what plays this system is damaged");
+    std::fs::create_dir_all(dir)?;
+    // The console's own software can come with it, in a folder with its name.
+    let beside: Vec<String> = zip.file_names().filter(|n| *n != file && !n.ends_with('/')).map(Into::into).collect();
+    for name in beside {
+        let mut f = zip.by_name(&name)?;
+        let to = dir.join(f.enclosed_name().context("A download came with a file that can't be saved")?);
+        std::fs::create_dir_all(to.parent().unwrap_or(dir))?;
+        std::io::copy(&mut f, &mut std::fs::File::create(to)?)?;
+    }
+    let path = dir.join(file);
+    let part = path.with_extension("part");
+    std::fs::write(&part, &core)
+        .and_then(|_| std::fs::rename(&part, &path))
+        .context("Couldn't save what plays this system. Check there's space for it.")
 }
 
 #[cfg(test)]
@@ -710,6 +773,25 @@ mod tests {
         assert_eq!(melonds_saves(&program), Some(dir.join("C:/Some Folder/Saves")));
         set("melonDS.toml", "[Instance0]\nSaveFilePath = \"C:\\\\Some\\\\Saves\"\n");
         assert_eq!(melonds_saves(&program), Some(dir.join("C:\\Some\\Saves")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_system_is_played_on_the_core_the_server_has_unless_the_user_chose_one() {
+        let dir = std::env::temp_dir().join(format!("deck-cores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("play")).unwrap();
+        let server = r#"{"systems":{"SNES":{"core":"theirs"},"NEW":{"core":"fresh"}}}"#;
+        std::fs::write(dir.join("play").join("systems.json"), server).unwrap();
+        let on = |system: &str| -> Vec<String> {
+            let all = catalog(&dir);
+            let own = all.iter().find(|e| e.name == OWN).unwrap();
+            own.cores.iter().filter(|c| c.0 == system).map(|c| c.1.clone()).collect()
+        };
+        assert_eq!((on("SNES"), on("NEW")), (vec!["theirs".to_string()], vec!["fresh".to_string()]));
+        std::fs::write(dir.join("emulators.txt"), format!("[{OWN}]\ncores = SNES:mine\n")).unwrap();
+        assert_eq!(on("SNES")[0], "mine");
+        assert!(!on("SNES").contains(&"theirs".to_string()));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

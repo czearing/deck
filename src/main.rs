@@ -29,6 +29,7 @@ mod setup;
 mod sound;
 mod speaker;
 mod steam;
+mod supergrafx;
 mod switch;
 mod tag;
 mod ui;

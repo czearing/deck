@@ -123,6 +123,7 @@ struct There {
     save: Vec<u8>,
     /// How much of it, at the end, is where the game was left.
     state: usize,
+    disc: u32,
     at: i64,
 }
 
@@ -131,6 +132,7 @@ fn fetch(server: &Server, id: &str, at: Option<&At>) -> Result<There, Fail> {
     let core = if let Some(At::Own(_, core)) = at { vec![("x-core", core.as_str())] } else { vec![] };
     let (res, rev) = ask(server, "GET", id, &core, None)?;
     let state = res.header("x-state-size").filter(|_| !core.is_empty()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    let disc = res.header("x-disc").and_then(|n| n.parse().ok()).unwrap_or(0);
     // The date alone is only to the second.
     let at = res.header("x-saved-at").and_then(|t| t.parse().ok()).or_else(|| dated(&res, "last-modified")).unwrap_or(0);
     let mut save = Vec::new();
@@ -138,7 +140,7 @@ fn fetch(server: &Server, id: &str, at: Option<&At>) -> Result<There, Fail> {
     if save.len() as u64 > BIGGEST {
         return Err(Fail::Other("the server's save is too big".into()));
     }
-    Ok(There { rev, save, state, at })
+    Ok(There { rev, save, state, disc, at })
 }
 
 fn send(server: &Server, id: &str, rev: &str, at: &At, save: &Files, places: &Value, other: bool) -> Result<String, Fail> {
@@ -146,13 +148,13 @@ fn send(server: &Server, id: &str, rev: &str, at: &At, save: &Files, places: &Va
     let time = millis(at.time().unwrap_or_else(now));
     let made = chrono::DateTime::from_timestamp_millis(time).unwrap_or_default().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let time = time.to_string();
-    let size = state.map_or(String::new(), |s| s.1.to_string());
+    let (size, disc) = state.map_or_else(Default::default, |s| (s.1.to_string(), s.2.to_string()));
     let mut heads = vec![if rev == "new" { ("if-none-match", "*") } else { ("if-match", rev) }, ("last-modified", &made), ("x-saved-at", &time)];
     if other {
         heads.push(("x-save-replaces", "other"));
     }
-    if let Some((core, _)) = state {
-        heads.extend([("x-core", core), ("x-state-size", &size)]);
+    if let Some((core, ..)) = state {
+        heads.extend([("x-core", core), ("x-state-size", &size), ("x-disc", &disc)]);
     }
     Ok(ask(server, "PUT", id, &heads, Some(&body))?.1)
 }
@@ -500,7 +502,7 @@ impl Game<'_> {
                 let same = r.hash == sum(&old);
                 // Only Deck's own player can use its states.
                 if matches!(at, At::File(_)) {
-                    old.remove(saves::STATE);
+                    saves::without_place(&mut old);
                 }
                 let here = at.read()?;
                 if !old.is_empty() && (here.as_ref().is_none_or(|h| sum(h) == sum(&old)) || was.time() > at.time()) {
@@ -557,15 +559,15 @@ impl Game<'_> {
             }
             _ => {}
         }
-        let There { rev, save: there, state, at: when } = fetch(&self.server, &self.id, Some(at))?;
-        let (mut there, note) = if there.is_empty() { Default::default() } else { at.open(there, state)? };
+        let There { rev, save: there, state, disc, at: when } = fetch(&self.server, &self.id, Some(at))?;
+        let (mut there, note) = if there.is_empty() { Default::default() } else { at.open(there, state, disc)? };
         if !matches!(at, At::Folder(..)) {
             there.values_mut().for_each(|f| f.1 = when - AHEAD.load(Relaxed));
         }
         let places = places(&note);
         if blank(&there) {
             // Nothing this device can use. What was played here goes up beside it.
-            let only = |h: &&Files| changed && (pick == Pick::Send || h.keys().all(|k| k == saves::STATE));
+            let only = |h: &&Files| changed && (pick == Pick::Send || saves::only_place(h));
             let rev = match here.as_ref().filter(only) {
                 Some(save) => send(&rev, save, &places, false)?,
                 None => rev,
