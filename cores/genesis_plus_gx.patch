@@ -1,0 +1,107 @@
+diff --git a/core/sound/ym2612.c b/core/sound/ym2612.c
+index 4c881cf..8a19a59 100644
+--- a/core/sound/ym2612.c
++++ b/core/sound/ym2612.c
+@@ -493,10 +493,19 @@ static INT32 lfo_pm_table[128*8*32]; /* 128 combinations of 7 bits meaningful (o
+ #define SLOT3 1
+ #define SLOT4 3
+ 
++/* States hold these structures whole, so 32-bit builds lay their pointers out as 64-bit ones do. */
++#ifdef __wasm32__
++#define WIDE __attribute__((aligned(8)))
++#define HIGH(name) UINT32 name##_high;
++#else
++#define WIDE
++#define HIGH(name)
++#endif
++
+ /* struct describing a single operator (SLOT) */
+ typedef struct
+ {
+-  INT32   *DT;        /* detune          :dt_tab[DT]      */
++  INT32   *DT WIDE; HIGH(DT)        /* detune          :dt_tab[DT]      */
+   UINT8   KSR;        /* key scale rate  :3-KSR           */
+   UINT32  ar;         /* attack rate                      */
+   UINT32  d1r;        /* decay rate                       */
+@@ -543,12 +552,12 @@ typedef struct
+   UINT8   FB;           /* feedback shift */
+   INT32   op1_out[2];   /* op1 output for feedback */
+ 
+-  INT32   *connect1;    /* SLOT1 output pointer */
+-  INT32   *connect3;    /* SLOT3 output pointer */
+-  INT32   *connect2;    /* SLOT2 output pointer */
+-  INT32   *connect4;    /* SLOT4 output pointer */
++  INT32   *connect1 WIDE; HIGH(connect1)    /* SLOT1 output pointer */
++  INT32   *connect3 WIDE; HIGH(connect3)    /* SLOT3 output pointer */
++  INT32   *connect2 WIDE; HIGH(connect2)    /* SLOT2 output pointer */
++  INT32   *connect4 WIDE; HIGH(connect4)    /* SLOT4 output pointer */
+ 
+-  INT32   *mem_connect; /* where to put the delayed sample (MEM) */
++  INT32   *mem_connect WIDE; HIGH(mem_connect) /* where to put the delayed sample (MEM) */
+   INT32   mem_value;    /* delayed sample (MEM) value */
+ 
+   INT32   pms;          /* channel PMS */
+diff --git a/core/vdp_ctrl.c b/core/vdp_ctrl.c
+index 3f0e1b7..129bd69 100644
+--- a/core/vdp_ctrl.c
++++ b/core/vdp_ctrl.c
+@@ -510,8 +510,6 @@ int vdp_context_load(uint8 *state)
+   uint8 temp_reg[0x20];
+   /* Pointer to VRAM block within the savestate */
+   uint8 *state_vram_ptr;
+-  /* Save number of dirty tiles before calls to register writes */
+-  int bg_list_index_save = bg_list_index;
+   /* Prevent register write code from invalidating the tile cache */
+   do_not_invalidate_tile_cache = true;
+ 
+@@ -632,24 +630,12 @@ int vdp_context_load(uint8 *state)
+     color_update_m4(0x40, *(uint16 *)&cram[(0x10 | (border & 0x0F)) << 1]);
+   }
+ 
+-  /* If we have a tile cache with any clean tiles */
+-  if (bg_list_index_save != bg_list_index)
++  /* A reset empties the tile cache without marking it, so every tile is drawn again. */
++  memcpy(vram, state_vram_ptr, sizeof(vram));
++  for (i = 0; i < bg_list_index; i++)
+   {
+-    /* Restore index value */
+-    bg_list_index = bg_list_index_save;
+-    /* Copy all VRAM and update dirty tile flags */
+-    vdp_set_all_vram(state_vram_ptr);
+-  }
+-  else
+-  {
+-    /* Copy all vram */
+-    memcpy(vram, state_vram_ptr, sizeof(vram));
+-    /* invalidate the tile cache */
+-    for (i = 0; i < bg_list_index; i++)
+-    {
+-      bg_name_list[i] = i;
+-      bg_name_dirty[i] = 0xFF;
+-    }
++    bg_name_list[i] = i;
++    bg_name_dirty[i] = 0xFF;
+   }
+ 
+   do_not_invalidate_tile_cache = false;
+diff --git a/core/z80/z80.h b/core/z80/z80.h
+index 578277a..773b021 100644
+--- a/core/z80/z80.h
++++ b/core/z80/z80.h
+@@ -44,8 +44,16 @@ typedef struct
+   UINT8  irq_state;      /* irq line state */
+   UINT8  after_ei;       /* are we in the EI shadow? */
+   UINT32 cycles;         /* master clock cycles global counter */
++#ifdef __wasm32__
++  /* States hold this whole, so it is laid out as in 64-bit builds. */
++  const struct z80_irq_daisy_chain *daisy __attribute__((aligned(8)));
++  UINT32 daisy_high;
++  int    (*irq_callback)(int irqline) __attribute__((aligned(8)));
++  UINT32 irq_callback_high;
++#else
+   const struct z80_irq_daisy_chain *daisy;
+   int    (*irq_callback)(int irqline);
++#endif
+ }  Z80_Regs;
+ 
+ 

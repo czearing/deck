@@ -17,7 +17,7 @@ get() { # name, repository, commit
 }
 
 build() { # compiler flags
-  make -j4 -f Makefile.libretro platform=$platform CC="$cc -w $1" CXX="$cxx -w"
+  make -j4 -f Makefile.libretro platform=$platform CC="$cc -w ${1:-}" CXX="$cxx -w"
 }
 
 mkdir -p out && out=$PWD/out
@@ -34,4 +34,14 @@ mkdir -p out && out=$PWD/out
   cp -R system/bluemsx/Databases bluemsx_libretro/
   cp -R system/bluemsx/Machines/*C-BIOS bluemsx_libretro/Machines/
   zip -9qr "$out/bluemsx_libretro.$ext.zip" bluemsx_libretro.$ext bluemsx_libretro
+)
+(
+  get genesis_plus_gx Genesis-Plus-GX 5d0164bc3f6795c84bc1f0035554743d14604acc
+  build
+  zip -9q "$out/genesis_plus_gx_libretro.$ext.zip" genesis_plus_gx_libretro.$ext
+)
+(
+  get vecx libretro-vecx 12140f798801cff7e4d132b4eb6f0483538ed243
+  build
+  zip -9q "$out/vecx_libretro.$ext.zip" vecx_libretro.$ext
 )

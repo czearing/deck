@@ -1,0 +1,213 @@
+diff --git a/vecx.c b/vecx.c
+index 548a8f3..cb36108 100644
+--- a/vecx.c
++++ b/vecx.c
+@@ -89,29 +89,29 @@ static unsigned alg_jsh;  /* joystick sample and hold */
+ 
+ static unsigned alg_compare;
+ 
+-static long alg_dx;     /* delta x */
+-static long alg_dy;     /* delta y */
+-static long alg_curr_x; /* current x position */
+-static long alg_curr_y; /* current y position */
++static int alg_dx;     /* delta x */
++static int alg_dy;     /* delta y */
++static int alg_curr_x; /* current x position */
++static int alg_curr_y; /* current y position */
+ 
+ static unsigned alg_vectoring; /* are we drawing a vector right now? */
+-static long alg_vector_x0;
+-static long alg_vector_y0;
+-static long alg_vector_x1;
+-static long alg_vector_y1;
+-static long alg_vector_dx;
+-static long alg_vector_dy;
++static int alg_vector_x0;
++static int alg_vector_y0;
++static int alg_vector_x1;
++static int alg_vector_y1;
++static int alg_vector_dx;
++static int alg_vector_dy;
+ static unsigned char alg_vector_color;
+ 
+-long vector_draw_cnt;
+-long vector_erse_cnt;
++int vector_draw_cnt;
++int vector_erse_cnt;
+ static vector_t vectors_set[2 * VECTOR_CNT];
+ vector_t *vectors_draw;
+ vector_t *vectors_erse;
+ 
+-static long vector_hash[VECTOR_HASH];
++static int vector_hash[VECTOR_HASH];
+ 
+-static long fcycles;
++static int fcycles;
+ 
+ static unsigned dacset = 0;
+ static unsigned sndsamps = 0;
+@@ -135,8 +135,8 @@ void set_cart(unsigned pos, unsigned char data)
+ 
+ int vecx_statesz(void)
+ {
+-   return 1025 + (sizeof(unsigned) * 37) + (sizeof(long) * 12) +
+-      e6809_statesz() + 58;
++   return 1025 + (sizeof(unsigned) * 38) + (sizeof(int) * 10) +
++      e6809_statesz() + 70;
+ }
+ 
+ /* hide all the ugly at the bottom.
+@@ -227,16 +227,16 @@ int vecx_serialize(char* dst, int size)
+    memcpy(dst, &alg_jsh,    sizeof(int)); dst += sizeof(int);
+    memcpy(dst, &alg_compare, sizeof(int)); dst += sizeof(int);
+    memcpy(dst, &alg_vectoring, sizeof(int)); dst += sizeof(int);
+-   memcpy(dst, &alg_curr_x,    sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &alg_curr_y,    sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &alg_vector_x0, sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &alg_vector_y0, sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &alg_vector_x1, sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &alg_vector_y1, sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &alg_vector_dx, sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &alg_vector_dy, sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &vector_draw_cnt, sizeof(long)); dst += sizeof(long);
+-   memcpy(dst, &vector_erse_cnt, sizeof(long)); dst += sizeof(long);
++   memcpy(dst, &alg_curr_x,    sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &alg_curr_y,    sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &alg_vector_x0, sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &alg_vector_y0, sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &alg_vector_x1, sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &alg_vector_y1, sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &alg_vector_dx, sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &alg_vector_dy, sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &vector_draw_cnt, sizeof(int)); dst += sizeof(int);
++   memcpy(dst, &vector_erse_cnt, sizeof(int)); dst += sizeof(int);
+    *dst = alg_vector_color;
+ 
+    return 1;
+@@ -320,16 +320,16 @@ int vecx_deserialize(char* dst, int size)
+    memcpy(&alg_jsh,   dst,  sizeof(int)); dst += sizeof(int);
+    memcpy(&alg_compare, dst,sizeof(int)); dst += sizeof(int);
+    memcpy(&alg_vectoring, dst, sizeof(int)); dst += sizeof(int);
+-   memcpy(&alg_curr_x, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&alg_curr_y, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&alg_vector_x0, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&alg_vector_y0, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&alg_vector_x1, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&alg_vector_y1, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&alg_vector_dx, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&alg_vector_dy, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&vector_draw_cnt, dst, sizeof(long)); dst += sizeof(long);
+-   memcpy(&vector_erse_cnt, dst, sizeof(long)); dst += sizeof(long);
++   memcpy(&alg_curr_x, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&alg_curr_y, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&alg_vector_x0, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&alg_vector_y0, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&alg_vector_x1, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&alg_vector_y1, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&alg_vector_dx, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&alg_vector_dy, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&vector_draw_cnt, dst, sizeof(int)); dst += sizeof(int);
++   memcpy(&vector_erse_cnt, dst, sizeof(int)); dst += sizeof(int);
+    alg_vector_color = *dst;
+ 
+    return 1;
+@@ -413,8 +413,8 @@ static einline void alg_update (void)
+ 
+    /* compute the new "deltas" */
+ 
+-   alg_dx = (long) alg_xsh - (long) alg_rsh;
+-   alg_dy = (long) alg_rsh - (long) alg_ysh;
++   alg_dx = (int) alg_xsh - (int) alg_rsh;
++   alg_dy = (int) alg_rsh - (int) alg_ysh;
+ }
+ 
+ /* update IRQ and bit-7 of the ifr register after making an adjustment to
+@@ -1004,16 +1004,16 @@ static einline void via_sstep1 (void)
+ }
+ 
+ static einline void alg_addline(
+-      long x0, long y0,
+-      long x1, long y1, unsigned char color)
++      int x0, int y0,
++      int x1, int y1, unsigned char color)
+ {
+-   unsigned long key;
+-   long index;
++   unsigned int key;
++   int index;
+ 
+-   key = (unsigned long) x0;
+-   key = key * 31 + (unsigned long) y0;
+-   key = key * 31 + (unsigned long) x1;
+-   key = key * 31 + (unsigned long) y1;
++   key = (unsigned int) x0;
++   key = key * 31 + (unsigned int) y0;
++   key = key * 31 + (unsigned int) x1;
++   key = key * 31 + (unsigned int) y1;
+    key %= VECTOR_HASH;
+ 
+    /* first check if the line to be drawn is in the current draw list.
+@@ -1055,7 +1055,7 @@ static einline void alg_addline(
+ 
+ static einline void alg_sstep (void)
+ {
+-   long sig_dx, sig_dy;
++   int sig_dx, sig_dy;
+    unsigned sig_ramp;
+    unsigned sig_blank;
+ 
+@@ -1174,7 +1174,7 @@ static einline void alg_sstep (void)
+    }
+ }
+ 
+-int vecx_emu (long cycles)
++int vecx_emu (int cycles)
+ {
+    unsigned c, icycles;
+    int ret = 0;
+@@ -1201,9 +1201,9 @@ int vecx_emu (long cycles)
+          via_sstep1 ();
+       }
+ 
+-      cycles -= (long) icycles;
++      cycles -= (int) icycles;
+ 
+-      fcycles -= (long) icycles;
++      fcycles -= (int) icycles;
+ 
+       if (fcycles < 0)
+       {
+diff --git a/vecx.h b/vecx.h
+index 5e99b9c..bcd8402 100644
+--- a/vecx.h
++++ b/vecx.h
+@@ -10,8 +10,8 @@ enum {
+ };
+ 
+ typedef struct vector_type {
+-	long x0, y0; /* start coordinate */
+-	long x1, y1; /* end coordinate */
++	int x0, y0; /* start coordinate */
++	int x1, y1; /* end coordinate */
+ 
+ 	/* color [0, VECTREX_COLORS - 1], if color = VECTREX_COLORS, then this is
+ 	 * an invalid entry and must be ignored.
+@@ -31,8 +31,8 @@ extern unsigned alg_jch1;
+ extern unsigned alg_jch2;
+ extern unsigned alg_jch3;
+ 
+-extern long vector_draw_cnt;
+-extern long vector_erse_cnt;
++extern int vector_draw_cnt;
++extern int vector_erse_cnt;
+ extern vector_t *vectors_draw;
+ extern vector_t *vectors_erse;
+ 
+@@ -41,6 +41,6 @@ int vecx_serialize(char* dst, int size);
+ int vecx_deserialize(char* dst, int size);
+ 
+ void vecx_reset (void);
+-int vecx_emu (long cycles);
++int vecx_emu (int cycles);
+ 
+ #endif

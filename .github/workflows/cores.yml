@@ -3,7 +3,7 @@ name: cores
 on:
   push:
     branches: [main]
-    paths: ["cores/build.sh", "cores/*.patch", ".github/workflows/cores.yml"]
+    paths: ["cores/build.sh", "cores/pin.sh", "cores/pinned.txt", "cores/*.patch", ".github/workflows/cores.yml"]
   workflow_dispatch:
 
 concurrency: cores
@@ -28,6 +28,5 @@ jobs:
       - if: matrix.for == 'windows'
         run: sudo apt-get update -qq && sudo apt-get install -yqq gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
       - run: mkdir build && cd build && ../cores/build.sh ${{ matrix.for }}
-      - run: |
-          gh release create cores --latest=false --title "Cores" --notes "The cores Deck changes. It downloads them itself." || true
-          gh release upload cores build/out/*.zip --clobber
+      - run: gh release create cores --latest=false --title "Cores" --notes "The cores Deck plays games on. It downloads them itself." || true
+      - run: cores/pin.sh ${{ matrix.for }} build/out
