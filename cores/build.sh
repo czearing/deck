@@ -6,7 +6,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 if [ "$1" = windows ]; then
   platform=win ext=dll cc=x86_64-w64-mingw32-gcc cxx=x86_64-w64-mingw32-g++
 else
-  platform=osx ext=dylib cc=clang cxx=clang++
+  # The old zlib in there takes fdopen away on a Mac, which newer Macs' headers don't build with.
+  platform=osx ext=dylib cc="clang -Dfdopen=fdopen" cxx=clang++
 fi
 
 get() { # name, repository, commit
